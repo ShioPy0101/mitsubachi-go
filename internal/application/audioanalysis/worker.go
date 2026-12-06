@@ -136,6 +136,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	const window = chunkMS * time.Millisecond
 	parts := (duration + window - 1) / window
 	var texts []string
+	encodedUntil := time.Duration(0)
 	path := job.SourcePath
 	if parts > 1 {
 		staging, err := os.MkdirTemp("", "mitsubachi-inference-")
@@ -147,14 +148,18 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	}
 	for i := time.Duration(0); i < parts; i++ {
 		if parts > 1 {
-			start := i * window
+			start := encodedUntil
 			end := min((i+1)*window, metadata.Duration)
-			if i == parts-1 {
+			if i == parts-1 || metadata.Duration-end < 500*time.Millisecond {
 				end = metadata.Duration
+			}
+			if start >= end {
+				break
 			}
 			if err := w.Media.CopyMP3(ctx, job.SourcePath, path, audio.Interval{Start: start, End: end}); err != nil {
 				return result, err
 			}
+			encodedUntil = end
 		}
 		mp3, err := readMP3(path)
 		if err != nil {
