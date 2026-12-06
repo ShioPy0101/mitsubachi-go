@@ -44,6 +44,14 @@ func (c *Client) Claim(ctx context.Context) (*audiojobs.Job, error) {
 	return &job, nil
 }
 
+func (c *Client) Generating(ctx context.Context, job audiojobs.Job) error {
+	resp, err := c.postJob(ctx, fmt.Sprintf("%s%d/generating", audioJobs, job.ID), job.Token, nil, "", 0)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	return err
+}
+
 func (c *Client) Fail(ctx context.Context, job audiojobs.Job) error {
 	resp, err := c.postJob(ctx, fmt.Sprintf("%s%d/fail", audioJobs, job.ID), job.Token, nil, "", 0)
 	if err == nil {

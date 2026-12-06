@@ -28,6 +28,7 @@ type Job struct {
 
 type Queue interface {
 	Claim(ctx context.Context) (*Job, error)
+	Generating(ctx context.Context, job Job) error
 	Complete(ctx context.Context, job Job, segments []audiosplit.Segment) error
 	Fail(ctx context.Context, job Job) error
 }
@@ -75,7 +76,9 @@ func (w Worker) process(ctx context.Context, job Job) error {
 			settings.MaximumSegmentDuration = 299 * time.Second
 		}
 	}
-	result, err := w.Splitter.Split(ctx, job.OrganizationID, job.SourcePath, dir, settings, job.BrowserVAD)
+	splitter := w.Splitter
+	splitter.BeforeEncode = func(ctx context.Context) error { return w.Queue.Generating(ctx, job) }
+	result, err := splitter.Split(ctx, job.SourcePath, dir, settings, job.BrowserVAD)
 	if err != nil {
 		return err
 	}

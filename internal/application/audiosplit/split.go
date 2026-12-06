@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/ShioPy0101/mitsubachi-go/internal/application/featureflags"
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
@@ -39,21 +38,13 @@ type Result struct {
 }
 
 type Splitter struct {
-	Media Media
-	Flags featureflags.Reader
+	Media        Media
+	BeforeEncode func(context.Context) error
 }
 
-// Split starts by checking both required flags and writes segments into an
-// isolated staging directory owned and cleaned up by the caller, even on error.
-// A successful result may be used to register DriveItems with Ruby.
-func (s Splitter) Split(ctx context.Context, organizationID int64, source, stagingDir string, settings Settings, vad *audio.BrowserVAD) (Result, error) {
-	keys := []string{featureflags.AIMaterialManagement, featureflags.AudioAutoSplit}
-	if vad != nil {
-		keys = append(keys, featureflags.AudioBrowserVAD)
-	}
-	if err := featureflags.Require(ctx, s.Flags, organizationID, keys...); err != nil {
-		return Result{}, err
-	}
+// Split writes an authorized job into the caller's isolated staging directory.
+// Ruby authorizes the job at claim and checks access again before publication.
+func (s Splitter) Split(ctx context.Context, source, stagingDir string, settings Settings, vad *audio.BrowserVAD) (Result, error) {
 	metadata, err := s.Media.Probe(ctx, source)
 	if err != nil {
 		return Result{}, err
@@ -89,6 +80,11 @@ func (s Splitter) Split(ctx context.Context, organizationID int64, source, stagi
 	result := Result{Source: metadata}
 	if settings.MaximumSegments > 0 && len(intervals) > settings.MaximumSegments {
 		return Result{}, fmt.Errorf("source exceeds maximum segment count")
+	}
+	if len(intervals) > 0 && s.BeforeEncode != nil {
+		if err := s.BeforeEncode(ctx); err != nil {
+			return Result{}, err
+		}
 	}
 	for i, interval := range intervals {
 		destination := filepath.Join(stagingDir, fmt.Sprintf("segment_%03d.mp3", i+1))

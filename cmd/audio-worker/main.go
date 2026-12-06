@@ -36,7 +36,7 @@ func main() {
 	}
 	worker := audiojobs.Worker{
 		Queue:    registry,
-		Splitter: audiosplit.Splitter{Flags: registry, Media: media},
+		Splitter: audiosplit.Splitter{Media: media},
 		Settings: audiosplit.Settings{
 			NoiseDB: -35, MinimumSilence: 500 * time.Millisecond, Padding: 150 * time.Millisecond,
 			MinimumSpeech: 250 * time.Millisecond, BitrateKbps: 96, MaximumDuration: 2 * time.Hour, MaximumSegments: 100,
