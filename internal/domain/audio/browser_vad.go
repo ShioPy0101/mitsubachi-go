@@ -18,9 +18,9 @@ type BrowserVAD struct {
 
 func (v BrowserVAD) Intervals(duration time.Duration, limit int) ([]Interval, error) {
 	const tolerance = 150 * time.Millisecond
-	const maxDurationMS = 300_000
+	const maxDurationMS = (2 * time.Hour) / time.Millisecond
 	if v.SchemaVersion != 1 || v.Method != "browser" || v.Model != "silero-vad-legacy" ||
-		v.DurationMS <= 0 || v.DurationMS > maxDurationMS || v.Segments == nil ||
+		v.DurationMS <= 0 || v.DurationMS > int64(maxDurationMS) || v.Segments == nil ||
 		len(v.Segments) != v.SegmentCount || len(v.Segments) > 100 ||
 		(limit > 0 && len(v.Segments) > limit) ||
 		(duration-time.Duration(v.DurationMS)*time.Millisecond).Abs() > tolerance {

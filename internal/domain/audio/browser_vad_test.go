@@ -23,3 +23,17 @@ func TestBrowserVADValidatesAgainstProbe(t *testing.T) {
 		t.Fatal("accepted overlapping windows")
 	}
 }
+
+func TestBrowserVADAcceptsLongRecordings(t *testing.T) {
+	duration := 45 * time.Minute
+	end := duration.Milliseconds()
+	vad := BrowserVAD{
+		SchemaVersion: 1, Method: "browser", Model: "silero-vad-legacy",
+		DurationMS: end, SpeechMS: 2000, SegmentCount: 1,
+		Segments: [][]int64{{end - 2000, end}},
+	}
+	intervals, err := vad.Intervals(duration, 100)
+	if err != nil || len(intervals) != 1 || intervals[0].End != duration {
+		t.Fatalf("intervals=%v, err=%v", intervals, err)
+	}
+}
