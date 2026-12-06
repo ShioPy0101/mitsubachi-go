@@ -19,5 +19,19 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Check onion architecture dependencies
+        run: |
+          module=$(go list -m)
+          go list -f '{{range .Imports}}{{$.ImportPath}} {{.}}{{"\n"}}{{end}}' ./internal/domain/... ./internal/application/... |
+            awk -v module="$module" '
+              index($2, module "/") == 1 &&
+              (index($1, module "/internal/domain/") == 1 ||
+               (index($2, module "/internal/domain/") != 1 &&
+                index($2, module "/internal/application/") != 1)) {
+                printf "Unexpected dependency: %s -> %s\n", $1, $2
+                failed = 1
+              }
+              END { exit failed }
+            '
       - run: go vet ./...
       - run: go test -race ./...
