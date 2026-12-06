@@ -26,11 +26,12 @@ func (c *Client) Claim(ctx context.Context) (*audiojobs.Job, error) {
 	defer resp.Body.Close()
 	var reply struct {
 		Data *struct {
-			ID             int64             `json:"id"`
-			OrganizationID int64             `json:"organization_id"`
-			SourcePath     string            `json:"source_path"`
-			Token          string            `json:"lease_token"`
-			BrowserVAD     *audio.BrowserVAD `json:"browser_vad"`
+			ID             int64                   `json:"id"`
+			OrganizationID int64                   `json:"organization_id"`
+			SourcePath     string                  `json:"source_path"`
+			Token          string                  `json:"lease_token"`
+			BrowserVAD     *audio.BrowserVAD       `json:"browser_vad"`
+			SplitOptions   *audiojobs.SplitOptions `json:"split_options"`
 		}
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&reply); err != nil {

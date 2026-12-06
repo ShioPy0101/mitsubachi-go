@@ -18,13 +18,14 @@ type Media interface {
 }
 
 type Settings struct {
-	NoiseDB         float64
-	MinimumSilence  time.Duration
-	Padding         time.Duration
-	MinimumSpeech   time.Duration
-	BitrateKbps     int
-	MaximumDuration time.Duration
-	MaximumSegments int
+	NoiseDB                float64
+	MinimumSilence         time.Duration
+	Padding                time.Duration
+	MinimumSpeech          time.Duration
+	BitrateKbps            int
+	MaximumDuration        time.Duration
+	MaximumSegments        int
+	MaximumSegmentDuration time.Duration
 }
 
 type Segment struct {
@@ -72,6 +73,18 @@ func (s Splitter) Split(ctx context.Context, organizationID int64, source, stagi
 	}
 	if err != nil {
 		return Result{}, err
+	}
+	if limit := settings.MaximumSegmentDuration; limit > 0 {
+		var bounded []audio.Interval
+		for _, interval := range intervals {
+			for interval.End-interval.Start > limit {
+				cut := interval.Start + limit
+				bounded = append(bounded, audio.Interval{Start: interval.Start, End: cut})
+				interval.Start = cut
+			}
+			bounded = append(bounded, interval)
+		}
+		intervals = bounded
 	}
 	result := Result{Source: metadata}
 	if settings.MaximumSegments > 0 && len(intervals) > settings.MaximumSegments {
