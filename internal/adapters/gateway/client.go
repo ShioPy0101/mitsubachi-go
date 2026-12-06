@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -96,11 +95,36 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "connection_failed"}}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("AI Gateway returned HTTP %d", resp.StatusCode)
+		failure := audioanalysis.Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: resp.StatusCode}
+		var wire struct {
+			Error          string `json:"error"`
+			RequestID      string `json:"request_id"`
+			FailureSource  string `json:"failure_source"`
+			FailureCode    string `json:"failure_code"`
+			ProviderStatus int    `json:"provider_status"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&wire) == nil {
+			if requestIDPattern.MatchString(wire.RequestID) {
+				failure.RequestID = wire.RequestID
+			}
+			switch {
+			case wire.Error == "usage_limit" || wire.Error == "development_limit":
+				failure.Code = wire.Error
+				if wire.FailureSource == "gateway" && wire.FailureCode != "" {
+					failure.Code = wire.FailureCode
+				}
+			case wire.FailureSource == "gemini" || wire.FailureSource == "workers_ai":
+				failure.Source, failure.Code, failure.ProviderStatus = wire.FailureSource, wire.FailureCode, wire.ProviderStatus
+			}
+		}
+		return &audioanalysis.GatewayError{Failure: failure}
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(result)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(result); err != nil {
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}
+	}
+	return nil
 }

@@ -30,7 +30,7 @@ func (q *summaryQueue) CompleteAnalysis(_ context.Context, _ Job, result any) er
 	return nil
 }
 
-func (q *summaryQueue) FailAnalysis(_ context.Context, _ Job, dispatched bool) error {
+func (q *summaryQueue) FailAnalysis(_ context.Context, _ Job, dispatched bool, _ Failure) error {
 	q.dispatched = dispatched
 	return nil
 }

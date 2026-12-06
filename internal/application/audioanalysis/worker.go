@@ -62,11 +62,23 @@ type Summary struct {
 	Entities               []string `json:"entities"`
 }
 
+type Failure struct {
+	Source         string `json:"failure_source"`
+	Code           string `json:"failure_code"`
+	ProviderStatus int    `json:"provider_status,omitempty"`
+	GatewayStatus  int    `json:"gateway_status,omitempty"`
+	RequestID      string `json:"gateway_request_id,omitempty"`
+}
+
+type GatewayError struct{ Failure Failure }
+
+func (e *GatewayError) Error() string { return "AI Gateway inference request failed" }
+
 type Queue interface {
 	ClaimAnalysis(ctx context.Context) (*Job, error)
 	PermitAnalysis(ctx context.Context, job Job) error
 	CompleteAnalysis(ctx context.Context, job Job, result any) error
-	FailAnalysis(ctx context.Context, job Job, dispatched bool) error
+	FailAnalysis(ctx context.Context, job Job, dispatched bool, failure Failure) error
 }
 
 type Media interface {
@@ -102,8 +114,14 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	defer stop()
 	dispatched := false
 	result, runErr := w.process(work, *job, &dispatched)
+	failure := Failure{Source: "mitsubachi", Code: "prepare_failed"}
 	if runErr == nil {
 		runErr = w.Queue.CompleteAnalysis(work, *job, result)
+		failure.Code = "save_failed"
+	}
+	var gatewayError *GatewayError
+	if errors.As(runErr, &gatewayError) {
+		failure = gatewayError.Failure
 	}
 	if runErr == nil {
 		slog.Info("audio analysis completed", "analysis_id", job.ID, "operation", job.Operation,
@@ -115,7 +133,7 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 
 	fail, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return true, errors.Join(runErr, w.Queue.FailAnalysis(fail, *job, dispatched))
+	return true, errors.Join(runErr, w.Queue.FailAnalysis(fail, *job, dispatched, failure))
 }
 
 func (w Worker) process(ctx context.Context, job Job, dispatched *bool) (any, error) {
