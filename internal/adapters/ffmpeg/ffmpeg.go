@@ -1,4 +1,4 @@
-package audio
+package ffmpeg
 
 import (
 	"context"
@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 type MediaTools struct {
@@ -16,24 +18,17 @@ type MediaTools struct {
 	FFprobe string
 }
 
-type Metadata struct {
-	Codec      string
-	SampleRate int
-	Channels   int
-	Duration   time.Duration
-}
-
 // Probe accepts a staged local file and rejects containers with real video.
 // An attached album cover is permitted for audio formats that support one.
-func (t MediaTools) Probe(ctx context.Context, path string) (Metadata, error) {
+func (t MediaTools) Probe(ctx context.Context, path string) (audio.Metadata, error) {
 	if !filepath.IsAbs(path) {
-		return Metadata{}, fmt.Errorf("audio input must be an absolute local path")
+		return audio.Metadata{}, fmt.Errorf("audio input must be an absolute local path")
 	}
 	out, err := exec.CommandContext(ctx, t.FFprobe, "-v", "error", "-protocol_whitelist", "file",
 		"-show_entries", "stream=codec_name,codec_type,sample_rate,channels,duration:stream_disposition=attached_pic:format=duration",
 		"-of", "json", path).Output()
 	if err != nil {
-		return Metadata{}, fmt.Errorf("probe audio: %w", err)
+		return audio.Metadata{}, fmt.Errorf("probe audio: %w", err)
 	}
 	var info struct {
 		Streams []struct {
@@ -51,11 +46,11 @@ func (t MediaTools) Probe(ctx context.Context, path string) (Metadata, error) {
 		}
 	}
 	if err := json.Unmarshal(out, &info); err != nil {
-		return Metadata{}, fmt.Errorf("decode audio metadata: %w", err)
+		return audio.Metadata{}, fmt.Errorf("decode audio metadata: %w", err)
 	}
 	for _, stream := range info.Streams {
 		if stream.Type == "video" && stream.Disposition.AttachedPicture != 1 {
-			return Metadata{}, fmt.Errorf("video streams are not accepted")
+			return audio.Metadata{}, fmt.Errorf("video streams are not accepted")
 		}
 	}
 	for _, stream := range info.Streams {
@@ -69,19 +64,19 @@ func (t MediaTools) Probe(ctx context.Context, path string) (Metadata, error) {
 		}
 		if err != nil || math.IsNaN(seconds) || seconds <= 0 || seconds >= float64(math.MaxInt64)/float64(time.Second) ||
 			rate <= 0 || stream.Count <= 0 || stream.Codec == "" {
-			return Metadata{}, fmt.Errorf("audio metadata is incomplete or invalid")
+			return audio.Metadata{}, fmt.Errorf("audio metadata is incomplete or invalid")
 		}
-		return Metadata{Codec: stream.Codec, SampleRate: rate, Channels: stream.Count,
+		return audio.Metadata{Codec: stream.Codec, SampleRate: rate, Channels: stream.Count,
 			Duration: time.Duration(seconds * float64(time.Second))}, nil
 	}
-	return Metadata{}, fmt.Errorf("no audio stream found")
+	return audio.Metadata{}, fmt.Errorf("no audio stream found")
 }
 
-// Detect waits for FFmpeg to finish and discards intervals if decoding failed.
+// DetectSilence waits for FFmpeg to finish and discards intervals if decoding failed.
 // The caller supplies a context bounded by the job deadline.
-func (t MediaTools) Detect(ctx context.Context, path string, duration time.Duration, noiseDB float64,
-	minimumSilence, padding, minimumSpeech time.Duration) ([]Interval, error) {
-	if !filepath.IsAbs(path) || noiseDB < -120 || noiseDB > 0 || math.IsNaN(noiseDB) || minimumSilence <= 0 {
+func (t MediaTools) DetectSilence(ctx context.Context, path string, duration time.Duration, noiseDB float64,
+	minimumSilence time.Duration) ([]audio.Interval, error) {
+	if !filepath.IsAbs(path) || duration <= 0 || noiseDB < -120 || noiseDB > 0 || math.IsNaN(noiseDB) || minimumSilence <= 0 {
 		return nil, fmt.Errorf("invalid silence detection settings")
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -96,7 +91,7 @@ func (t MediaTools) Detect(ctx context.Context, path string, duration time.Durat
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start silence detection: %w", err)
 	}
-	speech, parseErr := SpeechIntervals(log, duration, padding, minimumSpeech)
+	silence, parseErr := parseSilence(log, duration)
 	if parseErr != nil {
 		cancel()
 	}
@@ -107,10 +102,10 @@ func (t MediaTools) Detect(ctx context.Context, path string, duration time.Durat
 	if runErr != nil {
 		return nil, fmt.Errorf("detect silence: %w", runErr)
 	}
-	return speech, nil
+	return silence, nil
 }
 
-func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, interval Interval, bitrateKbps int) error {
+func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, interval audio.Interval, bitrateKbps int) error {
 	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || interval.Start < 0 ||
 		interval.End <= interval.Start || bitrateKbps < 8 || bitrateKbps > 320 {
 		return fmt.Errorf("invalid MP3 encoding settings")

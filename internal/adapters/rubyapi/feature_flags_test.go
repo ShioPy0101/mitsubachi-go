@@ -1,4 +1,4 @@
-package featureflags
+package rubyapi
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/featureflags"
 )
 
 func TestRequireReadsFreshStateAndRejectsUnknownKeys(t *testing.T) {
@@ -19,18 +21,18 @@ func TestRequireReadsFreshStateAndRejectsUnknownKeys(t *testing.T) {
 	})}}
 	ctx := context.Background()
 	response = `{"data":{"ai_material_management":true,"audio_transcription":true}}`
-	if err := client.Require(ctx, 17, AIMaterialManagement, AudioTranscription); err != nil {
+	if err := featureflags.Require(ctx, client, 17, featureflags.AIMaterialManagement, featureflags.AudioTranscription); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Require(ctx, 17, "unknown"); !errors.Is(err, ErrDisabled) {
+	if err := featureflags.Require(ctx, client, 17, "unknown"); !errors.Is(err, featureflags.ErrDisabled) {
 		t.Fatalf("unknown feature: %v", err)
 	}
 	response = `{"data":{"ai_material_management":true,"audio_transcription":false}}`
-	if err := client.Require(ctx, 17, AIMaterialManagement, AudioTranscription); !errors.Is(err, ErrDisabled) {
+	if err := featureflags.Require(ctx, client, 17, featureflags.AIMaterialManagement, featureflags.AudioTranscription); !errors.Is(err, featureflags.ErrDisabled) {
 		t.Fatalf("stopped transcription: %v", err)
 	}
 	response = `{"data":null}`
-	if err := client.Require(ctx, 17, AudioTranscription); err == nil {
+	if err := featureflags.Require(ctx, client, 17, featureflags.AudioTranscription); err == nil {
 		t.Fatal("invalid response unexpectedly allowed the feature")
 	}
 }
