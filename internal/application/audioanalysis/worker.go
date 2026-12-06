@@ -1,0 +1,213 @@
+package audioanalysis
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
+)
+
+const (
+	chunkMS            = 55000
+	maxMP3Bytes        = 2 << 20
+	maxTranscriptRunes = 12000
+)
+
+type Job struct {
+	ID            int64  `json:"id"`
+	Operation     string `json:"operation"`
+	Token         string `json:"lease_token"`
+	SourcePath    string `json:"source_path"`
+	DurationMS    int64  `json:"duration_ms"`
+	Transcription string `json:"transcription"`
+}
+
+type Transcript struct {
+	RequestID     string   `json:"-"`
+	RequestIDs    []string `json:"gateway_request_ids,omitempty"`
+	Transcription string   `json:"transcription"`
+	Language      *string  `json:"language"`
+	Model         string   `json:"model"`
+	AudioMS       int64    `json:"audio_ms"`
+	RequestCount  int      `json:"request_count"`
+}
+
+type Summary struct {
+	RequestID string   `json:"gateway_request_id,omitempty"`
+	Summary   string   `json:"summary"`
+	Model     string   `json:"model"`
+	Category  string   `json:"category"`
+	Keywords  []string `json:"keywords"`
+	Entities  []string `json:"entities"`
+}
+
+type Queue interface {
+	ClaimAnalysis(ctx context.Context) (*Job, error)
+	PermitAnalysis(ctx context.Context, job Job) error
+	CompleteAnalysis(ctx context.Context, job Job, result any) error
+	FailAnalysis(ctx context.Context, job Job, dispatched bool) error
+}
+
+type Media interface {
+	Probe(ctx context.Context, path string) (audio.Metadata, error)
+	CopyMP3(ctx context.Context, source, destination string, interval audio.Interval) error
+}
+
+type Gateway interface {
+	Transcribe(ctx context.Context, mp3 []byte) (Transcript, error)
+	Summarize(ctx context.Context, transcript string) (Summary, error)
+}
+
+type Worker struct {
+	Queue   Queue
+	Gateway Gateway
+	Media   Media
+}
+
+func (w Worker) RunOne(ctx context.Context) (bool, error) {
+	if w.Gateway == nil {
+		return false, nil
+	}
+	claim, cancel := context.WithTimeout(ctx, 5*time.Second)
+	job, err := w.Queue.ClaimAnalysis(claim)
+	cancel()
+	if err != nil || job == nil {
+		return false, err
+	}
+
+	started := time.Now()
+	slog.Info("audio analysis started", "analysis_id", job.ID, "operation", job.Operation)
+	work, stop := context.WithTimeout(ctx, 10*time.Minute)
+	defer stop()
+	dispatched := false
+	result, runErr := w.process(work, *job, &dispatched)
+	if runErr == nil {
+		runErr = w.Queue.CompleteAnalysis(work, *job, result)
+	}
+	if runErr == nil {
+		slog.Info("audio analysis completed", "analysis_id", job.ID, "operation", job.Operation,
+			"elapsed_ms", time.Since(started).Milliseconds())
+		return true, nil
+	}
+	slog.Warn("audio analysis failed", "analysis_id", job.ID, "operation", job.Operation,
+		"dispatched", dispatched, "elapsed_ms", time.Since(started).Milliseconds())
+
+	fail, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return true, errors.Join(runErr, w.Queue.FailAnalysis(fail, *job, dispatched))
+}
+
+func (w Worker) process(ctx context.Context, job Job, dispatched *bool) (any, error) {
+	switch job.Operation {
+	case "transcription":
+		return w.transcribe(ctx, job, dispatched)
+	case "summary":
+		if err := w.Queue.PermitAnalysis(ctx, job); err != nil {
+			return nil, err
+		}
+		*dispatched = true
+		summary, err := w.Gateway.Summarize(ctx, job.Transcription)
+		if err == nil {
+			slog.Info("audio analysis inference completed", "analysis_id", job.ID, "operation", job.Operation,
+				"request_id", summary.RequestID, "model", summary.Model)
+		}
+		return summary, err
+	default:
+		return nil, errors.New("unsupported analysis operation")
+	}
+}
+
+func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Transcript, error) {
+	var result Transcript
+	metadata, err := w.Media.Probe(ctx, job.SourcePath)
+	duration := time.Duration(job.DurationMS) * time.Millisecond
+	if err != nil || metadata.Codec != "mp3" || duration <= 0 || duration > 2*time.Hour ||
+		(metadata.Duration-duration).Abs() > 500*time.Millisecond {
+		return result, errors.New("MP3 duration does not match the registered Drive segment")
+	}
+
+	const window = chunkMS * time.Millisecond
+	parts := (duration + window - 1) / window
+	var texts []string
+	path := job.SourcePath
+	if parts > 1 {
+		staging, err := os.MkdirTemp("", "mitsubachi-inference-")
+		if err != nil {
+			return result, err
+		}
+		defer os.RemoveAll(staging)
+		path = filepath.Join(staging, "chunk.mp3")
+	}
+	for i := time.Duration(0); i < parts; i++ {
+		if parts > 1 {
+			start := i * window
+			end := min((i+1)*window, metadata.Duration)
+			if i == parts-1 {
+				end = metadata.Duration
+			}
+			if err := w.Media.CopyMP3(ctx, job.SourcePath, path, audio.Interval{Start: start, End: end}); err != nil {
+				return result, err
+			}
+		}
+		mp3, err := readMP3(path)
+		if err != nil {
+			return result, err
+		}
+		if err := w.Queue.PermitAnalysis(ctx, job); err != nil {
+			return result, err
+		}
+		*dispatched = true
+		chunk, err := w.Gateway.Transcribe(ctx, mp3)
+		if err != nil {
+			return result, err
+		}
+		if parts > 1 {
+			if err := os.Remove(path); err != nil {
+				return result, err
+			}
+		}
+		slog.Info("audio analysis inference completed", "analysis_id", job.ID, "operation", job.Operation,
+			"request_id", chunk.RequestID, "model", chunk.Model, "chunk", i+1, "audio_ms", chunk.AudioMS)
+		if chunk.RequestID != "" {
+			result.RequestIDs = append(result.RequestIDs, chunk.RequestID)
+		}
+		result.AudioMS += chunk.AudioMS
+		result.RequestCount++
+		result.Model = chunk.Model
+		if result.Language == nil {
+			result.Language = chunk.Language
+		}
+		if text := strings.TrimSpace(chunk.Transcription); text != "" {
+			texts = append(texts, text)
+		}
+	}
+	result.Transcription = strings.Join(texts, "\n")
+	if len([]rune(result.Transcription)) > maxTranscriptRunes {
+		return result, errors.New("transcript exceeds the maximum supported length")
+	}
+	return result, nil
+}
+
+func readMP3(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxMP3Bytes {
+		return nil, fmt.Errorf("MP3 chunk exceeds the supported size")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxMP3Bytes+1))
+	if err != nil || len(data) > maxMP3Bytes {
+		return nil, errors.New("could not read a bounded MP3 chunk")
+	}
+	return data, nil
+}

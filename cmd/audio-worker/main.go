@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/ffmpeg"
+	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/gateway"
 	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/rubyapi"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
 )
@@ -20,11 +22,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	media := ffmpeg.MediaTools{
+		FFmpeg:  mediaTool("MEDIA_FFMPEG_PATH", "ffmpeg"),
+		FFprobe: mediaTool("MEDIA_FFPROBE_PATH", "ffprobe"),
+	}
+	analysis := audioanalysis.Worker{Queue: registry, Media: media}
+	if origin := os.Getenv("MITSUBACHI_AI_GATEWAY_URL"); origin != "" {
+		client, err := gateway.New(origin, os.Getenv("DEVKIT_GATEWAY_TOKEN"), os.Getenv("MITSUBACHI_AI_CLIENT_CERT"), os.Getenv("MITSUBACHI_AI_CLIENT_KEY"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		analysis.Gateway = client
+	}
 	worker := audiojobs.Worker{
-		Queue: registry,
-		Splitter: audiosplit.Splitter{Flags: registry, Media: ffmpeg.MediaTools{
-			FFmpeg: mediaTool("MEDIA_FFMPEG_PATH", "ffmpeg"), FFprobe: mediaTool("MEDIA_FFPROBE_PATH", "ffprobe"),
-		}},
+		Queue:    registry,
+		Splitter: audiosplit.Splitter{Flags: registry, Media: media},
 		Settings: audiosplit.Settings{
 			NoiseDB: -35, MinimumSilence: 500 * time.Millisecond, Padding: 150 * time.Millisecond,
 			MinimumSpeech: 250 * time.Millisecond, BitrateKbps: 96, MaximumDuration: 2 * time.Hour, MaximumSegments: 100,
@@ -42,7 +54,11 @@ func main() {
 			// FFmpeg and I/O errors can include local filenames. Log only the operation.
 			log.Printf("audio job operation failed (claimed=%t)", claimed)
 		}
-		if claimed && err == nil {
+		analyzed, analysisErr := analysis.RunOne(ctx)
+		if analysisErr != nil {
+			log.Printf("audio analysis operation failed (claimed=%t)", analyzed)
+		}
+		if (claimed && err == nil) || (analyzed && analysisErr == nil) {
 			continue
 		}
 		select {
