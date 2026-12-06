@@ -45,7 +45,7 @@ func New(rawOrigin, token, certificate, key string) (*Client, error) {
 	}
 	return &Client{
 		origin: origin, token: token,
-		http: &http.Client{Transport: transport, Timeout: 125 * time.Second,
+		http: &http.Client{Transport: transport, Timeout: 190 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
@@ -64,12 +64,15 @@ func (c *Client) Transcribe(ctx context.Context, data []byte) (audioanalysis.Tra
 	return wire.Transcript, err
 }
 
-func (c *Client) Summarize(ctx context.Context, transcript string) (audioanalysis.Summary, error) {
+func (c *Client) Summarize(ctx context.Context, transcript string, segments []audioanalysis.SpeechSegment) (audioanalysis.Summary, error) {
 	var result struct {
 		audioanalysis.Summary
 		ID string `json:"request_id"`
 	}
-	body, err := json.Marshal(map[string]string{"transcription": transcript})
+	body, err := json.Marshal(struct {
+		Transcription string                        `json:"transcription"`
+		Segments      []audioanalysis.SpeechSegment `json:"segments,omitempty"`
+	}{Transcription: transcript, Segments: segments})
 	if err != nil {
 		return result.Summary, err
 	}

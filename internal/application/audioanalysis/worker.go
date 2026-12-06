@@ -2,6 +2,7 @@ package audioanalysis
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,32 +22,44 @@ const (
 )
 
 type Job struct {
-	ID            int64  `json:"id"`
-	Operation     string `json:"operation"`
-	Token         string `json:"lease_token"`
-	SourcePath    string `json:"source_path"`
-	DurationMS    int64  `json:"duration_ms"`
-	Transcription string `json:"transcription"`
+	ID            int64           `json:"id"`
+	Operation     string          `json:"operation"`
+	Token         string          `json:"lease_token"`
+	SourcePath    string          `json:"source_path"`
+	DurationMS    int64           `json:"duration_ms"`
+	Transcription string          `json:"transcription"`
+	Segments      []SpeechSegment `json:"segments,omitempty"`
+}
+
+type SpeechSegment struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+	Text  string  `json:"text"`
 }
 
 type Transcript struct {
-	RequestID     string   `json:"-"`
-	RequestIDs    []string `json:"gateway_request_ids,omitempty"`
-	Transcription string   `json:"transcription"`
-	Language      *string  `json:"language"`
-	Model         string   `json:"model"`
-	AudioMS       int64    `json:"audio_ms"`
-	RequestCount  int      `json:"request_count"`
+	RequestID     string          `json:"-"`
+	RequestIDs    []string        `json:"gateway_request_ids,omitempty"`
+	Transcription string          `json:"transcription"`
+	Language      *string         `json:"language"`
+	Model         string          `json:"model"`
+	AudioMS       int64           `json:"audio_ms"`
+	RequestCount  int             `json:"request_count"`
+	Segments      []SpeechSegment `json:"segments,omitempty"`
 }
 
 type Summary struct {
-	FilenameTitle *string  `json:"filename_title,omitempty"`
-	RequestID     string   `json:"gateway_request_id,omitempty"`
-	Summary       string   `json:"summary"`
-	Model         string   `json:"model"`
-	Category      string   `json:"category"`
-	Keywords      []string `json:"keywords"`
-	Entities      []string `json:"entities"`
+	CorrectedTranscription *string  `json:"corrected_transcription,omitempty"`
+	CorrectionStatus       string   `json:"correction_status,omitempty"`
+	RailwayDataVersion     string   `json:"railway_data_version,omitempty"`
+	EstimatedCostMicroUSD  *int64   `json:"estimated_cost_micro_usd,omitempty"`
+	FilenameTitle          *string  `json:"filename_title,omitempty"`
+	RequestID              string   `json:"gateway_request_id,omitempty"`
+	Summary                string   `json:"summary"`
+	Model                  string   `json:"model"`
+	Category               string   `json:"category"`
+	Keywords               []string `json:"keywords"`
+	Entities               []string `json:"entities"`
 }
 
 type Queue interface {
@@ -63,7 +76,7 @@ type Media interface {
 
 type Gateway interface {
 	Transcribe(ctx context.Context, mp3 []byte) (Transcript, error)
-	Summarize(ctx context.Context, transcript string) (Summary, error)
+	Summarize(ctx context.Context, transcript string, segments []SpeechSegment) (Summary, error)
 }
 
 type Worker struct {
@@ -114,7 +127,7 @@ func (w Worker) process(ctx context.Context, job Job, dispatched *bool) (any, er
 			return nil, err
 		}
 		*dispatched = true
-		summary, err := w.Gateway.Summarize(ctx, job.Transcription)
+		summary, err := w.Gateway.Summarize(ctx, job.Transcription, job.Segments)
 		if err == nil {
 			slog.Info("audio analysis inference completed", "analysis_id", job.ID, "operation", job.Operation,
 				"request_id", summary.RequestID, "model", summary.Model)
@@ -137,6 +150,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	const window = chunkMS * time.Millisecond
 	parts := (duration + window - 1) / window
 	var texts []string
+	var timestampBytes int
 	encodedUntil := time.Duration(0)
 	path := job.SourcePath
 	if parts > 1 {
@@ -148,8 +162,8 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		path = filepath.Join(staging, "chunk.mp3")
 	}
 	for i := time.Duration(0); i < parts; i++ {
+		start := encodedUntil
 		if parts > 1 {
-			start := encodedUntil
 			end := min((i+1)*window, metadata.Duration)
 			if i == parts-1 || metadata.Duration-end < 500*time.Millisecond {
 				end = metadata.Duration
@@ -192,6 +206,19 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		}
 		if text := strings.TrimSpace(chunk.Transcription); text != "" {
 			texts = append(texts, text)
+		}
+		for _, segment := range chunk.Segments {
+			startSeconds := segment.Start + start.Seconds()
+			endSeconds := min(segment.End+start.Seconds(), duration.Seconds())
+			if startSeconds >= 0 && startSeconds < endSeconds && strings.TrimSpace(segment.Text) != "" {
+				entry := SpeechSegment{Start: startSeconds, End: endSeconds, Text: segment.Text}
+				body, err := json.Marshal(entry)
+				if err != nil || len(result.Segments) == 256 || timestampBytes+len(body)+3 > 32<<10 {
+					break
+				}
+				result.Segments = append(result.Segments, entry)
+				timestampBytes += len(body) + 1
+			}
 		}
 	}
 	result.Transcription = strings.Join(texts, "\n")

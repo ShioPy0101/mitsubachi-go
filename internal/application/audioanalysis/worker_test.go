@@ -43,7 +43,7 @@ func (g *fakeSummaryGateway) Transcribe(context.Context, []byte) (Transcript, er
 	return Transcript{}, errors.New("summary must not send any MP3")
 }
 
-func (g *fakeSummaryGateway) Summarize(_ context.Context, transcript string) (Summary, error) {
+func (g *fakeSummaryGateway) Summarize(_ context.Context, transcript string, _ []SpeechSegment) (Summary, error) {
 	g.calls++
 	if transcript != "Platform one." {
 		return Summary{}, errors.New("summary must receive the persisted transcript")
