@@ -1,0 +1,123 @@
+package rubyapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
+)
+
+const audioJobs = "http://ruby/internal/ai/v1/audio_jobs/"
+
+func (c *Client) Claim(ctx context.Context) (*audiojobs.Job, error) {
+	resp, err := c.postJob(ctx, audioJobs+"claim", "", nil, "", 0)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var reply struct {
+		Data *struct {
+			ID             int64  `json:"id"`
+			OrganizationID int64  `json:"organization_id"`
+			SourcePath     string `json:"source_path"`
+			Token          string `json:"lease_token"`
+		}
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply); err != nil {
+		return nil, fmt.Errorf("read job lease: %w", err)
+	}
+	if reply.Data == nil {
+		return nil, nil
+	}
+	job := audiojobs.Job(*reply.Data)
+	return &job, nil
+}
+
+func (c *Client) Fail(ctx context.Context, job audiojobs.Job) error {
+	resp, err := c.postJob(ctx, fmt.Sprintf("%s%d/fail", audioJobs, job.ID), job.Token, nil, "", 0)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	return err
+}
+
+func (c *Client) Complete(ctx context.Context, job audiojobs.Job, segments []audiosplit.Segment) error {
+	var buffer bytes.Buffer
+	form := multipart.NewWriter(&buffer)
+	ranges := make([][2]int64, len(segments))
+	for i, segment := range segments {
+		ranges[i] = [2]int64{segment.Interval.Start.Milliseconds(), segment.Interval.End.Milliseconds()}
+	}
+	raw, err := json.Marshal(ranges)
+	if err != nil {
+		return err
+	}
+	if err := form.WriteField("intervals", string(raw)); err != nil {
+		return err
+	}
+	var readers []io.Reader
+	var length int64
+	flush := func() {
+		length += int64(buffer.Len())
+		readers = append(readers, bytes.NewReader(bytes.Clone(buffer.Bytes())))
+		buffer.Reset()
+	}
+	for _, segment := range segments {
+		if _, err := form.CreateFormFile("files[]", filepath.Base(segment.Path)); err != nil {
+			return err
+		}
+		flush()
+		file, err := os.Open(segment.Path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		length += info.Size()
+		readers = append(readers, file)
+	}
+	if err := form.Close(); err != nil {
+		return err
+	}
+	flush()
+	resp, err := c.postJob(ctx, fmt.Sprintf("%s%d/complete", audioJobs, job.ID), job.Token,
+		io.MultiReader(readers...), form.FormDataContentType(), length)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	return err
+}
+
+func (c *Client) postJob(ctx context.Context, url, token string, body io.Reader, contentType string, length int64) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("X-AI-Lease", token)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", contentType)
+		req.ContentLength = length
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("audio job API: HTTP %d", resp.StatusCode)
+	}
+	return resp, nil
+}

@@ -27,7 +27,6 @@ func New(socket string) (*Client, error) {
 		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "unix", socket)
 		}},
-		Timeout: 3 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -36,6 +35,8 @@ func New(socket string) (*Client, error) {
 
 // Snapshot reads current effective flags from Ruby without caching them.
 func (c *Client) Snapshot(ctx context.Context, organizationID int64) (map[string]bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	url := fmt.Sprintf("http://ruby/internal/ai/v1/organizations/%d/feature_flags", organizationID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {

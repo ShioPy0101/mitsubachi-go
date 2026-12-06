@@ -18,11 +18,13 @@ type Media interface {
 }
 
 type Settings struct {
-	NoiseDB        float64
-	MinimumSilence time.Duration
-	Padding        time.Duration
-	MinimumSpeech  time.Duration
-	BitrateKbps    int
+	NoiseDB         float64
+	MinimumSilence  time.Duration
+	Padding         time.Duration
+	MinimumSpeech   time.Duration
+	BitrateKbps     int
+	MaximumDuration time.Duration
+	MaximumSegments int
 }
 
 type Segment struct {
@@ -51,6 +53,9 @@ func (s Splitter) Split(ctx context.Context, organizationID int64, source, stagi
 	if err != nil {
 		return Result{}, err
 	}
+	if settings.MaximumDuration > 0 && metadata.Duration > settings.MaximumDuration {
+		return Result{}, fmt.Errorf("source exceeds maximum audio duration")
+	}
 	silence, err := s.Media.DetectSilence(ctx, source, metadata.Duration, settings.NoiseDB, settings.MinimumSilence)
 	if err != nil {
 		return Result{}, err
@@ -60,6 +65,9 @@ func (s Splitter) Split(ctx context.Context, organizationID int64, source, stagi
 		return Result{}, err
 	}
 	result := Result{Source: metadata}
+	if settings.MaximumSegments > 0 && len(intervals) > settings.MaximumSegments {
+		return Result{}, fmt.Errorf("source exceeds maximum segment count")
+	}
 	for i, interval := range intervals {
 		destination := filepath.Join(stagingDir, fmt.Sprintf("segment_%03d.mp3", i+1))
 		if err := s.Media.EncodeMP3(ctx, source, destination, interval, settings.BitrateKbps); err != nil {

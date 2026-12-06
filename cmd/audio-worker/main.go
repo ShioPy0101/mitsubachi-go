@@ -1,0 +1,65 @@
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/ffmpeg"
+	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/rubyapi"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
+)
+
+func main() {
+	registry, err := rubyapi.New(os.Getenv("MITSUBACHI_AI_INTERNAL_SOCKET"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	worker := audiojobs.Worker{
+		Queue: registry,
+		Splitter: audiosplit.Splitter{Flags: registry, Media: ffmpeg.MediaTools{
+			FFmpeg: mediaTool("MEDIA_FFMPEG_PATH", "ffmpeg"), FFprobe: mediaTool("MEDIA_FFPROBE_PATH", "ffprobe"),
+		}},
+		Settings: audiosplit.Settings{
+			NoiseDB: -35, MinimumSilence: 500 * time.Millisecond, Padding: 150 * time.Millisecond,
+			MinimumSpeech: 250 * time.Millisecond, BitrateKbps: 96, MaximumDuration: 2 * time.Hour, MaximumSegments: 100,
+		},
+		Stage: func() (string, func(), error) {
+			dir, err := os.MkdirTemp("", "mitsubachi-audio-")
+			return dir, func() { _ = os.RemoveAll(dir) }, err
+		},
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	for ctx.Err() == nil {
+		claimed, err := worker.RunOne(ctx)
+		if err != nil {
+			// FFmpeg and I/O errors can include local filenames. Log only the operation.
+			log.Printf("audio job operation failed (claimed=%t)", claimed)
+		}
+		if claimed && err == nil {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func mediaTool(env, fallback string) string {
+	path := os.Getenv(env)
+	if path == "" {
+		path = fallback
+	}
+	executable, err := exec.LookPath(path)
+	if err != nil {
+		log.Fatalf("%s is unavailable", fallback)
+	}
+	return executable
+}
