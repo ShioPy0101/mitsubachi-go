@@ -12,6 +12,7 @@ const (
 	AudioAutoSplit       = "audio_auto_split"
 	AudioTranscription   = "audio_transcription"
 	AudioSearch          = "audio_search"
+	AudioBrowserVAD      = "audio_browser_vad"
 )
 
 var ErrDisabled = errors.New("required organization feature is disabled")

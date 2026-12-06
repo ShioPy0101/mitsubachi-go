@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 type Job struct {
@@ -13,6 +14,7 @@ type Job struct {
 	OrganizationID int64
 	SourcePath     string
 	Token          string
+	BrowserVAD     *audio.BrowserVAD
 }
 
 type Queue interface {
@@ -54,7 +56,7 @@ func (w Worker) process(ctx context.Context, job Job) error {
 		return err
 	}
 	defer cleanup()
-	result, err := w.Splitter.Split(ctx, job.OrganizationID, job.SourcePath, dir, w.Settings)
+	result, err := w.Splitter.Split(ctx, job.OrganizationID, job.SourcePath, dir, w.Settings, job.BrowserVAD)
 	if err != nil {
 		return err
 	}

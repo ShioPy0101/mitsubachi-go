@@ -34,7 +34,7 @@ func TestMediaToolsProcessAudio(t *testing.T) {
 	splitter := audiosplit.Splitter{Media: tools, Flags: enabledFlags{}}
 	split, err := splitter.Split(ctx, 17, original, dir, audiosplit.Settings{
 		NoiseDB: -35, MinimumSilence: 200 * time.Millisecond, BitrateKbps: 96,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

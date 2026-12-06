@@ -45,8 +45,12 @@ type Splitter struct {
 // Split starts by checking both required flags and writes segments into an
 // isolated staging directory owned and cleaned up by the caller, even on error.
 // A successful result may be used to register DriveItems with Ruby.
-func (s Splitter) Split(ctx context.Context, organizationID int64, source, stagingDir string, settings Settings) (Result, error) {
-	if err := featureflags.Require(ctx, s.Flags, organizationID, featureflags.AIMaterialManagement, featureflags.AudioAutoSplit); err != nil {
+func (s Splitter) Split(ctx context.Context, organizationID int64, source, stagingDir string, settings Settings, vad *audio.BrowserVAD) (Result, error) {
+	keys := []string{featureflags.AIMaterialManagement, featureflags.AudioAutoSplit}
+	if vad != nil {
+		keys = append(keys, featureflags.AudioBrowserVAD)
+	}
+	if err := featureflags.Require(ctx, s.Flags, organizationID, keys...); err != nil {
 		return Result{}, err
 	}
 	metadata, err := s.Media.Probe(ctx, source)
@@ -56,11 +60,16 @@ func (s Splitter) Split(ctx context.Context, organizationID int64, source, stagi
 	if settings.MaximumDuration > 0 && metadata.Duration > settings.MaximumDuration {
 		return Result{}, fmt.Errorf("source exceeds maximum audio duration")
 	}
-	silence, err := s.Media.DetectSilence(ctx, source, metadata.Duration, settings.NoiseDB, settings.MinimumSilence)
-	if err != nil {
-		return Result{}, err
+	var intervals []audio.Interval
+	if vad == nil {
+		silence, detectErr := s.Media.DetectSilence(ctx, source, metadata.Duration, settings.NoiseDB, settings.MinimumSilence)
+		if detectErr != nil {
+			return Result{}, detectErr
+		}
+		intervals, err = audio.SpeechIntervals(metadata.Duration, silence, settings.Padding, settings.MinimumSpeech)
+	} else {
+		intervals, err = vad.Intervals(metadata.Duration, settings.MaximumSegments)
 	}
-	intervals, err := audio.SpeechIntervals(metadata.Duration, silence, settings.Padding, settings.MinimumSpeech)
 	if err != nil {
 		return Result{}, err
 	}

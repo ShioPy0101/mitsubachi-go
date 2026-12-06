@@ -22,7 +22,7 @@ func TestSplitStopsBeforeUsingMediaWhenFlagsDenyIt(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// No Media adapter is configured: a denied operation must never invoke it.
 			splitter := Splitter{Flags: tt.flags}
-			if _, err := splitter.Split(t.Context(), 17, "source", "staging", Settings{}); !errors.Is(err, tt.want) {
+			if _, err := splitter.Split(t.Context(), 17, "source", "staging", Settings{}, nil); !errors.Is(err, tt.want) {
 				t.Fatalf("Split error = %v; want %v", err, tt.want)
 			}
 		})

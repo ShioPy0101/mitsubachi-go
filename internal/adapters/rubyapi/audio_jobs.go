@@ -13,6 +13,7 @@ import (
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 const audioJobs = "http://ruby/internal/ai/v1/audio_jobs/"
@@ -25,13 +26,14 @@ func (c *Client) Claim(ctx context.Context) (*audiojobs.Job, error) {
 	defer resp.Body.Close()
 	var reply struct {
 		Data *struct {
-			ID             int64  `json:"id"`
-			OrganizationID int64  `json:"organization_id"`
-			SourcePath     string `json:"source_path"`
-			Token          string `json:"lease_token"`
+			ID             int64             `json:"id"`
+			OrganizationID int64             `json:"organization_id"`
+			SourcePath     string            `json:"source_path"`
+			Token          string            `json:"lease_token"`
+			BrowserVAD     *audio.BrowserVAD `json:"browser_vad"`
 		}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&reply); err != nil {
 		return nil, fmt.Errorf("read job lease: %w", err)
 	}
 	if reply.Data == nil {
