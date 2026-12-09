@@ -1,0 +1,97 @@
+package collectionreview
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+)
+
+func TestValidateRequiresMatchingIDsAndEvidence(t *testing.T) {
+	title := "新得到着案内"
+	text := "次は新得です。"
+	input := Input{Items: []Item{{ID: 41, Raw: "次は新徳です。"}, {ID: 42, Raw: "運賃の案内"}}}
+	edit := Edit{ID: 41, Title: &title, Text: &text, Changes: []Change{{Before: "新徳", After: "新得", Reason: "別区間の行先と一致"}}}
+
+	t.Run("keeps unedited items and context evidence", func(t *testing.T) {
+		out := Result{Items: []Edit{edit, {ID: 42}}, Context: &GroupContext{
+			Hypotheses: []ContextPoint{{Description: "同じ移動区間の案内", ItemIDs: []int64{41, 42}}},
+		}}
+		if err := Validate(input, out); err != nil {
+			t.Fatal(err)
+		}
+		out.Context.Hypotheses[0].ItemIDs = []int64{999}
+		if err := Validate(input, out); err == nil {
+			t.Fatal("unrelated evidence was accepted")
+		}
+	})
+	t.Run("rejects duplicate IDs, invented source spellings and paths", func(t *testing.T) {
+		invalidTitle := "../新得"
+		for _, out := range []Result{
+			{Items: []Edit{edit, edit}},
+			{Items: []Edit{edit, {ID: 999}}},
+			{Items: []Edit{{ID: 41, Title: &invalidTitle}, {ID: 42}}},
+			{Items: []Edit{{ID: 41, Text: &text, Changes: []Change{{Before: "架空", After: "新得", Reason: "推定"}}}, {ID: 42}}},
+		} {
+			if err := Validate(input, out); err == nil {
+				t.Fatal("invalid plan was accepted")
+			}
+		}
+	})
+}
+
+func TestWorkerRetriesStoredPlanWithoutCallingProviderAgain(t *testing.T) {
+	input := Input{Items: []Item{{ID: 41, Raw: "案内"}}}
+	output := Result{Items: []Edit{{ID: 41}}}
+	store := &reviewStub{job: Job{ID: 1}, input: input, result: output, failApply: true}
+	worker := Worker{Store: store, Files: store, AI: store}
+	if _, err := worker.RunOne(context.Background()); err == nil || store.code != "review_apply_failed" {
+		t.Fatalf("expected application error, got %v (%s)", err, store.code)
+	}
+	store.failApply = false
+	if _, err := worker.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if store.requests != 1 || store.applies != 2 || store.code != "" {
+		t.Fatalf("retry executed the wrong steps: %+v", store)
+	}
+}
+
+type reviewStub struct {
+	job       Job
+	input     Input
+	result    Result
+	failApply bool
+	requests  int
+	applies   int
+	code      string
+}
+
+func (s *reviewStub) Claim(context.Context) (*Job, error) { return &s.job, nil }
+
+func (s *reviewStub) Checkpoint(_ context.Context, _ Job, input Input, result Result) error {
+	var inputErr, planErr error
+	s.job.Input, inputErr = json.Marshal(input)
+	s.job.Plan, planErr = json.Marshal(result)
+	return errors.Join(inputErr, planErr)
+}
+
+func (s *reviewStub) Finish(_ context.Context, _ Job, code string) error {
+	s.code = code
+	return nil
+}
+
+func (s *reviewStub) CollectionInput(context.Context, Job) (Input, error) { return s.input, nil }
+
+func (s *reviewStub) ReviewCollection(context.Context, Input) (Result, error) {
+	s.requests++
+	return s.result, nil
+}
+
+func (s *reviewStub) ApplyCollection(context.Context, Job) error {
+	s.applies++
+	if s.failApply {
+		return errors.New("could not apply the plan")
+	}
+	return nil
+}
