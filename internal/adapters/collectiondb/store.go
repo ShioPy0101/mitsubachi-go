@@ -13,7 +13,10 @@ import (
 )
 
 //go:embed migrations/0001_collection_reviews.sql
-var schema string
+var collectionSchema string
+
+//go:embed migrations/0002_browser_audio_runs.sql
+var browserRunSchema string
 
 type Store struct {
 	*pgxpool.Pool
@@ -27,15 +30,23 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		var applied bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=1)`).Scan(&applied); err != nil || applied {
-			return err
+		for index, migration := range []string{collectionSchema, browserRunSchema} {
+			version := index + 1
+			var applied bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
+				return err
+			}
+			if applied {
+				continue
+			}
+			if _, err := tx.Exec(ctx, migration, pgx.QueryExecModeSimpleProtocol); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO ai_collection_schema_migrations VALUES ($1)`, version); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `INSERT INTO ai_collection_schema_migrations VALUES (1)`)
-		return err
+		return nil
 	})
 }
 
