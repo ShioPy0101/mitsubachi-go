@@ -54,37 +54,36 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if databaseURL := os.Getenv("MITSUBACHI_AI_DATABASE_URL"); databaseURL != "" {
-		if review.AI == nil {
-			log.Fatal("collection review requires the AI gateway")
-		}
 		pool, err := pgxpool.New(ctx, databaseURL)
 		if err != nil {
-			log.Fatal("invalid collection review database configuration")
+			log.Fatal("invalid AI audio database configuration")
 		}
 		defer pool.Close()
 		store := collectiondb.Store{Pool: pool}
 		if err := store.Migrate(ctx); err != nil {
-			log.Fatal("collection review schema migration failed")
+			log.Fatal("AI audio schema migration failed")
 		}
-		review.Store = store
-		done := make(chan struct{})
-		defer func() { cancel(); <-done }()
-		go func() {
-			defer close(done)
-			for ctx.Err() == nil {
-				claimed, err := review.RunOne(ctx)
-				if err != nil {
-					log.Printf("collection review operation failed (claimed=%t)", claimed)
+		if review.AI != nil {
+			review.Store = store
+			done := make(chan struct{})
+			defer func() { cancel(); <-done }()
+			go func() {
+				defer close(done)
+				for ctx.Err() == nil {
+					claimed, err := review.RunOne(ctx)
+					if err != nil {
+						log.Printf("collection review operation failed (claimed=%t)", claimed)
+					}
+					if claimed && err == nil {
+						continue
+					}
+					select {
+					case <-ctx.Done():
+					case <-time.After(2 * time.Second):
+					}
 				}
-				if claimed && err == nil {
-					continue
-				}
-				select {
-				case <-ctx.Done():
-				case <-time.After(2 * time.Second):
-				}
-			}
-		}()
+			}()
+		}
 	}
 	for ctx.Err() == nil {
 		claimed, err := worker.RunOne(ctx)
