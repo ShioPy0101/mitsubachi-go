@@ -13,9 +13,12 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
 )
 
 var requestIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
+
+const collectionPath = "/v1/collection-reviews"
 
 type Client struct {
 	origin *url.URL
@@ -82,6 +85,17 @@ func (c *Client) Summarize(ctx context.Context, transcript string, segments []au
 	return result.Summary, err
 }
 
+func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.Input) (collectionreview.Result, error) {
+	var result collectionreview.Result
+	input.Snapshot = ""
+	body, err := json.Marshal(input)
+	if err != nil {
+		return result, err
+	}
+	err = c.request(ctx, collectionPath, "application/json", body, &result)
+	return result, err
+}
+
 func (c *Client) request(ctx context.Context, path, mediaType string, body []byte, result any) error {
 	url := *c.origin
 	url.Path = path
@@ -123,7 +137,11 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 		}
 		return &audioanalysis.GatewayError{Failure: failure}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(result); err != nil {
+	var limit int64 = 128 << 10
+	if path == collectionPath {
+		limit = 5 << 20
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(result); err != nil {
 		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}
 	}
 	return nil

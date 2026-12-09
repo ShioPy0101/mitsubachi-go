@@ -9,12 +9,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/collectiondb"
 	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/ffmpeg"
 	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/gateway"
 	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/rubyapi"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -27,12 +30,14 @@ func main() {
 		FFprobe: mediaTool("MEDIA_FFPROBE_PATH", "ffprobe"),
 	}
 	analysis := audioanalysis.Worker{Queue: registry, Media: media}
+	review := collectionreview.Worker{Files: registry}
 	if origin := os.Getenv("MITSUBACHI_AI_GATEWAY_URL"); origin != "" {
 		client, err := gateway.New(origin, os.Getenv("DEVKIT_GATEWAY_TOKEN"), os.Getenv("MITSUBACHI_AI_CLIENT_CERT"), os.Getenv("MITSUBACHI_AI_CLIENT_KEY"))
 		if err != nil {
 			log.Fatal(err)
 		}
 		analysis.Gateway = client
+		review.AI = client
 	}
 	worker := audiojobs.Worker{
 		Queue:    registry,
@@ -48,6 +53,39 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	if databaseURL := os.Getenv("MITSUBACHI_AI_DATABASE_URL"); databaseURL != "" {
+		if review.AI == nil {
+			log.Fatal("collection review requires the AI gateway")
+		}
+		pool, err := pgxpool.New(ctx, databaseURL)
+		if err != nil {
+			log.Fatal("invalid collection review database configuration")
+		}
+		defer pool.Close()
+		store := collectiondb.Store{Pool: pool}
+		if err := store.Migrate(ctx); err != nil {
+			log.Fatal("collection review schema migration failed")
+		}
+		review.Store = store
+		done := make(chan struct{})
+		defer func() { cancel(); <-done }()
+		go func() {
+			defer close(done)
+			for ctx.Err() == nil {
+				claimed, err := review.RunOne(ctx)
+				if err != nil {
+					log.Printf("collection review operation failed (claimed=%t)", claimed)
+				}
+				if claimed && err == nil {
+					continue
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+				}
+			}
+		}()
+	}
 	for ctx.Err() == nil {
 		claimed, err := worker.RunOne(ctx)
 		if err != nil {

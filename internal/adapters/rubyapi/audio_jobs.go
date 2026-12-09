@@ -110,6 +110,10 @@ func (c *Client) Complete(ctx context.Context, job audiojobs.Job, segments []aud
 	return err
 }
 
+type jobHTTPError struct{ status int }
+
+func (err jobHTTPError) Error() string { return fmt.Sprintf("audio job API: HTTP %d", err.status) }
+
 func (c *Client) postJob(ctx context.Context, url, token string, body io.Reader, contentType string, length int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
 	if err != nil {
@@ -128,7 +132,7 @@ func (c *Client) postJob(ctx context.Context, url, token string, body io.Reader,
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return nil, fmt.Errorf("audio job API: HTTP %d", resp.StatusCode)
+		return nil, jobHTTPError{status: resp.StatusCode}
 	}
 	return resp, nil
 }
