@@ -24,11 +24,17 @@ type Item struct {
 	Entities         []string `json:"entities"`
 }
 
+type Destination struct {
+	ID   int64  `json:"id"`
+	Path string `json:"path"`
+}
+
 type Input struct {
-	Snapshot string `json:"snapshot,omitempty"`
-	Source   string `json:"source_filename"`
-	Folder   string `json:"folder_name"`
-	Items    []Item `json:"items"`
+	Destinations []Destination `json:"destinations,omitempty"`
+	Snapshot     string        `json:"snapshot,omitempty"`
+	Source       string        `json:"source_filename"`
+	Folder       string        `json:"folder_name"`
+	Items        []Item        `json:"items"`
 }
 
 type Change struct {
@@ -45,9 +51,10 @@ type Edit struct {
 }
 
 type Result struct {
-	Folder  *string       `json:"folder_title"`
-	Items   []Edit        `json:"items"`
-	Context *GroupContext `json:"context,omitempty"`
+	DestinationID *int64        `json:"destination_id,omitempty"`
+	Folder        *string       `json:"folder_title"`
+	Items         []Edit        `json:"items"`
+	Context       *GroupContext `json:"context,omitempty"`
 }
 
 type GroupContext struct {
@@ -134,6 +141,18 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 func Validate(input Input, result Result) error {
 	if len(input.Items) == 0 || len(input.Items) != len(result.Items) || !validName(result.Folder) {
 		return errors.New("invalid collection result")
+	}
+	if result.DestinationID != nil {
+		allowed := false
+		for _, destination := range input.Destinations {
+			if destination.ID == *result.DestinationID {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return errors.New("collection references an unlisted destination")
+		}
 	}
 	expected := make(map[int64]string, len(input.Items))
 	for _, item := range input.Items {
