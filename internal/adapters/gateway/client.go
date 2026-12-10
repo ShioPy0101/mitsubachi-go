@@ -115,11 +115,12 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 	if resp.StatusCode != http.StatusOK {
 		failure := audioanalysis.Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: resp.StatusCode}
 		var wire struct {
-			Error          string `json:"error"`
-			RequestID      string `json:"request_id"`
-			FailureSource  string `json:"failure_source"`
-			FailureCode    string `json:"failure_code"`
-			ProviderStatus int    `json:"provider_status"`
+			Error             string `json:"error"`
+			RequestID         string `json:"request_id"`
+			FailureSource     string `json:"failure_source"`
+			FailureCode       string `json:"failure_code"`
+			ProviderStatus    int    `json:"provider_status"`
+			RetryAfterSeconds int    `json:"retry_after_seconds"`
 		}
 		if json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&wire) == nil {
 			if requestIDPattern.MatchString(wire.RequestID) {
@@ -134,6 +135,9 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 				}
 			case wire.FailureSource == "gemini" || wire.FailureSource == "workers_ai":
 				failure.Source, failure.Code, failure.ProviderStatus = wire.FailureSource, wire.FailureCode, wire.ProviderStatus
+				if wire.RetryAfterSeconds > 0 && wire.RetryAfterSeconds <= 301 {
+					failure.RetryAfterSeconds = wire.RetryAfterSeconds
+				}
 			}
 		}
 		return &audioanalysis.GatewayError{Failure: failure}
