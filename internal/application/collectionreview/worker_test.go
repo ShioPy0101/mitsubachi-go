@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 )
 
 func TestValidateRequiresMatchingIDsAndEvidence(t *testing.T) {
@@ -106,6 +108,10 @@ func (s *reviewStub) SaveProgress(_ context.Context, _ Job, input Input, progres
 	s.job.Progress, err = json.Marshal(progress)
 	s.job.Input, _ = json.Marshal(input)
 	return err
+}
+
+func (s *reviewStub) RecordProviderPosts(_ context.Context, _ Job, _ string, _ []audioanalysis.ProviderPost) error {
+	return nil
 }
 
 func (s *reviewStub) Finish(_ context.Context, _ Job, code string, _ error) error {

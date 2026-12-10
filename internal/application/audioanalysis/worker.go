@@ -49,26 +49,37 @@ type Transcript struct {
 }
 
 type Summary struct {
-	CorrectedTranscription *string  `json:"corrected_transcription,omitempty"`
-	CorrectionStatus       string   `json:"correction_status,omitempty"`
-	RailwayDataVersion     string   `json:"railway_data_version,omitempty"`
-	EstimatedCostMicroUSD  *int64   `json:"estimated_cost_micro_usd,omitempty"`
-	FilenameTitle          *string  `json:"filename_title,omitempty"`
-	RequestID              string   `json:"gateway_request_id,omitempty"`
-	Summary                string   `json:"summary"`
-	Model                  string   `json:"model"`
-	Category               string   `json:"category"`
-	Keywords               []string `json:"keywords"`
-	Entities               []string `json:"entities"`
+	ProviderPosts          []ProviderPost `json:"provider_posts,omitempty"`
+	CorrectedTranscription *string        `json:"corrected_transcription,omitempty"`
+	CorrectionStatus       string         `json:"correction_status,omitempty"`
+	RailwayDataVersion     string         `json:"railway_data_version,omitempty"`
+	EstimatedCostMicroUSD  *int64         `json:"estimated_cost_micro_usd,omitempty"`
+	FilenameTitle          *string        `json:"filename_title,omitempty"`
+	RequestID              string         `json:"gateway_request_id,omitempty"`
+	Summary                string         `json:"summary"`
+	Model                  string         `json:"model"`
+	Category               string         `json:"category"`
+	Keywords               []string       `json:"keywords"`
+	Entities               []string       `json:"entities"`
+}
+
+type ProviderPost struct {
+	Destination       string          `json:"destination"`
+	SentAt            time.Time       `json:"sent_at"`
+	GatewayRequestID  string          `json:"gateway_request_id"`
+	ProviderRequestID string          `json:"provider_request_id,omitempty"`
+	Status            *int            `json:"status"`
+	Body              json.RawMessage `json:"body"`
 }
 
 type Failure struct {
-	Source            string `json:"failure_source"`
-	Code              string `json:"failure_code"`
-	ProviderStatus    int    `json:"provider_status,omitempty"`
-	GatewayStatus     int    `json:"gateway_status,omitempty"`
-	RequestID         string `json:"gateway_request_id,omitempty"`
-	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
+	ProviderPosts     []ProviderPost `json:"provider_posts,omitempty"`
+	Source            string         `json:"failure_source"`
+	Code              string         `json:"failure_code"`
+	ProviderStatus    int            `json:"provider_status,omitempty"`
+	GatewayStatus     int            `json:"gateway_status,omitempty"`
+	RequestID         string         `json:"gateway_request_id,omitempty"`
+	RetryAfterSeconds int            `json:"retry_after_seconds,omitempty"`
 }
 
 type GatewayError struct{ Failure Failure }
@@ -119,6 +130,9 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	if runErr == nil {
 		runErr = w.Queue.CompleteAnalysis(work, *job, result)
 		failure.Code = "save_failed"
+		if summary, ok := result.(Summary); ok {
+			failure.ProviderPosts = summary.ProviderPosts
+		}
 	}
 	var gatewayError *GatewayError
 	if errors.As(runErr, &gatewayError) {

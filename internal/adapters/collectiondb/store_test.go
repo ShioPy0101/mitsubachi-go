@@ -187,6 +187,21 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("saved stage audit missing: %d %v", count, err)
 	}
 
+	posts := []audioanalysis.ProviderPost{{
+		Destination: "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent",
+		SentAt:      time.Now(), GatewayRequestID: "request-id",
+		Body: []byte(`{"contents":[null]}`),
+	}}
+	if err := store.RecordProviderPosts(ctx, *job, "organization", posts); err != nil {
+		t.Fatal(err)
+	}
+	var stage, body string
+	if err := pool.QueryRow(ctx, `SELECT details->>'stage', details->'provider_posts'->0->'body'->>'contents'
+		FROM ai_audit_events WHERE audio_job_id=1 AND organization_id=7 AND actor_user_id=27 AND event='provider_post'`).
+		Scan(&stage, &body); err != nil || stage != "organization" || body != "[null]" {
+		t.Fatalf("provider POST audit missing: %q %q %v", stage, body, err)
+	}
+
 	var empty string
 	if err := pool.QueryRow(ctx, `SELECT state FROM ai_audio_collection_reviews WHERE audio_job_id=3`).Scan(&empty); err != nil || empty != "skipped" {
 		t.Fatalf("empty collection was not skipped: %s %v", empty, err)

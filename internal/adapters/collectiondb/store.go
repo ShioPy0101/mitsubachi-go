@@ -150,6 +150,18 @@ func (s Store) SaveProgress(ctx context.Context, job collectionreview.Job, input
 	return err
 }
 
+func (s Store) RecordProviderPosts(ctx context.Context, job collectionreview.Job, stage string, posts []audioanalysis.ProviderPost) error {
+	_, err := s.Exec(ctx, `
+		INSERT INTO ai_audit_events (organization_id, actor_user_id, audio_job_id, event, operation, details, created_at)
+		SELECT job.organization_id, membership.user_id, job.id, 'provider_post', 'collection_review',
+		    jsonb_strip_nulls(jsonb_build_object('stage', NULLIF($2::text, ''))) || jsonb_build_object('provider_posts', $3::jsonb), now()
+		FROM ai_audio_jobs AS job
+		LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
+		WHERE job.id=$1
+	`, job.ID, stage, posts)
+	return err
+}
+
 func (s Store) Checkpoint(ctx context.Context, job collectionreview.Job, input collectionreview.Input, result collectionreview.Result) error {
 	changed, err := s.Exec(ctx, `
 		UPDATE ai_audio_collection_reviews SET state='applying', input=$3, result=$4, updated_at=now()
@@ -167,6 +179,7 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 		var upstream *audioanalysis.GatewayError
 		if errors.As(cause, &upstream) {
 			failure = upstream.Failure
+			failure.ProviderPosts = nil
 		}
 		// Only a confirmed requests-per-minute rejection can leave the review queued.
 		rpm := code == "review_provider_failed" && failure.Source == "gemini" &&

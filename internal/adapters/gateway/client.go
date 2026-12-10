@@ -115,17 +115,28 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "connection_failed"}}
 	}
 	defer resp.Body.Close()
+	limit := int64(128 << 10)
+	canHavePosts := path == collectionPath || path == "/v1/summaries"
+	if canHavePosts {
+		limit = 8 << 20
+	}
 	if resp.StatusCode != http.StatusOK {
 		failure := audioanalysis.Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: resp.StatusCode}
 		var wire struct {
-			Error             string `json:"error"`
-			RequestID         string `json:"request_id"`
-			FailureSource     string `json:"failure_source"`
-			FailureCode       string `json:"failure_code"`
-			ProviderStatus    int    `json:"provider_status"`
-			RetryAfterSeconds int    `json:"retry_after_seconds"`
+			Error             string                       `json:"error"`
+			RequestID         string                       `json:"request_id"`
+			FailureSource     string                       `json:"failure_source"`
+			FailureCode       string                       `json:"failure_code"`
+			ProviderStatus    int                          `json:"provider_status"`
+			RetryAfterSeconds int                          `json:"retry_after_seconds"`
+			ProviderPosts     []audioanalysis.ProviderPost `json:"provider_posts"`
 		}
-		if json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&wire) == nil {
+		errorLimit := int64(4 << 10)
+		if canHavePosts {
+			errorLimit = limit
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, errorLimit)).Decode(&wire) == nil {
+			failure.ProviderPosts = wire.ProviderPosts
 			if requestIDPattern.MatchString(wire.RequestID) {
 				failure.RequestID = wire.RequestID
 			}
@@ -144,10 +155,6 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 			}
 		}
 		return &audioanalysis.GatewayError{Failure: failure}
-	}
-	var limit int64 = 128 << 10
-	if path == collectionPath {
-		limit = 5 << 20
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(result); err != nil {
 		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}
