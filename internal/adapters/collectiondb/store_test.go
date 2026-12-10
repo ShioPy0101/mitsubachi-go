@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,11 +50,16 @@ func TestCollectionQueue(t *testing.T) {
 		}
 	}
 	execute(`
-		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint);
+		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint,
+			organization_id bigint, organization_membership_id bigint, source_id bigint);
+		CREATE TABLE organization_memberships(id bigint PRIMARY KEY, user_id bigint);
+		CREATE TABLE ai_audit_events(organization_id bigint, actor_user_id bigint, audio_job_id bigint,
+			event text, operation text, details jsonb, created_at timestamptz);
+		INSERT INTO organization_memberships VALUES (17, 27);
 		CREATE TABLE ai_audio_segments(id bigint PRIMARY KEY, ai_audio_job_id bigint);
 		CREATE TABLE ai_audio_analyses(ai_audio_segment_id bigint PRIMARY KEY,
 			transcription_state text, transcription text, summary_state text, summary jsonb);
-		INSERT INTO ai_audio_jobs VALUES (1,'completed',1),(2,'completed',2),(3,'completed',NULL);
+		INSERT INTO ai_audio_jobs VALUES (1,'completed',1,7,17,37),(2,'completed',2,7,17,38),(3,'completed',NULL,7,17,39);
 		INSERT INTO ai_audio_segments VALUES (11,1),(12,1),(21,2);
 		INSERT INTO ai_audio_analyses VALUES
 			(11,'succeeded','音声1','succeeded','{}'),
@@ -78,8 +84,19 @@ func TestCollectionQueue(t *testing.T) {
 	if err := store.Checkpoint(ctx, *job, in, out); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Finish(ctx, *job, "review_apply_failed"); err != nil {
+	provider := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
+		Source: "gemini", Code: "provider_invalid_request", ProviderStatus: 400, GatewayStatus: 502,
+	}}
+	if err := store.Finish(ctx, *job, "review_provider_failed", provider); err != nil {
 		t.Fatal(err)
+	}
+	var source, code string
+	if err := pool.QueryRow(ctx, `
+		SELECT details->>'failure_source', details->>'failure_code'
+		FROM ai_audit_events WHERE audio_job_id=2 AND organization_id=7 AND actor_user_id=27
+		  AND event='failed' AND operation='collection_review' AND details->>'reason'='review_provider_failed'
+	`).Scan(&source, &code); err != nil || source != "gemini" || code != "provider_invalid_request" {
+		t.Fatalf("provider failure audit missing: %s %s %v", source, code, err)
 	}
 	execute(`SELECT retry_ai_audio_collection_review(2)`)
 	retry, err := store.Claim(ctx)
@@ -90,7 +107,7 @@ func TestCollectionQueue(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT finish_ai_audio_collection_apply($1,$2)`, retry.ID, retry.Token).Scan(&finished); err != nil || !finished {
 		t.Fatalf("application did not finish: %v", err)
 	}
-	if err := store.Finish(ctx, *retry, "review_apply_failed"); err != nil {
+	if err := store.Finish(ctx, *retry, "review_apply_failed", nil); err != nil {
 		t.Fatal(err)
 	}
 	execute(`UPDATE ai_audio_analyses
@@ -100,6 +117,15 @@ func TestCollectionQueue(t *testing.T) {
 	if err != nil || job == nil || job.ID != 1 {
 		t.Fatalf("collection not ready after summarizing its last segment with the original text: %s %v", fmt.Sprint(job), err)
 	}
+	execute(`UPDATE ai_audio_collection_reviews SET lease_expires_at=now()-interval '1 second' WHERE audio_job_id=1`)
+	if _, err := store.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE details->>'reason'='review_timeout'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expired review audit missing: %d %v", count, err)
+	}
+
 	var empty string
 	if err := pool.QueryRow(ctx, `SELECT state FROM ai_audio_collection_reviews WHERE audio_job_id=3`).Scan(&empty); err != nil || empty != "skipped" {
 		t.Fatalf("empty collection was not skipped: %s %v", empty, err)

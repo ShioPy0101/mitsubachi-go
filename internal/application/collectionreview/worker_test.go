@@ -40,6 +40,31 @@ func TestValidateRequiresMatchingIDsAndEvidence(t *testing.T) {
 	})
 }
 
+func TestValidateKeepsEachEditInsideItsCorrectedSegment(t *testing.T) {
+	corrected := "次は新徳です。反対方向は帯広行きです。"
+	revised := "次は新得です。反対方向は帯広行きです。"
+	invented := revised + "乗り換えは不要です。"
+	input := Input{Items: []Item{
+		{ID: 41, Raw: "次が新徳です。反対方向は帯広行きです。", Corrected: &corrected},
+		{ID: 42, Raw: "新得から発車します。乗り換えは不要です。"},
+	}}
+	edit := Edit{ID: 41, Text: &revised, Changes: []Change{
+		{Before: "新徳", After: "新得", Reason: "次の区間の発車駅と一致"},
+	}}
+	if err := Validate(input, Result{Items: []Edit{edit, {ID: 42}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []Result{
+		{Items: []Edit{{ID: 42}, edit}},
+		{Items: []Edit{{ID: 41, Text: &invented, Changes: edit.Changes}, {ID: 42}}},
+		{Items: []Edit{{ID: 41, Text: &revised}, {ID: 42}}},
+	} {
+		if err := Validate(input, result); err == nil {
+			t.Fatalf("accepted an ungrounded or reordered edit: %+v", result)
+		}
+	}
+}
+
 func TestWorkerRetriesStoredPlanWithoutCallingProviderAgain(t *testing.T) {
 	input := Input{Items: []Item{{ID: 41, Raw: "案内"}}}
 	output := Result{Items: []Edit{{ID: 41}}}
@@ -76,7 +101,7 @@ func (s *reviewStub) Checkpoint(_ context.Context, _ Job, input Input, result Re
 	return errors.Join(inputErr, planErr)
 }
 
-func (s *reviewStub) Finish(_ context.Context, _ Job, code string) error {
+func (s *reviewStub) Finish(_ context.Context, _ Job, code string, _ error) error {
 	s.code = code
 	return nil
 }

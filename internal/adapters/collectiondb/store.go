@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -50,12 +52,25 @@ func (s Store) Migrate(ctx context.Context) error {
 	})
 }
 
+const auditFailedReviews = `
+	INSERT INTO ai_audit_events (organization_id, actor_user_id, audio_job_id, event, operation, details, created_at)
+	SELECT job.organization_id, membership.user_id, job.id, 'failed', 'collection_review',
+	       jsonb_strip_nulls(jsonb_build_object('reason', failed.error_code, 'source_id', job.source_id,
+	                                           'output_folder_id', job.output_folder_id)) || failed.metadata, now()
+	FROM failed
+	JOIN ai_audio_jobs AS job ON job.id=failed.audio_job_id
+	LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
+`
+
 func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
 	if _, err := s.Exec(ctx, `
-		UPDATE ai_audio_collection_reviews
-		SET state='failed', error_code='review_timeout', lease_token=NULL, lease_expires_at=NULL, updated_at=now()
-		WHERE state IN ('running','applying') AND lease_expires_at <= now()
-	`); err != nil {
+		WITH failed AS (
+			UPDATE ai_audio_collection_reviews
+			SET state='failed', error_code='review_timeout', lease_token=NULL, lease_expires_at=NULL, updated_at=now()
+			WHERE state IN ('running','applying') AND lease_expires_at <= now()
+			RETURNING audio_job_id, error_code, '{"failure_source":"mitsubachi","failure_code":"review_timeout"}'::jsonb AS metadata
+		)
+	`+auditFailedReviews); err != nil {
 		return nil, err
 	}
 	if _, err := s.Exec(ctx, `
@@ -111,22 +126,38 @@ func (s Store) Checkpoint(ctx context.Context, job collectionreview.Job, input c
 	return err
 }
 
-func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string) error {
-	state := "succeeded"
+func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string, cause error) error {
 	if code != "" {
-		state = "failed"
-	}
-	changed, err := s.Exec(ctx, `
-		UPDATE ai_audio_collection_reviews
-		SET state=$3, error_code=nullif($4,''), lease_token=NULL, lease_expires_at=NULL, updated_at=now()
-		WHERE audio_job_id=$1 AND lease_token=$2 AND state IN ('running','applying') AND lease_expires_at > now()
-	`, job.ID, job.Token, state, code)
-	if err == nil && changed.RowsAffected() != 1 {
-		var applied bool
-		err = s.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_audio_collection_reviews WHERE audio_job_id=$1 AND state='succeeded')`, job.ID).Scan(&applied)
-		if err == nil && !applied {
-			err = errors.New("collection review lease expired")
+		failure := audioanalysis.Failure{Source: "mitsubachi", Code: code}
+		var upstream *audioanalysis.GatewayError
+		if errors.As(cause, &upstream) {
+			failure = upstream.Failure
+		}
+		metadata, err := json.Marshal(failure)
+		if err != nil {
+			return err
+		}
+		changed, err := s.Exec(ctx, `
+			WITH failed AS (
+				UPDATE ai_audio_collection_reviews
+				SET state='failed', error_code=$3, lease_token=NULL, lease_expires_at=NULL, updated_at=now()
+				WHERE audio_job_id=$1 AND lease_token=$2 AND state IN ('running','applying') AND lease_expires_at > now()
+				RETURNING audio_job_id, error_code, $4::jsonb AS metadata
+			)
+		`+auditFailedReviews, job.ID, job.Token, code, metadata)
+		if err != nil || changed.RowsAffected() == 1 {
+			return err
 		}
 	}
-	return err
+
+	// Rails commits the file updates, success state and audit event together.
+	// A lost response from Rails must not turn that completed review into a failure.
+	var applied bool
+	if err := s.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_audio_collection_reviews WHERE audio_job_id=$1 AND state='succeeded')`, job.ID).Scan(&applied); err != nil {
+		return err
+	}
+	if !applied {
+		return errors.New("collection review lease expired or application did not finish")
+	}
+	return nil
 }

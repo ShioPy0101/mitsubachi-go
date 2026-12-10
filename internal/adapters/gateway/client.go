@@ -126,7 +126,8 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 				failure.RequestID = wire.RequestID
 			}
 			switch {
-			case wire.Error == "usage_limit" || wire.Error == "development_limit":
+			case wire.Error == "usage_limit" || wire.Error == "development_limit" ||
+				wire.Error == "meter_unavailable" || wire.Error == "inference_paused":
 				failure.Code = wire.Error
 				if wire.FailureSource == "gateway" && wire.FailureCode != "" {
 					failure.Code = wire.FailureCode

@@ -78,7 +78,7 @@ type Job struct {
 type Store interface {
 	Claim(context.Context) (*Job, error)
 	Checkpoint(context.Context, Job, Input, Result) error
-	Finish(context.Context, Job, string) error
+	Finish(context.Context, Job, string, error) error
 }
 
 type Files interface {
@@ -102,16 +102,16 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	fail := func(code string, cause error) (bool, error) {
-		return true, errors.Join(cause, w.Store.Finish(ctx, *job, code))
+		return true, errors.Join(cause, w.Store.Finish(ctx, *job, code, cause))
 	}
 	var input Input
 	var result Result
 	if len(job.Plan) > 0 {
 		if err := errors.Join(json.Unmarshal(job.Input, &input), json.Unmarshal(job.Plan, &result)); err != nil {
-			return fail("review_invalid", err)
+			return fail("review_apply_rejected", err)
 		}
 		if err := Validate(input, result); err != nil {
-			return fail("review_invalid", err)
+			return fail("review_apply_rejected", err)
 		}
 	} else {
 		input, err = w.Files.CollectionInput(ctx, *job)
@@ -126,7 +126,7 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 			return fail("review_invalid", err)
 		}
 		if err := w.Store.Checkpoint(ctx, *job, input, result); err != nil {
-			return true, err
+			return fail("review_checkpoint_failed", err)
 		}
 	}
 	if err := w.Files.ApplyCollection(ctx, *job); err != nil {
@@ -135,7 +135,7 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		}
 		return fail("review_apply_failed", err)
 	}
-	return true, w.Store.Finish(ctx, *job, "")
+	return true, w.Store.Finish(ctx, *job, "", nil)
 }
 
 func Validate(input Input, result Result) error {
@@ -156,14 +156,11 @@ func Validate(input Input, result Result) error {
 	}
 	expected := make(map[int64]string, len(input.Items))
 	for _, item := range input.Items {
-		provenance := item.Raw
-		if item.Corrected != nil {
-			provenance += "\n" + *item.Corrected
+		transcript := item.Raw
+		if item.Corrected != nil && strings.TrimSpace(*item.Corrected) != "" {
+			transcript = *item.Corrected
 		}
-		if item.Formatted != nil {
-			provenance += "\n" + *item.Formatted
-		}
-		expected[item.ID] = provenance
+		expected[item.ID] = transcript
 	}
 	if result.Context != nil {
 		for _, points := range [][]ContextPoint{result.Context.Observations, result.Context.Hypotheses} {
@@ -182,23 +179,51 @@ func Validate(input Input, result Result) error {
 			}
 		}
 	}
-	for _, edit := range result.Items {
-		provenance, exists := expected[edit.ID]
-		if !exists || !validName(edit.Title) || len(edit.Changes) > 50 ||
-			(edit.Text != nil && (strings.TrimSpace(*edit.Text) == "" || utf8.RuneCountInString(*edit.Text) > 18_000 || strings.TrimSpace(provenance) == "")) {
+	for index, edit := range result.Items {
+		transcript, exists := expected[edit.ID]
+		if !exists || edit.ID != input.Items[index].ID || !validName(edit.Title) || len(edit.Changes) > 50 {
 			return errors.New("invalid collection edit")
 		}
-		for _, change := range edit.Changes {
-			if change.Before == "" || change.After == "" || change.After == change.Before ||
-				strings.TrimSpace(change.Reason) == "" || !strings.Contains(provenance, change.Before) ||
-				edit.Text == nil || !strings.Contains(*edit.Text, change.After) ||
-				utf8.RuneCountInString(change.Reason) > 300 {
-				return errors.New("invalid collection correction")
+		if edit.Text == nil {
+			if len(edit.Changes) != 0 {
+				return errors.New("missing text for a collection correction")
 			}
+		} else if strings.TrimSpace(*edit.Text) == "" || utf8.RuneCountInString(*edit.Text) > 18_000 ||
+			!matchesTextEdits(transcript, *edit.Text, edit.Changes) {
+			return errors.New("collection text contains an undeclared correction")
 		}
 		delete(expected, edit.ID)
 	}
 	return nil
+}
+
+// matchesTextEdits preserves the text between the declared replacements, including
+// later occurrences of the same phrase that the review decided to leave alone.
+func matchesTextEdits(original, revised string, changes []Change) bool {
+	for _, change := range changes {
+		if change.Before == "" || change.After == "" || change.Before == change.After ||
+			strings.TrimSpace(change.Reason) == "" || utf8.RuneCountInString(change.Reason) > 300 {
+			return false
+		}
+		prefix := 0
+		for prefix < min(len(original), len(revised)) && original[prefix] == revised[prefix] {
+			prefix++
+		}
+		for offset := 0; ; {
+			match := strings.Index(original[offset:], change.Before)
+			if match < 0 || offset+match > prefix {
+				return false
+			}
+			start := offset + match
+			if strings.HasPrefix(revised[start:], change.After) {
+				original = original[start+len(change.Before):]
+				revised = revised[start+len(change.After):]
+				break
+			}
+			offset = start + len(change.Before)
+		}
+	}
+	return original == revised
 }
 
 func validName(name *string) bool {
