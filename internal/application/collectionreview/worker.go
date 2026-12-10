@@ -30,6 +30,9 @@ type Destination struct {
 }
 
 type Input struct {
+	GroupContext []string      `json:"group_context,omitempty"`
+	Stage        string        `json:"stage,omitempty"`
+	FolderHint   *string       `json:"folder_hint,omitempty"`
 	Destinations []Destination `json:"destinations,omitempty"`
 	Snapshot     string        `json:"snapshot,omitempty"`
 	Source       string        `json:"source_filename"`
@@ -44,13 +47,19 @@ type Change struct {
 }
 
 type Edit struct {
-	ID      int64    `json:"id"`
-	Text    *string  `json:"text"`
-	Title   *string  `json:"title"`
-	Changes []Change `json:"changes"`
+	Category  *string  `json:"category,omitempty"`
+	Entities  []string `json:"entities,omitempty"`
+	Keywords  []string `json:"keywords,omitempty"`
+	Summary   *string  `json:"summary,omitempty"`
+	Formatted *string  `json:"formatted,omitempty"`
+	ID        int64    `json:"id"`
+	Text      *string  `json:"text"`
+	Title     *string  `json:"title"`
+	Changes   []Change `json:"changes"`
 }
 
 type Result struct {
+	RequestID     string        `json:"request_id,omitempty"`
 	DestinationID *int64        `json:"destination_id,omitempty"`
 	Folder        *string       `json:"folder_title"`
 	Items         []Edit        `json:"items"`
@@ -69,15 +78,18 @@ type ContextPoint struct {
 }
 
 type Job struct {
-	ID    int64
-	Token string
-	Input json.RawMessage
-	Plan  json.RawMessage
+	TwoStage bool
+	Progress json.RawMessage
+	ID       int64
+	Token    string
+	Input    json.RawMessage
+	Plan     json.RawMessage
 }
 
 type Store interface {
 	Claim(context.Context) (*Job, error)
 	Checkpoint(context.Context, Job, Input, Result) error
+	SaveProgress(context.Context, Job, Input, Progress, string, string, int) error
 	Finish(context.Context, Job, string, error) error
 }
 
@@ -118,7 +130,11 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		if err != nil {
 			return fail("review_source_unavailable", err)
 		}
-		result, err = w.AI.ReviewCollection(ctx, input)
+		if job.TwoStage {
+			result, err = w.runStages(ctx, *job, input)
+		} else {
+			result, err = w.AI.ReviewCollection(ctx, input)
+		}
 		if err != nil {
 			return fail("review_provider_failed", err)
 		}

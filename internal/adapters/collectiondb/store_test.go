@@ -51,7 +51,7 @@ func TestCollectionQueue(t *testing.T) {
 	}
 	execute(`
 		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint,
-			organization_id bigint, organization_membership_id bigint, source_id bigint);
+			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb);
 		CREATE TABLE organization_memberships(id bigint PRIMARY KEY, user_id bigint);
 		CREATE TABLE ai_audit_events(organization_id bigint, actor_user_id bigint, audio_job_id bigint,
 			event text, operation text, details jsonb, created_at timestamptz);
@@ -59,7 +59,7 @@ func TestCollectionQueue(t *testing.T) {
 		CREATE TABLE ai_audio_segments(id bigint PRIMARY KEY, ai_audio_job_id bigint);
 		CREATE TABLE ai_audio_analyses(ai_audio_segment_id bigint PRIMARY KEY,
 			transcription_state text, transcription text, summary_state text, summary jsonb);
-		INSERT INTO ai_audio_jobs VALUES (1,'completed',1,7,17,37),(2,'completed',2,7,17,38),(3,'completed',NULL,7,17,39);
+		INSERT INTO ai_audio_jobs VALUES (1,'completed',1,7,17,37,NULL),(2,'completed',2,7,17,38,NULL),(3,'completed',NULL,7,17,39,NULL);
 		INSERT INTO ai_audio_segments VALUES (11,1),(12,1),(21,2);
 		INSERT INTO ai_audio_analyses VALUES
 			(11,'succeeded','音声1','succeeded','{}'),
@@ -160,6 +160,31 @@ func TestCollectionQueue(t *testing.T) {
 				t.Fatalf("retry was not audited: %v %v", recorded, err)
 			}
 		}
+	}
+
+	execute(`
+		UPDATE ai_audio_jobs SET processing_options='{"collection_pipeline":"two_stage"}' WHERE id=1;
+		UPDATE ai_audio_analyses SET summary_state='queued' WHERE ai_audio_segment_id IN (11,12);
+		SELECT retry_ai_audio_collection_review(1);
+	`)
+	job, err = store.Claim(ctx)
+	if err != nil || job == nil || !job.TwoStage {
+		t.Fatalf("queued group summaries did not become eligible: %+v %v", job, err)
+	}
+	progress := collectionreview.Progress{Syntax: []collectionreview.Edit{{ID: 11}, {ID: 12}}}
+	if err := store.SaveProgress(ctx, *job, collectionreview.Input{Snapshot: "test"}, progress, "syntax", "", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Finish(ctx, *job, "review_provider_failed", nil); err != nil {
+		t.Fatal(err)
+	}
+	execute(`SELECT retry_ai_audio_collection_review(1)`)
+	job, err = store.Claim(ctx)
+	if err != nil || job == nil || !job.TwoStage || len(job.Progress) == 0 || len(job.Plan) != 0 {
+		t.Fatalf("syntax progress not available after retry: %+v %v", job, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='stage_saved' AND details->>'stage'='syntax'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("saved stage audit missing: %d %v", count, err)
 	}
 
 	var empty string

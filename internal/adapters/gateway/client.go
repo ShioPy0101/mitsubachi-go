@@ -93,6 +93,9 @@ func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.In
 		return result, err
 	}
 	err = c.request(ctx, collectionPath, "application/json", body, &result)
+	if !requestIDPattern.MatchString(result.RequestID) {
+		result.RequestID = ""
+	}
 	return result, err
 }
 

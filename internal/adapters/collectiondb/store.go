@@ -23,6 +23,9 @@ var browserRunSchema string
 //go:embed migrations/0003_collection_review_retries.sql
 var collectionRetrySchema string
 
+//go:embed migrations/0004_collection_progress.sql
+var collectionProgressSchema string
+
 type Store struct {
 	*pgxpool.Pool
 }
@@ -35,7 +38,7 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for index, migration := range []string{collectionSchema, browserRunSchema, collectionRetrySchema} {
+		for index, migration := range []string{collectionSchema, browserRunSchema, collectionRetrySchema, collectionProgressSchema} {
 			version := index + 1
 			var applied bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
@@ -92,18 +95,24 @@ func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
 	var job collectionreview.Job
 	err := s.QueryRow(ctx, `
 		WITH candidate AS (
-			SELECT review.audio_job_id
+			SELECT review.audio_job_id, coalesce(job.processing_options->>'collection_pipeline'='two_stage', false) AS two_stage
 			FROM ai_audio_collection_reviews AS review
 			JOIN ai_audio_jobs AS job ON job.id=review.audio_job_id
 			WHERE review.state='waiting' AND job.state='completed' AND job.output_folder_id IS NOT NULL
 			  AND (review.next_attempt_at IS NULL OR review.next_attempt_at <= now())
+			  AND NOT EXISTS (
+			    SELECT 1 FROM ai_browser_audio_runs AS run WHERE run.audio_job_id=job.id
+			      AND (run.state IN ('interrupted','ended') OR (run.state='active' AND run.expires_at <= now()))
+			  )
 			  AND NOT EXISTS (
 			  SELECT 1 FROM ai_audio_segments AS segment
 			  LEFT JOIN ai_audio_analyses AS analysis ON analysis.ai_audio_segment_id=segment.id
 			  WHERE segment.ai_audio_job_id=job.id
 			    AND (analysis.transcription_state IS DISTINCT FROM 'succeeded'
 			      OR (coalesce(analysis.transcription, '') <> ''
-			          AND analysis.summary_state IS DISTINCT FROM 'succeeded'))
+			          AND CASE WHEN job.processing_options->>'collection_pipeline'='two_stage'
+			                   THEN analysis.summary_state NOT IN ('queued','succeeded')
+			                   ELSE analysis.summary_state IS DISTINCT FROM 'succeeded' END))
 			)
 			ORDER BY review.audio_job_id FOR UPDATE OF review SKIP LOCKED LIMIT 1
 		)
@@ -112,12 +121,33 @@ func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
 		    lease_token=$1, lease_expires_at=now() + interval '10 minutes', updated_at=now(),
 		    next_attempt_at=NULL, error_code=NULL
 		FROM candidate WHERE review.audio_job_id=candidate.audio_job_id
-		RETURNING review.audio_job_id, lease_token, input, result
-	`, hex.EncodeToString(token)).Scan(&job.ID, &job.Token, &job.Input, &job.Plan)
+		RETURNING review.audio_job_id, lease_token, input, result, candidate.two_stage, stage_progress
+	`, hex.EncodeToString(token)).Scan(&job.ID, &job.Token, &job.Input, &job.Plan, &job.TwoStage, &job.Progress)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	return &job, err
+}
+
+func (s Store) SaveProgress(ctx context.Context, job collectionreview.Job, input collectionreview.Input, progress collectionreview.Progress, stage, requestID string, count int) error {
+	changed, err := s.Exec(ctx, `
+		WITH saved AS (
+		    UPDATE ai_audio_collection_reviews
+		    SET input=$3, stage_progress=$4, updated_at=now(), lease_expires_at=now() + interval '10 minutes'
+		    WHERE audio_job_id=$1 AND lease_token=$2 AND state='running' AND lease_expires_at > now()
+		    RETURNING audio_job_id
+		)
+		INSERT INTO ai_audit_events (organization_id, actor_user_id, audio_job_id, event, operation, details, created_at)
+		SELECT job.organization_id, membership.user_id, job.id, 'stage_saved', 'collection_review',
+		    jsonb_strip_nulls(jsonb_build_object('stage', $5::text, 'gateway_request_id', NULLIF($6::text, ''),
+		        'saved_count', $7::integer, 'source_id', job.source_id)), now()
+		FROM saved JOIN ai_audio_jobs AS job ON job.id=saved.audio_job_id
+		LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
+	`, job.ID, job.Token, input, progress, stage, requestID, count)
+	if err == nil && changed.RowsAffected() != 1 {
+		return errors.New("collection review lease expired")
+	}
+	return err
 }
 
 func (s Store) Checkpoint(ctx context.Context, job collectionreview.Job, input collectionreview.Input, result collectionreview.Result) error {

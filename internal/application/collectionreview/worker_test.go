@@ -101,6 +101,13 @@ func (s *reviewStub) Checkpoint(_ context.Context, _ Job, input Input, result Re
 	return errors.Join(inputErr, planErr)
 }
 
+func (s *reviewStub) SaveProgress(_ context.Context, _ Job, input Input, progress Progress, _, _ string, _ int) error {
+	var err error
+	s.job.Progress, err = json.Marshal(progress)
+	s.job.Input, _ = json.Marshal(input)
+	return err
+}
+
 func (s *reviewStub) Finish(_ context.Context, _ Job, code string, _ error) error {
 	s.code = code
 	return nil
@@ -119,4 +126,58 @@ func (s *reviewStub) ApplyCollection(context.Context, Job) error {
 		return errors.New("could not apply the plan")
 	}
 	return nil
+}
+
+type stageProvider func(Input) (Result, error)
+
+func (p stageProvider) ReviewCollection(_ context.Context, input Input) (Result, error) {
+	return p(input)
+}
+
+func TestTwoStageCollectionKeepsSuccessfulFilesAndResumesNaming(t *testing.T) {
+	input := Input{Snapshot: "one", Items: []Item{
+		{ID: 11, Position: 1, Raw: "新徳"},
+		{ID: 12, Position: 2, Raw: "案内"},
+	}}
+	store := &reviewStub{job: Job{ID: 2, TwoStage: true}, input: input}
+	summary := "要約"
+	formatted := "本文"
+	calls := 0
+	worker := Worker{Store: store, Files: store, AI: stageProvider(func(request Input) (Result, error) {
+		calls++
+		switch calls {
+		case 1:
+			if request.Stage != "syntax" || len(request.Items) != 2 {
+				t.Fatalf("syntax did not receive the complete collection: %+v", request)
+			}
+			return Result{Items: []Edit{{ID: 11, Changes: []Change{{Before: "新徳", After: "新得", Reason: "時系列の文脈"}}}, {ID: 12}}}, nil
+		case 2:
+			if request.Stage != "organization" || len(request.Items) != 2 || request.Items[0].Corrected == nil || *request.Items[0].Corrected != "新得" {
+				t.Fatalf("organization did not receive the corrected text: %+v", request)
+			}
+			return Result{Items: []Edit{{ID: 11, Summary: &summary, Formatted: &formatted}}}, nil
+		case 3, 4:
+			if request.Stage != "organization" || len(request.Items) != 1 || request.Items[0].ID != 12 {
+				t.Fatalf("requested an already completed result: %+v", request)
+			}
+			if calls == 3 {
+				return Result{}, errors.New("temporary provider error")
+			}
+			return Result{Items: []Edit{{ID: 12, Summary: &summary, Formatted: &formatted}}}, nil
+		default:
+			t.Fatalf("unexpected request: %+v", request)
+			return Result{}, nil
+		}
+	})}
+	if _, err := worker.RunOne(t.Context()); err == nil || store.applies != 0 {
+		t.Fatalf("expected a failed naming request without applying: %v", err)
+	}
+	if _, err := worker.RunOne(t.Context()); err != nil || store.applies != 1 || calls != 4 {
+		t.Fatalf("resume failed: calls=%d applies=%d err=%v", calls, store.applies, err)
+	}
+	var result Result
+	if err := json.Unmarshal(store.job.Plan, &result); err != nil || len(result.Items) != 2 ||
+		result.Items[0].Text == nil || *result.Items[0].Text != "新得" {
+		t.Fatalf("invalid merged result: %+v %v", result, err)
+	}
 }
