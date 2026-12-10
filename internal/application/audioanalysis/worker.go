@@ -88,6 +88,14 @@ type Failure struct {
 	RetryAfterSeconds int            `json:"retry_after_seconds,omitempty"`
 }
 
+type GatewayLimits struct {
+	MonthlyLimitMicroUSD *int64 `json:"monthly_limit_micro_usd,omitempty"`
+	DailyAudioMSLimit    *int64 `json:"daily_audio_ms_limit,omitempty"`
+	DailyGeminiCallLimit *int64 `json:"daily_gemini_call_limit,omitempty"`
+	RequestsPerMinute    *int   `json:"requests_per_minute,omitempty"`
+	MaximumConcurrency   *int   `json:"maximum_concurrency,omitempty"`
+}
+
 type GatewayError struct{ Failure Failure }
 
 func (e *GatewayError) Error() string { return "AI Gateway inference request failed" }

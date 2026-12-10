@@ -29,6 +29,9 @@ var collectionProgressSchema string
 //go:embed migrations/0005_devkit_gateway_settings.sql
 var developmentGatewaySchema string
 
+//go:embed migrations/0006_production_gateway_limits.sql
+var productionGatewaySchema string
+
 type Store struct {
 	*pgxpool.Pool
 }
@@ -41,7 +44,7 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for index, migration := range []string{collectionSchema, browserRunSchema, collectionRetrySchema, collectionProgressSchema, developmentGatewaySchema} {
+		for index, migration := range []string{collectionSchema, browserRunSchema, collectionRetrySchema, collectionProgressSchema, developmentGatewaySchema, productionGatewaySchema} {
 			version := index + 1
 			var applied bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
@@ -63,8 +66,16 @@ func (s Store) Migrate(ctx context.Context) error {
 
 func (s Store) DevkitRequestLimit(ctx context.Context) (int, error) {
 	var limit int
-	err := s.QueryRow(ctx, `SELECT request_limit FROM ai_devkit_gateway_settings WHERE id=1`).Scan(&limit)
+	err := s.QueryRow(ctx, `SELECT request_limit FROM ai_gateway_settings WHERE id=1`).Scan(&limit)
 	return limit, err
+}
+
+func (s Store) ProductionGatewayLimits(ctx context.Context) (audioanalysis.GatewayLimits, error) {
+	var limits audioanalysis.GatewayLimits
+	err := s.QueryRow(ctx, `SELECT monthly_limit_micro_usd, daily_audio_ms_limit, daily_gemini_call_limit, requests_per_minute, maximum_concurrency FROM ai_gateway_settings WHERE id=1`).Scan(
+		&limits.MonthlyLimitMicroUSD, &limits.DailyAudioMSLimit, &limits.DailyGeminiCallLimit, &limits.RequestsPerMinute, &limits.MaximumConcurrency,
+	)
+	return limits, err
 }
 
 const auditFailedReviews = `

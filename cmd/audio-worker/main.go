@@ -67,6 +67,7 @@ func main() {
 		}
 		if inferenceGateway != nil {
 			inferenceGateway.DevkitRequestLimit = store.DevkitRequestLimit
+			inferenceGateway.ProductionLimits = store.ProductionGatewayLimits
 			review.Store = store
 			done := make(chan struct{})
 			defer func() { cancel(); <-done }()

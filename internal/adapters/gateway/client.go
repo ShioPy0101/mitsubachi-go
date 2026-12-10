@@ -27,6 +27,7 @@ const collectionPath = "/v1/collection-reviews"
 
 type Client struct {
 	DevkitRequestLimit func(context.Context) (int, error)
+	ProductionLimits   func(context.Context) (audioanalysis.GatewayLimits, error)
 	origin             *url.URL
 	token              string
 	http               *http.Client
@@ -123,6 +124,16 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 			}
 			signDevkitLimit(req, c.token, limit)
 		}
+	} else if c.ProductionLimits != nil {
+		limits, err := c.ProductionLimits(ctx)
+		if err != nil {
+			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "gateway_settings_unavailable"}}
+		}
+		encoded, err := json.Marshal(limits)
+		if err != nil {
+			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "gateway_settings_unavailable"}}
+		}
+		req.Header.Set("X-Gateway-Limits", string(encoded))
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
