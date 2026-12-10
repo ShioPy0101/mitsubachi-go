@@ -26,6 +26,9 @@ var collectionRetrySchema string
 //go:embed migrations/0004_collection_progress.sql
 var collectionProgressSchema string
 
+//go:embed migrations/0005_devkit_gateway_settings.sql
+var developmentGatewaySchema string
+
 type Store struct {
 	*pgxpool.Pool
 }
@@ -38,7 +41,7 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for index, migration := range []string{collectionSchema, browserRunSchema, collectionRetrySchema, collectionProgressSchema} {
+		for index, migration := range []string{collectionSchema, browserRunSchema, collectionRetrySchema, collectionProgressSchema, developmentGatewaySchema} {
 			version := index + 1
 			var applied bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
@@ -56,6 +59,12 @@ func (s Store) Migrate(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+func (s Store) DevkitRequestLimit(ctx context.Context) (int, error) {
+	var limit int
+	err := s.QueryRow(ctx, `SELECT request_limit FROM ai_devkit_gateway_settings WHERE id=1`).Scan(&limit)
+	return limit, err
 }
 
 const auditFailedReviews = `

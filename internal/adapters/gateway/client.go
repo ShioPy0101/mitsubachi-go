@@ -3,13 +3,18 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
@@ -21,9 +26,10 @@ var requestIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
 const collectionPath = "/v1/collection-reviews"
 
 type Client struct {
-	origin *url.URL
-	token  string
-	http   *http.Client
+	DevkitRequestLimit func(context.Context) (int, error)
+	origin             *url.URL
+	token              string
+	http               *http.Client
 }
 
 func New(rawOrigin, token, certificate, key string) (*Client, error) {
@@ -108,7 +114,15 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 	}
 	req.Header.Set("Content-Type", mediaType)
 	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+		if c.DevkitRequestLimit == nil {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		} else {
+			limit, err := c.DevkitRequestLimit(ctx)
+			if err != nil {
+				return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "development_settings_unavailable"}}
+			}
+			signDevkitLimit(req, c.token, limit)
+		}
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -125,6 +139,8 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 		var wire struct {
 			Error             string                       `json:"error"`
 			RequestID         string                       `json:"request_id"`
+			LimitMaximum      *int                         `json:"limit_maximum"`
+			LimitUsed         *int                         `json:"limit_used"`
 			FailureSource     string                       `json:"failure_source"`
 			FailureCode       string                       `json:"failure_code"`
 			ProviderStatus    int                          `json:"provider_status"`
@@ -142,7 +158,8 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 			}
 			switch {
 			case wire.Error == "usage_limit" || wire.Error == "development_limit" ||
-				wire.Error == "meter_unavailable" || wire.Error == "inference_paused":
+				wire.Error == "meter_unavailable" || wire.Error == "inference_paused" || wire.Error == "development_settings_unavailable" ||
+				wire.Error == "invalid_development_signature":
 				failure.Code = wire.Error
 				if wire.FailureSource == "gateway" && wire.FailureCode != "" {
 					failure.Code = wire.FailureCode
@@ -153,6 +170,13 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 					failure.RetryAfterSeconds = wire.RetryAfterSeconds
 				}
 			}
+			if failure.Code == "development_limit" && failure.Source == "gateway" &&
+				wire.LimitMaximum != nil && wire.LimitUsed != nil && *wire.LimitMaximum >= 0 &&
+				*wire.LimitUsed >= *wire.LimitMaximum {
+				failure.LimitMaximum, failure.LimitUsed = wire.LimitMaximum, wire.LimitUsed
+				failure.LimitScope, failure.LimitPeriod, failure.LimitUnit = "system", "process", "request_count"
+				failure.LimitRequested = 1
+			}
 		}
 		return &audioanalysis.GatewayError{Failure: failure}
 	}
@@ -160,4 +184,15 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}
 	}
 	return nil
+}
+
+func signDevkitLimit(req *http.Request, token string, limit int) {
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	value := strconv.Itoa(limit)
+	message := strings.Join([]string{req.Method, req.URL.Path, timestamp, value}, "\n")
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(message))
+	req.Header.Set("X-Devkit-Request-Limit", value)
+	req.Header.Set("X-Devkit-Timestamp", timestamp)
+	req.Header.Set("X-Devkit-Signature", hex.EncodeToString(mac.Sum(nil)))
 }

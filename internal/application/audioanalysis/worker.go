@@ -73,6 +73,12 @@ type ProviderPost struct {
 }
 
 type Failure struct {
+	LimitScope        string         `json:"limit_scope,omitempty"`
+	LimitPeriod       string         `json:"limit_period,omitempty"`
+	LimitUnit         string         `json:"limit_unit,omitempty"`
+	LimitRequested    int            `json:"limit_requested,omitempty"`
+	LimitMaximum      *int           `json:"limit_maximum,omitempty"`
+	LimitUsed         *int           `json:"limit_used,omitempty"`
 	ProviderPosts     []ProviderPost `json:"provider_posts,omitempty"`
 	Source            string         `json:"failure_source"`
 	Code              string         `json:"failure_code"`
