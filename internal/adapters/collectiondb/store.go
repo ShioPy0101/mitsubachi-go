@@ -83,9 +83,8 @@ func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
 			  LEFT JOIN ai_audio_analyses AS analysis ON analysis.ai_audio_segment_id=segment.id
 			  WHERE segment.ai_audio_job_id=job.id
 			    AND (analysis.transcription_state IS DISTINCT FROM 'succeeded'
-			      OR (coalesce(analysis.transcription, '') <> '' AND (
-			        analysis.summary_state IS DISTINCT FROM 'succeeded'
-			        OR analysis.summary->>'correction_status' = 'not_applied')))
+			      OR (coalesce(analysis.transcription, '') <> ''
+			          AND analysis.summary_state IS DISTINCT FROM 'succeeded'))
 			)
 			ORDER BY review.audio_job_id FOR UPDATE OF review SKIP LOCKED LIMIT 1
 		)

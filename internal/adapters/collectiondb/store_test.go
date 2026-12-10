@@ -93,10 +93,12 @@ func TestCollectionQueue(t *testing.T) {
 	if err := store.Finish(ctx, *retry, "review_apply_failed"); err != nil {
 		t.Fatal(err)
 	}
-	execute(`UPDATE ai_audio_analyses SET summary_state='succeeded' WHERE ai_audio_segment_id=12`)
+	execute(`UPDATE ai_audio_analyses
+		SET summary_state='succeeded', summary='{"correction_status":"not_applied"}'
+		WHERE ai_audio_segment_id=12`)
 	job, err = store.Claim(ctx)
 	if err != nil || job == nil || job.ID != 1 {
-		t.Fatalf("collection not ready after finishing its last segment: %s %v", fmt.Sprint(job), err)
+		t.Fatalf("collection not ready after summarizing its last segment with the original text: %s %v", fmt.Sprint(job), err)
 	}
 	var empty string
 	if err := pool.QueryRow(ctx, `SELECT state FROM ai_audio_collection_reviews WHERE audio_job_id=3`).Scan(&empty); err != nil || empty != "skipped" {
