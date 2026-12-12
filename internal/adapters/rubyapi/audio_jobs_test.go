@@ -14,6 +14,12 @@ import (
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
 func TestCompleteStreamsOnlyTheGeneratedSegments(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "segment_001.mp3")
 	if err := os.WriteFile(path, []byte("generated mp3"), 0600); err != nil {
