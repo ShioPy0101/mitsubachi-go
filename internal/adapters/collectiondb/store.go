@@ -20,6 +20,9 @@ var collectionSchema string
 //go:embed migrations/0002_browser_audio_runs.sql
 var browserRunSchema string
 
+//go:embed migrations/0003_gateway_settings.sql
+var gatewaySettingsSchema string
+
 type Store struct {
 	*pgxpool.Pool
 }
@@ -32,7 +35,7 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for index, migration := range []string{collectionSchema, browserRunSchema} {
+		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema} {
 			version := index + 1
 			var applied bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
@@ -50,6 +53,20 @@ func (s Store) Migrate(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+func (s Store) DevkitRequestLimit(ctx context.Context) (int, error) {
+	var limit int
+	err := s.QueryRow(ctx, `SELECT request_limit FROM ai_gateway_settings WHERE id=1`).Scan(&limit)
+	return limit, err
+}
+
+func (s Store) ProductionGatewayLimits(ctx context.Context) (audioanalysis.GatewayLimits, error) {
+	var limits audioanalysis.GatewayLimits
+	err := s.QueryRow(ctx, `SELECT monthly_limit_micro_usd, daily_audio_ms_limit, daily_gemini_call_limit, requests_per_minute, maximum_concurrency FROM ai_gateway_settings WHERE id=1`).Scan(
+		&limits.MonthlyLimitMicroUSD, &limits.DailyAudioMSLimit, &limits.DailyGeminiCallLimit, &limits.RequestsPerMinute, &limits.MaximumConcurrency,
+	)
+	return limits, err
 }
 
 const auditFailedReviews = `
@@ -144,6 +161,18 @@ func (s Store) SaveProgress(ctx context.Context, job collectionreview.Job, input
 	return err
 }
 
+func (s Store) RecordProviderPosts(ctx context.Context, job collectionreview.Job, stage string, posts []audioanalysis.ProviderPost) error {
+	_, err := s.Exec(ctx, `
+		INSERT INTO ai_audit_events (organization_id, actor_user_id, audio_job_id, event, operation, details, created_at)
+		SELECT job.organization_id, membership.user_id, job.id, 'provider_post', 'collection_review',
+		    jsonb_strip_nulls(jsonb_build_object('stage', NULLIF($2::text, ''))) || jsonb_build_object('provider_posts', $3::jsonb), now()
+		FROM ai_audio_jobs AS job
+		LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
+		WHERE job.id=$1
+	`, job.ID, stage, posts)
+	return err
+}
+
 func (s Store) Checkpoint(ctx context.Context, job collectionreview.Job, input collectionreview.Input, result collectionreview.Result) error {
 	changed, err := s.Exec(ctx, `
 		UPDATE ai_audio_collection_reviews SET state='applying', input=$3, result=$4, updated_at=now()
@@ -161,6 +190,7 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 		var upstream *audioanalysis.GatewayError
 		if errors.As(cause, &upstream) {
 			failure = upstream.Failure
+			failure.ProviderPosts = nil
 		}
 		// Only a confirmed requests-per-minute rejection can leave the review queued.
 		rpm := code == "review_provider_failed" && failure.Source == "gemini" &&
