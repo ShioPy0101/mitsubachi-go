@@ -13,9 +13,12 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
 )
 
 var requestIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
+
+const collectionPath = "/v1/collection-reviews"
 
 type Client struct {
 	origin *url.URL
@@ -82,6 +85,20 @@ func (c *Client) Summarize(ctx context.Context, transcript string, segments []au
 	return result.Summary, err
 }
 
+func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.Input) (collectionreview.Result, error) {
+	var result collectionreview.Result
+	input.Snapshot = ""
+	body, err := json.Marshal(input)
+	if err != nil {
+		return result, err
+	}
+	err = c.request(ctx, collectionPath, "application/json", body, &result)
+	if !requestIDPattern.MatchString(result.RequestID) {
+		result.RequestID = ""
+	}
+	return result, err
+}
+
 func (c *Client) request(ctx context.Context, path, mediaType string, body []byte, result any) error {
 	url := *c.origin
 	url.Path = path
@@ -101,29 +118,38 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 	if resp.StatusCode != http.StatusOK {
 		failure := audioanalysis.Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: resp.StatusCode}
 		var wire struct {
-			Error          string `json:"error"`
-			RequestID      string `json:"request_id"`
-			FailureSource  string `json:"failure_source"`
-			FailureCode    string `json:"failure_code"`
-			ProviderStatus int    `json:"provider_status"`
+			Error             string `json:"error"`
+			RequestID         string `json:"request_id"`
+			FailureSource     string `json:"failure_source"`
+			FailureCode       string `json:"failure_code"`
+			ProviderStatus    int    `json:"provider_status"`
+			RetryAfterSeconds int    `json:"retry_after_seconds"`
 		}
 		if json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&wire) == nil {
 			if requestIDPattern.MatchString(wire.RequestID) {
 				failure.RequestID = wire.RequestID
 			}
 			switch {
-			case wire.Error == "usage_limit" || wire.Error == "development_limit":
+			case wire.Error == "usage_limit" || wire.Error == "development_limit" ||
+				wire.Error == "meter_unavailable" || wire.Error == "inference_paused":
 				failure.Code = wire.Error
 				if wire.FailureSource == "gateway" && wire.FailureCode != "" {
 					failure.Code = wire.FailureCode
 				}
 			case wire.FailureSource == "gemini" || wire.FailureSource == "workers_ai":
 				failure.Source, failure.Code, failure.ProviderStatus = wire.FailureSource, wire.FailureCode, wire.ProviderStatus
+				if wire.RetryAfterSeconds > 0 && wire.RetryAfterSeconds <= 301 {
+					failure.RetryAfterSeconds = wire.RetryAfterSeconds
+				}
 			}
 		}
 		return &audioanalysis.GatewayError{Failure: failure}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(result); err != nil {
+	var limit int64 = 128 << 10
+	if path == collectionPath {
+		limit = 5 << 20
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(result); err != nil {
 		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}
 	}
 	return nil

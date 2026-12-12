@@ -1,0 +1,209 @@
+package collectiondb
+
+import (
+	"context"
+	"crypto/rand"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed migrations/0001_collection_reviews.sql
+var collectionSchema string
+
+//go:embed migrations/0002_browser_audio_runs.sql
+var browserRunSchema string
+
+type Store struct {
+	*pgxpool.Pool
+}
+
+func (s Store) Migrate(ctx context.Context) error {
+	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(511090271949834914)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
+			return err
+		}
+		for index, migration := range []string{collectionSchema, browserRunSchema} {
+			version := index + 1
+			var applied bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
+				return err
+			}
+			if applied {
+				continue
+			}
+			if _, err := tx.Exec(ctx, migration, pgx.QueryExecModeSimpleProtocol); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO ai_collection_schema_migrations VALUES ($1)`, version); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+const auditFailedReviews = `
+	INSERT INTO ai_audit_events (organization_id, actor_user_id, audio_job_id, event, operation, details, created_at)
+	SELECT job.organization_id, membership.user_id, job.id, failed.audit_event, 'collection_review',
+	       jsonb_strip_nulls(jsonb_build_object('reason', failed.error_code, 'source_id', job.source_id,
+	                                           'output_folder_id', job.output_folder_id)) || failed.metadata, now()
+	FROM failed
+	JOIN ai_audio_jobs AS job ON job.id=failed.audio_job_id
+	LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
+`
+
+func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
+	if _, err := s.Exec(ctx, `
+		WITH failed AS (
+			UPDATE ai_audio_collection_reviews
+			SET state='failed', error_code='review_timeout', lease_token=NULL, lease_expires_at=NULL, updated_at=now()
+			WHERE state IN ('running','applying') AND lease_expires_at <= now()
+			RETURNING audio_job_id, error_code, 'failed' AS audit_event, '{"failure_source":"mitsubachi","failure_code":"review_timeout"}'::jsonb AS metadata
+		)
+	`+auditFailedReviews); err != nil {
+		return nil, err
+	}
+	if _, err := s.Exec(ctx, `
+		UPDATE ai_audio_collection_reviews AS review
+		SET state='skipped', updated_at=now()
+		FROM ai_audio_jobs AS job
+		WHERE review.audio_job_id=job.id AND review.state='waiting' AND job.state='completed'
+		  AND NOT EXISTS (SELECT 1 FROM ai_audio_segments WHERE ai_audio_job_id=job.id)
+	`); err != nil {
+		return nil, err
+	}
+	token := make([]byte, 32)
+	if _, err := rand.Read(token); err != nil {
+		return nil, err
+	}
+	var job collectionreview.Job
+	err := s.QueryRow(ctx, `
+		WITH candidate AS (
+			SELECT review.audio_job_id, coalesce(job.processing_options->>'collection_pipeline'='two_stage', false) AS two_stage
+			FROM ai_audio_collection_reviews AS review
+			JOIN ai_audio_jobs AS job ON job.id=review.audio_job_id
+			WHERE review.state='waiting' AND job.state='completed' AND job.output_folder_id IS NOT NULL
+			  AND (review.next_attempt_at IS NULL OR review.next_attempt_at <= now())
+			  AND NOT EXISTS (
+			    SELECT 1 FROM ai_browser_audio_runs AS run WHERE run.audio_job_id=job.id
+			      AND (run.state IN ('interrupted','ended') OR (run.state='active' AND run.expires_at <= now()))
+			  )
+			  AND NOT EXISTS (
+			  SELECT 1 FROM ai_audio_segments AS segment
+			  LEFT JOIN ai_audio_analyses AS analysis ON analysis.ai_audio_segment_id=segment.id
+			  WHERE segment.ai_audio_job_id=job.id
+			    AND (analysis.transcription_state IS DISTINCT FROM 'succeeded'
+			      OR (coalesce(analysis.transcription, '') <> ''
+			          AND CASE WHEN job.processing_options->>'collection_pipeline'='two_stage'
+			                   THEN analysis.summary_state NOT IN ('queued','succeeded')
+			                   ELSE analysis.summary_state IS DISTINCT FROM 'succeeded' END))
+			)
+			ORDER BY review.audio_job_id FOR UPDATE OF review SKIP LOCKED LIMIT 1
+		)
+		UPDATE ai_audio_collection_reviews AS review
+		SET state=CASE WHEN result IS NULL THEN 'running' ELSE 'applying' END,
+		    lease_token=$1, lease_expires_at=now() + interval '10 minutes', updated_at=now(),
+		    next_attempt_at=NULL, error_code=NULL
+		FROM candidate WHERE review.audio_job_id=candidate.audio_job_id
+		RETURNING review.audio_job_id, lease_token, input, result, candidate.two_stage, stage_progress
+	`, hex.EncodeToString(token)).Scan(&job.ID, &job.Token, &job.Input, &job.Plan, &job.TwoStage, &job.Progress)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return &job, err
+}
+
+func (s Store) SaveProgress(ctx context.Context, job collectionreview.Job, input collectionreview.Input, progress collectionreview.Progress, stage, requestID string, count int) error {
+	changed, err := s.Exec(ctx, `
+		WITH saved AS (
+		    UPDATE ai_audio_collection_reviews
+		    SET input=$3, stage_progress=$4, updated_at=now(), lease_expires_at=now() + interval '10 minutes'
+		    WHERE audio_job_id=$1 AND lease_token=$2 AND state='running' AND lease_expires_at > now()
+		    RETURNING audio_job_id
+		)
+		INSERT INTO ai_audit_events (organization_id, actor_user_id, audio_job_id, event, operation, details, created_at)
+		SELECT job.organization_id, membership.user_id, job.id, 'stage_saved', 'collection_review',
+		    jsonb_strip_nulls(jsonb_build_object('stage', $5::text, 'gateway_request_id', NULLIF($6::text, ''),
+		        'saved_count', $7::integer, 'source_id', job.source_id)), now()
+		FROM saved JOIN ai_audio_jobs AS job ON job.id=saved.audio_job_id
+		LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
+	`, job.ID, job.Token, input, progress, stage, requestID, count)
+	if err == nil && changed.RowsAffected() != 1 {
+		return errors.New("collection review lease expired")
+	}
+	return err
+}
+
+func (s Store) Checkpoint(ctx context.Context, job collectionreview.Job, input collectionreview.Input, result collectionreview.Result) error {
+	changed, err := s.Exec(ctx, `
+		UPDATE ai_audio_collection_reviews SET state='applying', input=$3, result=$4, updated_at=now()
+		WHERE audio_job_id=$1 AND lease_token=$2 AND state='running' AND lease_expires_at > now()
+	`, job.ID, job.Token, input, result)
+	if err == nil && changed.RowsAffected() != 1 {
+		err = errors.New("collection review lease expired")
+	}
+	return err
+}
+
+func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string, cause error) error {
+	if code != "" {
+		failure := audioanalysis.Failure{Source: "mitsubachi", Code: code}
+		var upstream *audioanalysis.GatewayError
+		if errors.As(cause, &upstream) {
+			failure = upstream.Failure
+		}
+		// Only a confirmed requests-per-minute rejection can leave the review queued.
+		rpm := code == "review_provider_failed" && failure.Source == "gemini" &&
+			failure.Code == "provider_rpm_limit" && failure.ProviderStatus == 429 &&
+			failure.RetryAfterSeconds <= 300
+		metadata, err := json.Marshal(failure)
+		if err != nil {
+			return err
+		}
+		changed, err := s.Exec(ctx, `
+			WITH attempt AS (
+				SELECT audio_job_id, CASE WHEN $5 AND state='running' AND retry_count < 2
+					THEN greatest(65 + 60 * retry_count, $6::integer) END AS delay
+				FROM ai_audio_collection_reviews
+				WHERE audio_job_id=$1 AND lease_token=$2 AND state IN ('running','applying') AND lease_expires_at > now()
+				FOR UPDATE
+			), failed AS (
+				UPDATE ai_audio_collection_reviews AS review
+				SET state=CASE WHEN attempt.delay IS NULL THEN 'failed' ELSE 'waiting' END,
+				    error_code=CASE WHEN attempt.delay IS NULL THEN $3 ELSE 'provider_rpm_limit' END,
+				    lease_token=NULL, lease_expires_at=NULL, updated_at=now(),
+				    next_attempt_at=now() + make_interval(secs => attempt.delay),
+				    retry_count=review.retry_count + CASE WHEN attempt.delay IS NULL THEN 0 ELSE 1 END
+				FROM attempt WHERE review.audio_job_id=attempt.audio_job_id
+				RETURNING review.audio_job_id, $3::text AS error_code,
+				    CASE WHEN attempt.delay IS NULL THEN 'failed' ELSE 'retry_scheduled' END AS audit_event,
+				    $4::jsonb || CASE WHEN attempt.delay IS NULL THEN '{}'::jsonb ELSE
+				        jsonb_build_object('retry_attempt', review.retry_count, 'retry_delay_seconds', attempt.delay) END AS metadata
+			)
+		`+auditFailedReviews, job.ID, job.Token, code, metadata, rpm, failure.RetryAfterSeconds)
+		if err != nil || changed.RowsAffected() == 1 {
+			return err
+		}
+	}
+
+	// Rails commits the file updates, success state and audit event together.
+	// A lost response from Rails must not turn that completed review into a failure.
+	var applied bool
+	if err := s.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_audio_collection_reviews WHERE audio_job_id=$1 AND state='succeeded')`, job.ID).Scan(&applied); err != nil {
+		return err
+	}
+	if !applied {
+		return errors.New("collection review lease expired or application did not finish")
+	}
+	return nil
+}
