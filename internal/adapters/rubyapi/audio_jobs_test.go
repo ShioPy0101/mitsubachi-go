@@ -1,0 +1,56 @@
+package rubyapi
+
+import (
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
+func TestCompleteStreamsOnlyTheGeneratedSegments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "segment_001.mp3")
+	if err := os.WriteFile(path, []byte("generated mp3"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{http: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/internal/ai/v1/audio_jobs/12/complete" || req.Header.Get("X-AI-Lease") != "lease" || req.ContentLength <= 0 {
+			t.Fatalf("invalid completion request: %s length %d", req.URL, req.ContentLength)
+		}
+		reader, err := req.MultipartReader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []struct{ field, value string }{{"intervals", "[[100,500]]"}, {"files[]", "generated mp3"}}
+		for _, part := range want {
+			current, err := reader.NextPart()
+			if err != nil {
+				t.Fatal(err)
+			}
+			val, err := io.ReadAll(current)
+			if err != nil || current.FormName() != part.field || string(val) != part.value {
+				t.Fatalf("unexpected multipart part %q: %q, %v", current.FormName(), val, err)
+			}
+		}
+		if _, err := reader.NextPart(); err != io.EOF {
+			t.Fatalf("unexpected extra part: %v", err)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}}
+	segments := []audiosplit.Segment{{Path: path, Interval: audio.Interval{Start: 100 * time.Millisecond, End: 500 * time.Millisecond}}}
+	if err := client.Complete(t.Context(), audiojobs.Job{ID: 12, Token: "lease"}, segments); err != nil {
+		t.Fatal(err)
+	}
+}
