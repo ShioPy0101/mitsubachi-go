@@ -23,6 +23,9 @@ var browserRunSchema string
 //go:embed migrations/0003_gateway_settings.sql
 var gatewaySettingsSchema string
 
+//go:embed migrations/0004_collection_review_compatibility.sql
+var collectionReviewCompatibilitySchema string
+
 type Store struct {
 	*pgxpool.Pool
 }
@@ -35,7 +38,7 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema} {
+		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema, collectionReviewCompatibilitySchema} {
 			version := index + 1
 			var applied bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
