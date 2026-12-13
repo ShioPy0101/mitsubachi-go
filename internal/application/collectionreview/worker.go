@@ -1,0 +1,276 @@
+package collectionreview
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+)
+
+var ErrApplyRejected = errors.New("collection application rejected")
+
+type Item struct {
+	ID               int64    `json:"id"`
+	Position         int      `json:"position"`
+	StartMS          int64    `json:"start_ms"`
+	EndMS            int64    `json:"end_ms"`
+	Filename         string   `json:"filename"`
+	Raw              string   `json:"raw"`
+	Corrected        *string  `json:"corrected"`
+	Formatted        *string  `json:"formatted"`
+	ProposedFilename *string  `json:"proposed_filename"`
+	Entities         []string `json:"entities"`
+}
+
+type Destination struct {
+	ID   int64  `json:"id"`
+	Path string `json:"path"`
+}
+
+type Input struct {
+	GroupContext []string      `json:"group_context,omitempty"`
+	Stage        string        `json:"stage,omitempty"`
+	FolderHint   *string       `json:"folder_hint,omitempty"`
+	Destinations []Destination `json:"destinations,omitempty"`
+	Snapshot     string        `json:"snapshot,omitempty"`
+	Source       string        `json:"source_filename"`
+	Folder       string        `json:"folder_name"`
+	Items        []Item        `json:"items"`
+}
+
+type Change struct {
+	Before string `json:"before"`
+	After  string `json:"after"`
+	Reason string `json:"reason"`
+}
+
+type Edit struct {
+	Category  *string  `json:"category,omitempty"`
+	Entities  []string `json:"entities,omitempty"`
+	Keywords  []string `json:"keywords,omitempty"`
+	Summary   *string  `json:"summary,omitempty"`
+	Formatted *string  `json:"formatted,omitempty"`
+	ID        int64    `json:"id"`
+	Text      *string  `json:"text"`
+	Title     *string  `json:"title"`
+	Changes   []Change `json:"changes"`
+}
+
+type Result struct {
+	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
+	RequestID     string                       `json:"request_id,omitempty"`
+	DestinationID *int64                       `json:"destination_id,omitempty"`
+	Folder        *string                      `json:"folder_title"`
+	Items         []Edit                       `json:"items"`
+	Context       *GroupContext                `json:"context,omitempty"`
+}
+
+type GroupContext struct {
+	Theme        *string        `json:"theme"`
+	Observations []ContextPoint `json:"observations"`
+	Hypotheses   []ContextPoint `json:"hypotheses"`
+}
+
+type ContextPoint struct {
+	Description string  `json:"description"`
+	ItemIDs     []int64 `json:"item_ids"`
+}
+
+type Job struct {
+	TwoStage bool
+	Progress json.RawMessage
+	ID       int64
+	Token    string
+	Input    json.RawMessage
+	Plan     json.RawMessage
+}
+
+type Store interface {
+	Claim(context.Context) (*Job, error)
+	Checkpoint(context.Context, Job, Input, Result) error
+	SaveProgress(context.Context, Job, Input, Progress, string, string, int) error
+	RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error
+	Finish(context.Context, Job, string, error) error
+}
+
+type Files interface {
+	CollectionInput(context.Context, Job) (Input, error)
+	ApplyCollection(context.Context, Job) error
+}
+
+type Provider interface {
+	ReviewCollection(context.Context, Input) (Result, error)
+}
+
+type Worker struct {
+	Store Store
+	Files Files
+	AI    Provider
+}
+
+func (w Worker) RunOne(ctx context.Context) (bool, error) {
+	job, err := w.Store.Claim(ctx)
+	if err != nil || job == nil {
+		return false, err
+	}
+	fail := func(code string, cause error) (bool, error) {
+		return true, errors.Join(cause, w.Store.Finish(ctx, *job, code, cause))
+	}
+	var input Input
+	var result Result
+	if len(job.Plan) > 0 {
+		if err := errors.Join(json.Unmarshal(job.Input, &input), json.Unmarshal(job.Plan, &result)); err != nil {
+			return fail("review_apply_rejected", err)
+		}
+		if err := Validate(input, result); err != nil {
+			return fail("review_apply_rejected", err)
+		}
+	} else {
+		input, err = w.Files.CollectionInput(ctx, *job)
+		if err != nil {
+			return fail("review_source_unavailable", err)
+		}
+		if job.TwoStage {
+			result, err = w.runStages(ctx, *job, input)
+		} else {
+			result, err = w.reviewAndAudit(ctx, *job, input)
+		}
+		if err != nil {
+			return fail("review_provider_failed", err)
+		}
+		if err := Validate(input, result); err != nil {
+			return fail("review_invalid", err)
+		}
+		if err := w.Store.Checkpoint(ctx, *job, input, result); err != nil {
+			return fail("review_checkpoint_failed", err)
+		}
+	}
+	if err := w.Files.ApplyCollection(ctx, *job); err != nil {
+		if errors.Is(err, ErrApplyRejected) {
+			return fail("review_apply_rejected", err)
+		}
+		return fail("review_apply_failed", err)
+	}
+	return true, w.Store.Finish(ctx, *job, "", nil)
+}
+
+func (w Worker) reviewAndAudit(ctx context.Context, job Job, input Input) (Result, error) {
+	result, err := w.AI.ReviewCollection(ctx, input)
+	posts := result.ProviderPosts
+	result.ProviderPosts = nil
+	var upstream *audioanalysis.GatewayError
+	if errors.As(err, &upstream) {
+		posts = upstream.Failure.ProviderPosts
+	}
+	if len(posts) == 0 {
+		return result, err
+	}
+
+	audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return result, errors.Join(err, w.Store.RecordProviderPosts(audit, job, input.Stage, posts))
+}
+
+func Validate(input Input, result Result) error {
+	if len(input.Items) == 0 || len(input.Items) != len(result.Items) || !validName(result.Folder) {
+		return errors.New("invalid collection result")
+	}
+	if result.DestinationID != nil {
+		allowed := false
+		for _, destination := range input.Destinations {
+			if destination.ID == *result.DestinationID {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return errors.New("collection references an unlisted destination")
+		}
+	}
+	expected := make(map[int64]string, len(input.Items))
+	for _, item := range input.Items {
+		transcript := item.Raw
+		if item.Corrected != nil && strings.TrimSpace(*item.Corrected) != "" {
+			transcript = *item.Corrected
+		}
+		expected[item.ID] = transcript
+	}
+	if result.Context != nil {
+		for _, points := range [][]ContextPoint{result.Context.Observations, result.Context.Hypotheses} {
+			if len(points) > 20 {
+				return errors.New("too many context points")
+			}
+			for _, point := range points {
+				if strings.TrimSpace(point.Description) == "" || len(point.ItemIDs) == 0 {
+					return errors.New("context point has no evidence")
+				}
+				for _, id := range point.ItemIDs {
+					if _, ok := expected[id]; !ok {
+						return errors.New("context references an unrelated item")
+					}
+				}
+			}
+		}
+	}
+	for index, edit := range result.Items {
+		transcript, exists := expected[edit.ID]
+		if !exists || edit.ID != input.Items[index].ID || !validName(edit.Title) || len(edit.Changes) > 50 {
+			return errors.New("invalid collection edit")
+		}
+		if edit.Text == nil {
+			if len(edit.Changes) != 0 {
+				return errors.New("missing text for a collection correction")
+			}
+		} else if strings.TrimSpace(*edit.Text) == "" || utf8.RuneCountInString(*edit.Text) > 18_000 ||
+			!matchesTextEdits(transcript, *edit.Text, edit.Changes) {
+			return errors.New("collection text contains an undeclared correction")
+		}
+		delete(expected, edit.ID)
+	}
+	return nil
+}
+
+// matchesTextEdits preserves the text between the declared replacements, including
+// later occurrences of the same phrase that the review decided to leave alone.
+func matchesTextEdits(original, revised string, changes []Change) bool {
+	for _, change := range changes {
+		if change.Before == "" || change.After == "" || change.Before == change.After ||
+			strings.TrimSpace(change.Reason) == "" || utf8.RuneCountInString(change.Reason) > 300 {
+			return false
+		}
+		prefix := 0
+		for prefix < min(len(original), len(revised)) && original[prefix] == revised[prefix] {
+			prefix++
+		}
+		for offset := 0; ; {
+			match := strings.Index(original[offset:], change.Before)
+			if match < 0 || offset+match > prefix {
+				return false
+			}
+			start := offset + match
+			if strings.HasPrefix(revised[start:], change.After) {
+				original = original[start+len(change.Before):]
+				revised = revised[start+len(change.After):]
+				break
+			}
+			offset = start + len(change.Before)
+		}
+	}
+	return original == revised
+}
+
+func validName(name *string) bool {
+	if name == nil {
+		return true
+	}
+	return *name == strings.TrimSpace(*name) && *name != "." && *name != ".." &&
+		len(*name) > 0 && len(*name) <= 180 &&
+		strings.IndexFunc(*name, func(value rune) bool {
+			return unicode.IsControl(value) || unicode.Is(unicode.Cf, value) || strings.ContainsRune(`<>:"/\|?*`, value)
+		}) < 0
+}
