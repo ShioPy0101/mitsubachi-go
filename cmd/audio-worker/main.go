@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"os"
 	"os/exec"
@@ -21,6 +22,23 @@ import (
 )
 
 func main() {
+	migrateOnly := flag.Bool("migrate-only", false, "apply audio database migrations and exit")
+	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected audio-worker arguments")
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if *migrateOnly {
+		databaseURL := os.Getenv("MITSUBACHI_AI_DATABASE_URL")
+		if databaseURL == "" {
+			log.Fatal("AI audio database configuration is required")
+		}
+		pool := migrateCollectionStore(ctx, databaseURL)
+		pool.Close()
+		return
+	}
+
 	registry, err := rubyapi.New(os.Getenv("MITSUBACHI_AI_INTERNAL_SOCKET"))
 	if err != nil {
 		log.Fatal(err)
@@ -53,18 +71,10 @@ func main() {
 			return dir, func() { _ = os.RemoveAll(dir) }, err
 		},
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
 	if databaseURL := os.Getenv("MITSUBACHI_AI_DATABASE_URL"); databaseURL != "" {
-		pool, err := pgxpool.New(ctx, databaseURL)
-		if err != nil {
-			log.Fatal("invalid AI audio database configuration")
-		}
+		pool := migrateCollectionStore(ctx, databaseURL)
 		defer pool.Close()
 		store := collectiondb.Store{Pool: pool}
-		if err := store.Migrate(ctx); err != nil {
-			log.Fatal("AI audio schema migration failed")
-		}
 		if inferenceGateway != nil {
 			inferenceGateway.DevkitRequestLimit = store.DevkitRequestLimit
 			inferenceGateway.ProductionLimits = store.ProductionGatewayLimits
@@ -111,6 +121,18 @@ func main() {
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+func migrateCollectionStore(ctx context.Context, databaseURL string) *pgxpool.Pool {
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		log.Fatal("invalid AI audio database configuration")
+	}
+	if err := (&collectiondb.Store{Pool: pool}).Migrate(ctx); err != nil {
+		pool.Close()
+		log.Fatal("AI audio schema migration failed")
+	}
+	return pool
 }
 
 func mediaTool(env, fallback string) string {
