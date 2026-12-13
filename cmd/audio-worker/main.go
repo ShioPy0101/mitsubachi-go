@@ -33,7 +33,7 @@ func main() {
 	review := collectionreview.Worker{Files: registry}
 	var inferenceGateway *gateway.Client
 	if origin := os.Getenv("MITSUBACHI_AI_GATEWAY_URL"); origin != "" {
-		client, err := gateway.New(origin, os.Getenv("DEVKIT_GATEWAY_TOKEN"), os.Getenv("MITSUBACHI_AI_CLIENT_CERT"), os.Getenv("MITSUBACHI_AI_CLIENT_KEY"))
+		client, err := gateway.New(origin, os.Getenv("MITSUBACHI_AI_GATEWAY_TOKEN"), os.Getenv("DEVKIT_GATEWAY_TOKEN"))
 		if err != nil {
 			log.Fatal(err)
 		}
