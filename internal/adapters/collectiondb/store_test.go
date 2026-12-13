@@ -71,6 +71,16 @@ func TestCollectionQueue(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Simulate a database whose recorded version 1 predates stage checkpoints.
+	execute(`
+		ALTER TABLE ai_audio_collection_reviews DROP COLUMN next_attempt_at,
+			DROP COLUMN retry_count, DROP COLUMN stage_progress;
+		DELETE FROM ai_collection_schema_migrations WHERE version=4;
+	`)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
 	execute(`
 		SELECT enqueue_ai_audio_collection_review(1), enqueue_ai_audio_collection_review(2), enqueue_ai_audio_collection_review(3);
 		SELECT enqueue_ai_audio_collection_review(1);
