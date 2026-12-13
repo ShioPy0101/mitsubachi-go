@@ -98,7 +98,12 @@ type GatewayLimits struct {
 
 type GatewayError struct{ Failure Failure }
 
-func (e *GatewayError) Error() string { return "AI Gateway inference request failed" }
+func (e *GatewayError) Error() string {
+	if e.Failure.Code == "gateway_authentication_failed" {
+		return "AI Gateway authentication failed"
+	}
+	return "AI Gateway inference request failed"
+}
 
 type Queue interface {
 	ClaimAnalysis(ctx context.Context) (*Job, error)

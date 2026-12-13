@@ -14,7 +14,9 @@ Mitsubachi Drive の音声分割ワーカーです。Ruby が認可したジョ�
 
 ## クラウド文字起こしと補正
 
-Rubyの解析ジョブAPIとGatewayをデプロイしてから、ワーカーに `MITSUBACHI_AI_GATEWAY_URL` を設定します。本番Gatewayには `MITSUBACHI_AI_CLIENT_CERT` と `MITSUBACHI_AI_CLIENT_KEY` の証明書・鍵のファイルパスを指定します。GatewayのURLを設定しない場合は分割ジョブだけを取得します。GoのDBマイグレーションはありません。
+Rubyの解析ジョブAPIとGatewayを先にデプロイします。本番の音声Workerには、`MITSUBACHI_AI_GATEWAY_URL` にGatewayのHTTPSオリジン、`MITSUBACHI_AI_GATEWAY_TOKEN` にGatewayのWorkers Secretと同じ64文字の小文字16進トークンを設定します。Infraの `ai configure` で音声Worker専用の環境ファイルに設定し、systemdサービスを再起動します。GatewayのURLを省略すると、分割ジョブだけを取得します。
+
+本番リクエストはBearer認証と通常のHTTPSサーバー証明書検証を使い、リダイレクトを追いません。認証拒否はAI監査に `gateway_authentication_failed` と記録され、自動再試行の対象外です。認証エラー発生時はGatewayの許可IPと両側のトークン設定を確認し、復旧後に対象ジョブを手動で再実行してください。DevKitは引き続き `http://127.0.0.1:8787` と `DEVKIT_GATEWAY_TOKEN` を使います。
 
 ### AI素材整理の全体補正
 
