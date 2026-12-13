@@ -1,6 +1,13 @@
-インフラストラクチャの性能や仕様差に、ドメインロジックやみつばち本体（mitsubachi-ruby）が振り回されないためのプロキシ。
-AI基盤を本番にデプロイしたあと、何かしらの要因でrevertやAI機能を取り止め、または使用アルゴリズムやモデル変更を行うことになっても簡単に切り離せるようにする
+# Mitsubachi Go
 
-# TODO
+Mitsubachi Drive の音声分割ワーカーです。Ruby が認可したジョブを取得し、FFmpeg で生成した MP3 を Ruby にアップロードします。Ruby が公開直前の利用権限とテナント境界を確認します。
 
-mitsubachi-goを使用するかのfeature_flag基盤をmitsubachi-ruby本体につくる
+## 起動
+
+- `MITSUBACHI_AI_INTERNAL_SOCKET` に Ruby の AI 内部 API の Unix ソケットの絶対パスを設定します。
+- FFmpeg と FFprobe は `PATH` から取得します。`MEDIA_FFMPEG_PATH` と `MEDIA_FFPROBE_PATH` で上書きできます。CI は FFmpeg 4.4 系を使います。
+- Ruby に分割ジョブのリース・進捗・完了 API がある環境で `go run ./cmd/audio-worker` を起動します。元音声のローカルパスが双方から読める構成を使います。
+
+ジョブごとの作業ディレクトリを処理後に削除します。Go 側に DB は不要です。停止・ロールバック時は Ruby が返すリースとジョブ進捗を確認してからワーカーを再開してください。
+
+`go test -race ./...` で音声区間、FFmpeg、内部 API クライアントのテストを実行します。
