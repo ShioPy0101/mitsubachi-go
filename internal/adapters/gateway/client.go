@@ -114,6 +114,7 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 		return err
 	}
 	req.Header.Set("Content-Type", mediaType)
+	req.Header.Set("User-Agent", "Mitsubachi-Audio-Worker/1.0")
 	if c.devkit && c.token != "" && c.DevkitRequestLimit != nil {
 		limit, err := c.DevkitRequestLimit(ctx)
 		if err != nil {
@@ -146,10 +147,6 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 	}
 	if resp.StatusCode != http.StatusOK {
 		failure := audioanalysis.Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: resp.StatusCode}
-		if !c.devkit && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
-			failure.Code = "gateway_authentication_failed"
-			return &audioanalysis.GatewayError{Failure: failure}
-		}
 		var wire struct {
 			Error             string                       `json:"error"`
 			RequestID         string                       `json:"request_id"`
@@ -165,16 +162,25 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 		if canHavePosts {
 			errorLimit = limit
 		}
-		if json.NewDecoder(io.LimitReader(resp.Body, errorLimit)).Decode(&wire) == nil {
+		authStatus := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+		if authStatus && !c.devkit {
+			errorLimit = 4 << 10
+		}
+		decoded := json.NewDecoder(io.LimitReader(resp.Body, errorLimit)).Decode(&wire) == nil
+		confirmed := !c.devkit && decoded &&
+			((resp.StatusCode == http.StatusUnauthorized && wire.Error == "authentication_required") ||
+				(resp.StatusCode == http.StatusForbidden && wire.Error == "source_ip_forbidden") ||
+				(resp.StatusCode == http.StatusServiceUnavailable && wire.Error == "gateway_auth_unavailable"))
+		if confirmed || (!c.devkit && authStatus) {
+			failure.Code = "gateway_authentication_failed"
+			return &audioanalysis.GatewayError{Failure: failure, RejectedBeforeInference: confirmed}
+		}
+		if decoded {
 			failure.ProviderPosts = wire.ProviderPosts
 			if requestIDPattern.MatchString(wire.RequestID) {
 				failure.RequestID = wire.RequestID
 			}
 			switch {
-			case resp.StatusCode == http.StatusServiceUnavailable && wire.Error == "gateway_auth_unavailable":
-				return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
-					Source: "gateway", Code: "gateway_authentication_failed", GatewayStatus: resp.StatusCode,
-				}}
 			case c.devkit && wire.Error == "invalid_development_signature":
 				failure.Code = wire.Error
 			case c.devkit && resp.StatusCode == http.StatusUnauthorized:

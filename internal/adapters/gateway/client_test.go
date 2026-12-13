@@ -79,7 +79,7 @@ func TestProductionBearerAndLimitsOnHTTPS(t *testing.T) {
 	client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Scheme != "https" || req.Header.Get("Authorization") != "Bearer "+token ||
 			req.Header.Get("X-Gateway-Limits") != `{"daily_gemini_call_limit":2}` ||
-			req.Header.Get("X-Devkit-Signature") != "" {
+			req.Header.Get("X-Devkit-Signature") != "" || req.UserAgent() != "Mitsubachi-Audio-Worker/1.0" {
 			t.Error("expected production Bearer and usage limits")
 		}
 		return response(200, `{"transcription":"test"}`), nil
@@ -120,7 +120,18 @@ func TestProductionRejectsMissingTokenAndPlainHTTP(t *testing.T) {
 
 func TestProductionAuthenticationFailuresAreRedactedAndDoNotRetry(t *testing.T) {
 	token := strings.Repeat("ab", 32)
-	for _, status := range []int{401, 403, 503} {
+	for _, test := range []struct {
+		status    int
+		code      string
+		confirmed bool
+	}{
+		{401, "authentication_required", true},
+		{403, "source_ip_forbidden", true},
+		{503, "gateway_auth_unavailable", true},
+		{401, "unknown", false},
+		{403, "authentication_required", false},
+	} {
+		status := test.status
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			client, err := New("https://gateway.example", token, "")
 			if err != nil {
@@ -129,13 +140,14 @@ func TestProductionAuthenticationFailuresAreRedactedAndDoNotRetry(t *testing.T) 
 			requests := 0
 			client.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 				requests++
-				return response(status, `{"error":"gateway_auth_unavailable","failure_source":"gemini","failure_code":"`+token+`","retry_after_seconds":60}`), nil
+				return response(status, `{"error":"`+test.code+`","failure_source":"gemini","failure_code":"`+token+`","retry_after_seconds":60}`), nil
 			})
 			_, err = client.Transcribe(t.Context(), []byte("test"))
 			var denial *audioanalysis.GatewayError
 			if !errors.As(err, &denial) || denial.Failure.Source != "gateway" ||
 				denial.Failure.Code != "gateway_authentication_failed" ||
 				denial.Failure.GatewayStatus != status || denial.Failure.RetryAfterSeconds != 0 ||
+				denial.RejectedBeforeInference != test.confirmed ||
 				strings.Contains(err.Error(), token) || requests != 1 {
 				t.Fatal("expected one redacted Gateway authentication failure")
 			}

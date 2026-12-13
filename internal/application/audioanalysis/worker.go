@@ -96,13 +96,23 @@ type GatewayLimits struct {
 	MaximumConcurrency   *int   `json:"maximum_concurrency,omitempty"`
 }
 
-type GatewayError struct{ Failure Failure }
+type GatewayError struct {
+	Failure                 Failure
+	RejectedBeforeInference bool
+}
 
 func (e *GatewayError) Error() string {
 	if e.Failure.Code == "gateway_authentication_failed" {
 		return "AI Gateway authentication failed"
 	}
 	return "AI Gateway inference request failed"
+}
+
+// Only explicit pre-inference rejections clear the current attempt. A transport
+// failure cannot establish whether the provider received the request.
+func mayHaveRunInference(err error) bool {
+	var gatewayError *GatewayError
+	return !errors.As(err, &gatewayError) || !gatewayError.RejectedBeforeInference
 }
 
 type Queue interface {
@@ -178,8 +188,8 @@ func (w Worker) process(ctx context.Context, job Job, dispatched *bool) (any, er
 		if err := w.Queue.PermitAnalysis(ctx, job); err != nil {
 			return nil, err
 		}
-		*dispatched = true
 		summary, err := w.Gateway.Summarize(ctx, job.Transcription, job.Segments)
+		*dispatched = mayHaveRunInference(err)
 		if err == nil {
 			slog.Info("audio analysis inference completed", "analysis_id", job.ID, "operation", job.Operation,
 				"request_id", summary.RequestID, "model", summary.Model)
@@ -235,8 +245,8 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		if err := w.Queue.PermitAnalysis(ctx, job); err != nil {
 			return result, err
 		}
-		*dispatched = true
 		chunk, err := w.Gateway.Transcribe(ctx, mp3)
+		*dispatched = *dispatched || mayHaveRunInference(err)
 		if err != nil {
 			return result, err
 		}
