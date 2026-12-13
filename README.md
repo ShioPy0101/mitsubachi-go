@@ -11,3 +11,7 @@ Mitsubachi Drive の音声分割ワーカーです。Ruby が認可したジョ�
 ジョブごとの作業ディレクトリを処理後に削除します。Go 側に DB は不要です。停止・ロールバック時は Ruby が返すリースとジョブ進捗を確認してからワーカーを再開してください。
 
 `go test -race ./...` で音声区間、FFmpeg、内部 API クライアントのテストを実行します。
+
+## クラウド文字起こしと補正
+
+Rubyの解析ジョブAPIとGatewayをデプロイしてから、ワーカーに `MITSUBACHI_AI_GATEWAY_URL` を設定します。本番Gatewayには `MITSUBACHI_AI_CLIENT_CERT` と `MITSUBACHI_AI_CLIENT_KEY` の証明書・鍵のファイルパスを指定します。GatewayのURLを設定しない場合は分割ジョブだけを取得します。GoのDBマイグレーションはありません。
