@@ -82,16 +82,18 @@ type ContextPoint struct {
 }
 
 type Job struct {
-	TwoStage bool
-	Progress json.RawMessage
-	ID       int64
-	Token    string
-	Input    json.RawMessage
-	Plan     json.RawMessage
+	MayHaveInferred bool
+	TwoStage        bool
+	Progress        json.RawMessage
+	ID              int64
+	Token           string
+	Input           json.RawMessage
+	Plan            json.RawMessage
 }
 
 type Store interface {
 	Claim(context.Context) (*Job, error)
+	RenewLease(context.Context, Job) error
 	Checkpoint(context.Context, Job, Input, Result) error
 	SaveProgress(context.Context, Job, Input, Progress, string, string, int) error
 	RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error
@@ -118,8 +120,12 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	if err != nil || job == nil {
 		return false, err
 	}
+	tracked := &trackedProvider{provider: w.AI, store: w.Store, job: job}
+	w.AI = tracked
 	fail := func(code string, cause error) (bool, error) {
-		return true, errors.Join(cause, w.Store.Finish(ctx, *job, code, cause))
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return true, errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
 	}
 	var input Input
 	var result Result
@@ -157,6 +163,26 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		return fail("review_apply_failed", err)
 	}
 	return true, w.Store.Finish(ctx, *job, "", nil)
+}
+
+type trackedProvider struct {
+	provider Provider
+	store    Store
+	job      *Job
+}
+
+func (p *trackedProvider) ReviewCollection(ctx context.Context, input Input) (Result, error) {
+	// Refresh only a live lease before each provider call. Returned results still
+	// have to pass the lease check when checkpointed or applied.
+	if err := p.store.RenewLease(ctx, *p.job); err != nil {
+		return Result{}, err
+	}
+	result, err := p.provider.ReviewCollection(ctx, input)
+	var denial *audioanalysis.GatewayError
+	if !errors.As(err, &denial) || !denial.RejectedBeforeInference {
+		p.job.MayHaveInferred = true
+	}
+	return result, err
 }
 
 func (w Worker) reviewAndAudit(ctx context.Context, job Job, input Input) (Result, error) {
