@@ -11,6 +11,15 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-22.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture
+          POSTGRES_DB: collection_test
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 10s --health-retries 5
     steps:
       - uses: actions/checkout@v6
         with:
@@ -35,3 +44,4 @@ jobs:
             '
       - run: go vet ./...
       - run: go test -race ./...
+      - run: go test -race ./internal/adapters/collectiondb -args -collection-test-db postgres://postgres:fixture@localhost:5432/collection_test?sslmode=disable
