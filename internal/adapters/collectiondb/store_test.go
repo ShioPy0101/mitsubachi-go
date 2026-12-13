@@ -66,6 +66,13 @@ func TestCollectionQueue(t *testing.T) {
 			(12,'succeeded','音声2','running',NULL),
 			(21,'succeeded','音声3','succeeded','{}');
 	`)
+	execute(`
+		ALTER TABLE ai_audio_analyses ADD COLUMN id bigint GENERATED ALWAYS AS (ai_audio_segment_id) STORED,
+			ADD COLUMN error_code text, ADD COLUMN updated_at timestamptz DEFAULT now(),
+			ADD COLUMN lease_expires_at timestamptz;
+		CREATE TABLE ai_audio_analysis_usages(ai_audio_analysis_id bigint, operation text, state text, updated_at timestamptz DEFAULT now());
+	`)
+
 	for range 2 {
 		if err := store.Migrate(ctx); err != nil {
 			t.Fatal(err)
@@ -178,7 +185,7 @@ func TestCollectionQueue(t *testing.T) {
 	if err := store.Finish(ctx, *job, "review_provider_failed", nil); err != nil {
 		t.Fatal(err)
 	}
-	execute(`SELECT retry_ai_audio_collection_review(1)`)
+	execute(`SELECT retry_ai_audio_collection_review(1); UPDATE ai_audio_analyses SET summary_state='queued' WHERE ai_audio_segment_id IN (11,12)`)
 	job, err = store.Claim(ctx)
 	if err != nil || job == nil || !job.TwoStage || len(job.Progress) == 0 || len(job.Plan) != 0 {
 		t.Fatalf("syntax progress not available after retry: %+v %v", job, err)
@@ -186,6 +193,49 @@ func TestCollectionQueue(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='stage_saved' AND details->>'stage'='syntax'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("saved stage audit missing: %d %v", count, err)
 	}
+
+	// A stale execution may neither renew its lease nor overwrite progress.
+	if err := store.RenewLease(ctx, collectionreview.Job{ID: job.ID, Token: "superseded"}); err == nil {
+		t.Fatal("superseded lease was renewed")
+	}
+	if err := store.RenewLease(ctx, *job); err != nil {
+		t.Fatal(err)
+	}
+
+	execute(`
+		INSERT INTO ai_audio_jobs VALUES (4,'completed',4,7,17,39,'{"collection_pipeline":"two_stage"}');
+		INSERT INTO ai_audio_segments VALUES (41,4),(42,4);
+		INSERT INTO ai_audio_analyses(ai_audio_segment_id,transcription_state,transcription,summary_state)
+			VALUES (41,'succeeded','fixture','queued'),(42,'failed',NULL,'idle');
+		INSERT INTO ai_audio_analysis_usages(ai_audio_analysis_id,operation,state) VALUES (41,'summary','reserved');
+		SELECT enqueue_ai_audio_collection_review(4);
+	`)
+	if _, err := store.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertSettled := func(jobID int, expected string) {
+		t.Helper()
+		var review, summary, usage string
+		err := pool.QueryRow(ctx, `
+			SELECT review.state, analysis.summary_state, usage.state
+			FROM ai_audio_collection_reviews AS review
+			JOIN ai_audio_segments AS segment ON segment.ai_audio_job_id=review.audio_job_id
+			JOIN ai_audio_analyses AS analysis ON analysis.ai_audio_segment_id=segment.id
+			JOIN ai_audio_analysis_usages AS usage ON usage.ai_audio_analysis_id=analysis.id
+			WHERE review.audio_job_id=$1
+		`, jobID).Scan(&review, &summary, &usage)
+		if err != nil || review != "failed" || summary != "failed" || usage != expected {
+			t.Fatalf("reservation settlement: review=%s summary=%s usage=%s err=%v", review, summary, usage, err)
+		}
+	}
+	assertSettled(4, "released")
+
+	execute(`INSERT INTO ai_audio_analysis_usages(ai_audio_analysis_id,operation,state) VALUES (11,'summary','reserved')`)
+	job.MayHaveInferred = true
+	if err := store.Finish(ctx, *job, "review_provider_failed", nil); err != nil {
+		t.Fatal(err)
+	}
+	assertSettled(int(job.ID), "unknown")
 
 	posts := []audioanalysis.ProviderPost{{
 		Destination: "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent",

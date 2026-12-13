@@ -96,6 +96,8 @@ type reviewStub struct {
 
 func (s *reviewStub) Claim(context.Context) (*Job, error) { return &s.job, nil }
 
+func (s *reviewStub) RenewLease(context.Context, Job) error { return nil }
+
 func (s *reviewStub) Checkpoint(_ context.Context, _ Job, input Input, result Result) error {
 	var inputErr, planErr error
 	s.job.Input, inputErr = json.Marshal(input)
