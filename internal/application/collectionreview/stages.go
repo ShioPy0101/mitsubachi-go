@@ -110,7 +110,7 @@ func (w Worker) reviewBatch(ctx context.Context, job Job, original, request Inpu
 		if current.Snapshot != original.Snapshot {
 			return errors.New("collection input changed")
 		}
-		result, err := w.AI.ReviewCollection(ctx, request)
+		result, err := w.reviewAndAudit(ctx, job, request)
 		if err != nil {
 			var gatewayError *audioanalysis.GatewayError
 			if len(request.Items) > 1 && errors.As(err, &gatewayError) && gatewayError.Failure.Code == "provider_output_truncated" {

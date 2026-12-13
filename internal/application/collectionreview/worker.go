@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 )
 
 var ErrApplyRejected = errors.New("collection application rejected")
@@ -59,11 +62,12 @@ type Edit struct {
 }
 
 type Result struct {
-	RequestID     string        `json:"request_id,omitempty"`
-	DestinationID *int64        `json:"destination_id,omitempty"`
-	Folder        *string       `json:"folder_title"`
-	Items         []Edit        `json:"items"`
-	Context       *GroupContext `json:"context,omitempty"`
+	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
+	RequestID     string                       `json:"request_id,omitempty"`
+	DestinationID *int64                       `json:"destination_id,omitempty"`
+	Folder        *string                      `json:"folder_title"`
+	Items         []Edit                       `json:"items"`
+	Context       *GroupContext                `json:"context,omitempty"`
 }
 
 type GroupContext struct {
@@ -90,6 +94,7 @@ type Store interface {
 	Claim(context.Context) (*Job, error)
 	Checkpoint(context.Context, Job, Input, Result) error
 	SaveProgress(context.Context, Job, Input, Progress, string, string, int) error
+	RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error
 	Finish(context.Context, Job, string, error) error
 }
 
@@ -133,7 +138,7 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		if job.TwoStage {
 			result, err = w.runStages(ctx, *job, input)
 		} else {
-			result, err = w.AI.ReviewCollection(ctx, input)
+			result, err = w.reviewAndAudit(ctx, *job, input)
 		}
 		if err != nil {
 			return fail("review_provider_failed", err)
@@ -152,6 +157,23 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		return fail("review_apply_failed", err)
 	}
 	return true, w.Store.Finish(ctx, *job, "", nil)
+}
+
+func (w Worker) reviewAndAudit(ctx context.Context, job Job, input Input) (Result, error) {
+	result, err := w.AI.ReviewCollection(ctx, input)
+	posts := result.ProviderPosts
+	result.ProviderPosts = nil
+	var upstream *audioanalysis.GatewayError
+	if errors.As(err, &upstream) {
+		posts = upstream.Failure.ProviderPosts
+	}
+	if len(posts) == 0 {
+		return result, err
+	}
+
+	audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return result, errors.Join(err, w.Store.RecordProviderPosts(audit, job, input.Stage, posts))
 }
 
 func Validate(input Input, result Result) error {

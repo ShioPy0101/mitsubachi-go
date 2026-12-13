@@ -31,11 +31,13 @@ func main() {
 	}
 	analysis := audioanalysis.Worker{Queue: registry, Media: media}
 	review := collectionreview.Worker{Files: registry}
+	var inferenceGateway *gateway.Client
 	if origin := os.Getenv("MITSUBACHI_AI_GATEWAY_URL"); origin != "" {
 		client, err := gateway.New(origin, os.Getenv("DEVKIT_GATEWAY_TOKEN"), os.Getenv("MITSUBACHI_AI_CLIENT_CERT"), os.Getenv("MITSUBACHI_AI_CLIENT_KEY"))
 		if err != nil {
 			log.Fatal(err)
 		}
+		inferenceGateway = client
 		analysis.Gateway = client
 		review.AI = client
 	}
@@ -63,7 +65,9 @@ func main() {
 		if err := store.Migrate(ctx); err != nil {
 			log.Fatal("AI audio schema migration failed")
 		}
-		if review.AI != nil {
+		if inferenceGateway != nil {
+			inferenceGateway.DevkitRequestLimit = store.DevkitRequestLimit
+			inferenceGateway.ProductionLimits = store.ProductionGatewayLimits
 			review.Store = store
 			done := make(chan struct{})
 			defer func() { cancel(); <-done }()

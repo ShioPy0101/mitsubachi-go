@@ -3,13 +3,18 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
@@ -21,9 +26,11 @@ var requestIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
 const collectionPath = "/v1/collection-reviews"
 
 type Client struct {
-	origin *url.URL
-	token  string
-	http   *http.Client
+	DevkitRequestLimit func(context.Context) (int, error)
+	ProductionLimits   func(context.Context) (audioanalysis.GatewayLimits, error)
+	origin             *url.URL
+	token              string
+	http               *http.Client
 }
 
 func New(rawOrigin, token, certificate, key string) (*Client, error) {
@@ -108,30 +115,62 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 	}
 	req.Header.Set("Content-Type", mediaType)
 	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+		if c.DevkitRequestLimit == nil {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		} else {
+			limit, err := c.DevkitRequestLimit(ctx)
+			if err != nil {
+				return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "development_settings_unavailable"}}
+			}
+			signDevkitLimit(req, c.token, limit)
+		}
+	} else if c.ProductionLimits != nil {
+		limits, err := c.ProductionLimits(ctx)
+		if err != nil {
+			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "gateway_settings_unavailable"}}
+		}
+		encoded, err := json.Marshal(limits)
+		if err != nil {
+			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "gateway_settings_unavailable"}}
+		}
+		req.Header.Set("X-Gateway-Limits", string(encoded))
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "connection_failed"}}
 	}
 	defer resp.Body.Close()
+	limit := int64(128 << 10)
+	canHavePosts := path == collectionPath || path == "/v1/summaries"
+	if canHavePosts {
+		limit = 8 << 20
+	}
 	if resp.StatusCode != http.StatusOK {
 		failure := audioanalysis.Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: resp.StatusCode}
 		var wire struct {
-			Error             string `json:"error"`
-			RequestID         string `json:"request_id"`
-			FailureSource     string `json:"failure_source"`
-			FailureCode       string `json:"failure_code"`
-			ProviderStatus    int    `json:"provider_status"`
-			RetryAfterSeconds int    `json:"retry_after_seconds"`
+			Error             string                       `json:"error"`
+			RequestID         string                       `json:"request_id"`
+			LimitMaximum      *int                         `json:"limit_maximum"`
+			LimitUsed         *int                         `json:"limit_used"`
+			FailureSource     string                       `json:"failure_source"`
+			FailureCode       string                       `json:"failure_code"`
+			ProviderStatus    int                          `json:"provider_status"`
+			RetryAfterSeconds int                          `json:"retry_after_seconds"`
+			ProviderPosts     []audioanalysis.ProviderPost `json:"provider_posts"`
 		}
-		if json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&wire) == nil {
+		errorLimit := int64(4 << 10)
+		if canHavePosts {
+			errorLimit = limit
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, errorLimit)).Decode(&wire) == nil {
+			failure.ProviderPosts = wire.ProviderPosts
 			if requestIDPattern.MatchString(wire.RequestID) {
 				failure.RequestID = wire.RequestID
 			}
 			switch {
 			case wire.Error == "usage_limit" || wire.Error == "development_limit" ||
-				wire.Error == "meter_unavailable" || wire.Error == "inference_paused":
+				wire.Error == "meter_unavailable" || wire.Error == "inference_paused" || wire.Error == "development_settings_unavailable" ||
+				wire.Error == "invalid_development_signature":
 				failure.Code = wire.Error
 				if wire.FailureSource == "gateway" && wire.FailureCode != "" {
 					failure.Code = wire.FailureCode
@@ -142,15 +181,29 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 					failure.RetryAfterSeconds = wire.RetryAfterSeconds
 				}
 			}
+			if failure.Code == "development_limit" && failure.Source == "gateway" &&
+				wire.LimitMaximum != nil && wire.LimitUsed != nil && *wire.LimitMaximum >= 0 &&
+				*wire.LimitUsed >= *wire.LimitMaximum {
+				failure.LimitMaximum, failure.LimitUsed = wire.LimitMaximum, wire.LimitUsed
+				failure.LimitScope, failure.LimitPeriod, failure.LimitUnit = "system", "process", "request_count"
+				failure.LimitRequested = 1
+			}
 		}
 		return &audioanalysis.GatewayError{Failure: failure}
-	}
-	var limit int64 = 128 << 10
-	if path == collectionPath {
-		limit = 5 << 20
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(result); err != nil {
 		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}
 	}
 	return nil
+}
+
+func signDevkitLimit(req *http.Request, token string, limit int) {
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	value := strconv.Itoa(limit)
+	message := strings.Join([]string{req.Method, req.URL.Path, timestamp, value}, "\n")
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(message))
+	req.Header.Set("X-Devkit-Request-Limit", value)
+	req.Header.Set("X-Devkit-Timestamp", timestamp)
+	req.Header.Set("X-Devkit-Signature", hex.EncodeToString(mac.Sum(nil)))
 }
