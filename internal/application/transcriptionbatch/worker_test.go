@@ -163,3 +163,51 @@ func TestWorkerSendsTwoMaterialsInOneRequest(t *testing.T) {
 		t.Fatalf("unexpected transcription: %+v", queue.result.Parts)
 	}
 }
+
+type noSpeechGateway struct {
+	calls int
+	words []Word
+}
+
+func (g *noSpeechGateway) TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error) {
+	g.calls++
+	return Transcript{Words: g.words, NoSpeech: len(g.words) == 0, Metrics: Metrics{RequestCount: 1}}, nil
+}
+
+func TestWorkerStoresConfirmedNoSpeechAsSilenceWithoutRetrying(t *testing.T) {
+	job := Job{ID: 9, DurationMS: 2000, Parts: []Part{
+		{SegmentID: 7, EndMS: 1000, SourceEndMS: 1000},
+		{SegmentID: 3, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
+	}}
+	queue := &fakeQueue{jobs: []Job{job}}
+	provider := &noSpeechGateway{}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: provider}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("worker failed: claimed=%t err=%v", claimed, err)
+	}
+	if len(queue.failed) != 0 || provider.calls != 1 || len(queue.result.Parts) != 2 {
+		t.Fatalf("no-speech batch was not completed once: failed=%+v calls=%d", queue.failed, provider.calls)
+	}
+	for _, part := range queue.result.Parts {
+		if !part.Silence || part.Text != "" || part.Timestamps != nil {
+			t.Fatalf("no-speech part was not stored as silence: %+v", part)
+		}
+	}
+}
+
+func TestWorkerStillRejectsAnEmptyTranscriptWithoutTheNoSpeechConfirmation(t *testing.T) {
+	queue := &fakeQueue{jobs: []Job{{ID: 10, DurationMS: 1000, Parts: []Part{{SegmentID: 1, EndMS: 1000, SourceEndMS: 1000}}}}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) { return Transcript{}, nil })}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("worker failed: claimed=%t err=%v", claimed, err)
+	}
+	if len(queue.failed) != 1 || queue.failed[0].Reason != "incomplete_transcription" || len(queue.finished) != 0 {
+		t.Fatalf("unconfirmed empty transcript was accepted: failed=%+v finished=%+v", queue.failed, queue.finished)
+	}
+}
+
+type gatewayFunc func() (Transcript, error)
+
+func (f gatewayFunc) TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error) {
+	return f()
+}

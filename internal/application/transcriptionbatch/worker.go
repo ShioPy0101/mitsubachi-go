@@ -59,6 +59,9 @@ type Metrics struct {
 
 type Transcript struct {
 	Words []Word `json:"words"`
+	// NoSpeech is set by the Gateway only when Gemini completed the request
+	// and reported no speech at all (no output steps and no output tokens).
+	NoSpeech bool `json:"no_speech"`
 	Metrics
 }
 
@@ -174,6 +177,12 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 		transcript, err = w.Gateway.TranscribeBatch(ctx, audio, job.Parts, activity)
 		if err != nil {
 			return Result{}, gatewayFailure(err, job.Attempt), err
+		}
+		if transcript.NoSpeech && len(transcript.Words) == 0 {
+			// Local activity only measures energy. Chimes, noise and music are
+			// audible but contain no speech, which the provider has confirmed.
+			// Store these parts as silence instead of retrying the same audio.
+			activity = make([]Activity, len(activity))
 		}
 	}
 	parts, err := distribute(job.Parts, activity, transcript.Words, job.DurationMS)
