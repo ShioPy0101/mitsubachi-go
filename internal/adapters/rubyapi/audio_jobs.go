@@ -13,6 +13,7 @@ import (
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 const audioJobs = "http://ruby/internal/ai/v1/audio_jobs/"
@@ -25,13 +26,15 @@ func (c *Client) Claim(ctx context.Context) (*audiojobs.Job, error) {
 	defer resp.Body.Close()
 	var reply struct {
 		Data *struct {
-			ID             int64  `json:"id"`
-			OrganizationID int64  `json:"organization_id"`
-			SourcePath     string `json:"source_path"`
-			Token          string `json:"lease_token"`
+			ID             int64                   `json:"id"`
+			OrganizationID int64                   `json:"organization_id"`
+			SourcePath     string                  `json:"source_path"`
+			Token          string                  `json:"lease_token"`
+			BrowserVAD     *audio.BrowserVAD       `json:"browser_vad"`
+			SplitOptions   *audiojobs.SplitOptions `json:"split_options"`
 		}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&reply); err != nil {
 		return nil, fmt.Errorf("read job lease: %w", err)
 	}
 	if reply.Data == nil {
@@ -39,6 +42,14 @@ func (c *Client) Claim(ctx context.Context) (*audiojobs.Job, error) {
 	}
 	job := audiojobs.Job(*reply.Data)
 	return &job, nil
+}
+
+func (c *Client) Generating(ctx context.Context, job audiojobs.Job) error {
+	resp, err := c.postJob(ctx, fmt.Sprintf("%s%d/generating", audioJobs, job.ID), job.Token, nil, "", 0)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	return err
 }
 
 func (c *Client) Fail(ctx context.Context, job audiojobs.Job) error {
@@ -99,6 +110,10 @@ func (c *Client) Complete(ctx context.Context, job audiojobs.Job, segments []aud
 	return err
 }
 
+type jobHTTPError struct{ status int }
+
+func (err jobHTTPError) Error() string { return fmt.Sprintf("audio job API: HTTP %d", err.status) }
+
 func (c *Client) postJob(ctx context.Context, url, token string, body io.Reader, contentType string, length int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
 	if err != nil {
@@ -117,7 +132,7 @@ func (c *Client) postJob(ctx context.Context, url, token string, body io.Reader,
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return nil, fmt.Errorf("audio job API: HTTP %d", resp.StatusCode)
+		return nil, jobHTTPError{status: resp.StatusCode}
 	}
 	return resp, nil
 }
