@@ -211,3 +211,79 @@ type gatewayFunc func() (Transcript, error)
 func (f gatewayFunc) TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error) {
 	return f()
 }
+
+type checkedProvider struct {
+	fakeProvider
+	checks  []int64
+	refusal error
+}
+
+func (p *checkedProvider) CheckBatchQuota(_ context.Context, durationMS int64) error {
+	p.checks = append(p.checks, durationMS)
+	return p.refusal
+}
+
+type countingMedia struct {
+	fakeMedia
+	renders int
+}
+
+func (m *countingMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part) ([]byte, []Activity, error) {
+	m.renders++
+	return m.fakeMedia.RenderTranscriptionBatch(ctx, parts)
+}
+
+func TestQuotaWaitIsDecidedBeforeRenderingAndLetsOtherBatchesRun(t *testing.T) {
+	recovers := time.Now().Add(20 * time.Minute).Truncate(time.Second)
+	job := Job{ID: 1, DurationMS: 1000, Parts: []Part{{SegmentID: 11, EndMS: 1000, SourceEndMS: 1000}}, Attempt: 2}
+	other := job
+	other.ID = 2
+	queue := &fakeQueue{jobs: []Job{job, other}}
+	media := &countingMedia{}
+	provider := &checkedProvider{fakeProvider: fakeProvider{results: []error{nil}}, refusal: &audioanalysis.GatewayError{
+		Failure: audioanalysis.Failure{Source: "gateway", Code: "quota_tpm", GatewayStatus: 429}, RetryAt: recovers,
+	}}
+	w := Worker{Queue: queue, Media: media, Gateway: provider}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	got := queue.failed[0]
+	if !got.Quota || !got.RetryAt.Equal(recovers) || media.renders != 0 || provider.calls != 0 ||
+		!reflect.DeepEqual(provider.checks, []int64{1000}) {
+		t.Fatalf("expected a quota wait before rendering: %+v renders=%d calls=%d", got, media.renders, provider.calls)
+	}
+	// The quota recovered; the next batch is checked again and sent.
+	provider.refusal = nil
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	if !reflect.DeepEqual(queue.finished, []int64{2}) || provider.calls != 1 || media.renders != 1 {
+		t.Fatalf("the next batch did not run: finished=%v calls=%d", queue.finished, provider.calls)
+	}
+}
+
+func TestQuotaWaitsDoNotRunOutOfAttempts(t *testing.T) {
+	recovers := time.Now().Add(time.Hour)
+	refusal := &audioanalysis.GatewayError{
+		Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_quota_exhausted", GatewayStatus: 429, ProviderStatus: 429},
+		RetryAt: recovers,
+	}
+	got := schedule(gatewayFailure(refusal, MaximumAttempts), MaximumAttempts)
+	if !got.Quota || got.RetryAt == nil {
+		t.Fatalf("a quota wait on the last attempt must stay scheduled: %+v", got)
+	}
+}
+
+func TestBackoffGrowsExponentiallyAndIsCapped(t *testing.T) {
+	var previous time.Duration
+	for attempt := 1; attempt <= 10; attempt++ {
+		delay := audioanalysis.Backoff(attempt)
+		if delay < previous || delay > 5*time.Minute {
+			t.Fatalf("attempt %d: %v after %v", attempt, delay, previous)
+		}
+		previous = delay
+	}
+	if audioanalysis.Backoff(1) != 15*time.Second || audioanalysis.Backoff(3) != time.Minute || previous != 5*time.Minute {
+		t.Fatalf("unexpected backoff schedule")
+	}
+}

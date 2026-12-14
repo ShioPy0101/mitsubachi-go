@@ -77,9 +77,13 @@ func main() {
 		defer pool.Close()
 		store := collectiondb.Store{Pool: pool}
 		if inferenceGateway != nil {
-			inferenceGateway.DevkitRequestLimit = store.DevkitRequestLimit
-			inferenceGateway.ProductionLimits = store.ProductionGatewayLimits
 			review.Store = store
+			reported := make(chan struct{})
+			defer func() { cancel(); <-reported }()
+			go func() {
+				defer close(reported)
+				reportQuotaStatus(ctx, inferenceGateway, store)
+			}()
 			done := make(chan struct{})
 			defer func() { cancel(); <-done }()
 			go func() {
@@ -168,4 +172,25 @@ func mediaTool(env, fallback string) string {
 		log.Fatalf("%s is unavailable", fallback)
 	}
 	return executable
+}
+
+// reportQuotaStatus copies the Gateway's provider quota report into the
+// database once a minute for the system administrator's view. Scheduling
+// never reads the copy; the Gateway decides admission on every request.
+func reportQuotaStatus(ctx context.Context, client *gateway.Client, store collectiondb.Store) {
+	for ctx.Err() == nil {
+		request, stop := context.WithTimeout(ctx, 10*time.Second)
+		report, err := client.QuotaStatus(request)
+		if err == nil {
+			err = store.SaveQuotaStatus(request, report, time.Now())
+		}
+		stop()
+		if err != nil && ctx.Err() == nil {
+			log.Printf("provider quota report was not refreshed")
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Minute):
+		}
+	}
 }

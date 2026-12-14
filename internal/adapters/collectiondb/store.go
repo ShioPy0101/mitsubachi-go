@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
+	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
@@ -26,6 +28,9 @@ var gatewaySettingsSchema string
 //go:embed migrations/0004_collection_review_compatibility.sql
 var collectionReviewCompatibilitySchema string
 
+//go:embed migrations/0005_provider_quota_status.sql
+var providerQuotaStatusSchema string
+
 type Store struct {
 	*pgxpool.Pool
 }
@@ -38,7 +43,7 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema, collectionReviewCompatibilitySchema} {
+		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema, collectionReviewCompatibilitySchema, providerQuotaStatusSchema} {
 			version := index + 1
 			var applied bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
@@ -58,18 +63,13 @@ func (s Store) Migrate(ctx context.Context) error {
 	})
 }
 
-func (s Store) DevkitRequestLimit(ctx context.Context) (int, error) {
-	var limit int
-	err := s.QueryRow(ctx, `SELECT request_limit FROM ai_gateway_settings WHERE id=1`).Scan(&limit)
-	return limit, err
-}
-
-func (s Store) ProductionGatewayLimits(ctx context.Context) (audioanalysis.GatewayLimits, error) {
-	var limits audioanalysis.GatewayLimits
-	err := s.QueryRow(ctx, `SELECT monthly_limit_micro_usd, daily_audio_ms_limit, daily_gemini_call_limit, requests_per_minute, maximum_concurrency FROM ai_gateway_settings WHERE id=1`).Scan(
-		&limits.MonthlyLimitMicroUSD, &limits.DailyAudioMSLimit, &limits.DailyGeminiCallLimit, &limits.RequestsPerMinute, &limits.MaximumConcurrency,
-	)
-	return limits, err
+// SaveQuotaStatus stores the Gateway's latest provider quota report.
+func (s Store) SaveQuotaStatus(ctx context.Context, report json.RawMessage, observedAt time.Time) error {
+	_, err := s.Exec(ctx, `
+		INSERT INTO ai_provider_quota_status (id, report, observed_at, updated_at) VALUES (1, $1, $2, now())
+		ON CONFLICT (id) DO UPDATE SET report=EXCLUDED.report, observed_at=EXCLUDED.observed_at, updated_at=now()
+	`, report, observedAt)
+	return err
 }
 
 // Update the analysis, its existing reservation and the review in the same SQL
@@ -283,37 +283,50 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 			failure = upstream.Failure
 			failure.ProviderPosts = nil
 		}
-		// Only a confirmed requests-per-minute rejection can leave the review queued.
-		rpm := code == "review_provider_failed" && failure.Source == "gemini" &&
-			failure.Code == "provider_rpm_limit" && failure.ProviderStatus == 429 &&
-			failure.RetryAfterSeconds <= 300
+		// A provider failure can leave the review queued: a quota wait until
+		// the quota recovers, without counting a retry, or a transient failure
+		// after a capped exponential backoff, at most twice. Saved stages are
+		// kept, so the next attempt continues where this one stopped.
+		schedule, quotaDelay := "", 0
+		if code == "review_provider_failed" {
+			now := time.Now()
+			if retryAt, ok := audioanalysis.QuotaWait(cause, now); ok {
+				failure = audioanalysis.Classify(failure, cause, now)
+				schedule, quotaDelay = "quota", max(1, int(math.Ceil(retryAt.Sub(now).Seconds())))
+			} else if errors.As(cause, &upstream) && audioanalysis.Transient(cause) {
+				schedule = "transient"
+			}
+		}
 		metadata, err := json.Marshal(failure)
 		if err != nil {
 			return err
 		}
 		changed, err := s.Exec(ctx, `
 			WITH attempt AS (
-				SELECT audio_job_id, CASE WHEN $5 AND state='running' AND retry_count < 2
-					THEN greatest(65 + 60 * retry_count, $6::integer) END AS delay
+				SELECT audio_job_id, CASE
+				    WHEN state<>'running' THEN NULL
+				    WHEN $5='quota' THEN $6::integer
+				    WHEN $5='transient' AND retry_count < 2 THEN least(300, 15 * power(2, retry_count + 1))::integer
+				    END AS delay
 				FROM ai_audio_collection_reviews
 				WHERE audio_job_id=$1 AND lease_token=$2 AND state IN ('running','applying') AND lease_expires_at > now()
 				FOR UPDATE
 			), failed AS (
 				UPDATE ai_audio_collection_reviews AS review
 				SET state=CASE WHEN attempt.delay IS NULL THEN 'failed' ELSE 'waiting' END,
-				    error_code=CASE WHEN attempt.delay IS NULL THEN $3 ELSE 'provider_rpm_limit' END,
+				    error_code=CASE WHEN attempt.delay IS NULL THEN $3 WHEN $5='quota' THEN 'quota_waiting' ELSE 'retry_scheduled' END,
 				    lease_token=NULL, lease_expires_at=NULL, updated_at=now(),
 				    next_attempt_at=now() + make_interval(secs => attempt.delay),
-				    retry_count=review.retry_count + CASE WHEN attempt.delay IS NULL THEN 0 ELSE 1 END
+				    retry_count=review.retry_count + CASE WHEN attempt.delay IS NULL OR $5='quota' THEN 0 ELSE 1 END
 				FROM attempt WHERE review.audio_job_id=attempt.audio_job_id
 				RETURNING review.audio_job_id, $3::text AS error_code,
-				    CASE WHEN attempt.delay IS NULL THEN 'failed' ELSE 'retry_scheduled' END AS audit_event,
+				    CASE WHEN attempt.delay IS NULL THEN 'failed' WHEN $5='quota' THEN 'quota_wait' ELSE 'retry_scheduled' END AS audit_event,
 				    CASE WHEN $7 OR review.retry_count > 0 OR review.stage_progress IS NOT NULL OR review.result IS NOT NULL
 				         THEN 'unknown' ELSE 'released' END AS usage_state,
 				    $4::jsonb || CASE WHEN attempt.delay IS NULL THEN '{}'::jsonb ELSE
 				        jsonb_build_object('retry_attempt', review.retry_count, 'retry_delay_seconds', attempt.delay) END AS metadata
 			)
-		`+settleFailedReviews+auditFailedReviews, job.ID, job.Token, code, metadata, rpm, failure.RetryAfterSeconds, job.MayHaveInferred)
+		`+settleFailedReviews+auditFailedReviews, job.ID, job.Token, code, metadata, schedule, quotaDelay, job.MayHaveInferred)
 		if err != nil || changed.RowsAffected() == 1 {
 			return err
 		}
