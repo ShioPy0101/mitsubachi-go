@@ -30,7 +30,7 @@ func (q *summaryQueue) CompleteAnalysis(_ context.Context, _ Job, result any) er
 	return nil
 }
 
-func (q *summaryQueue) FailAnalysis(_ context.Context, _ Job, dispatched bool) error {
+func (q *summaryQueue) FailAnalysis(_ context.Context, _ Job, dispatched bool, _ Failure) error {
 	q.dispatched = dispatched
 	return nil
 }
@@ -43,7 +43,7 @@ func (g *fakeSummaryGateway) Transcribe(context.Context, []byte) (Transcript, er
 	return Transcript{}, errors.New("summary must not send any MP3")
 }
 
-func (g *fakeSummaryGateway) Summarize(_ context.Context, transcript string) (Summary, error) {
+func (g *fakeSummaryGateway) Summarize(_ context.Context, transcript string, _ []SpeechSegment) (Summary, error) {
 	g.calls++
 	if transcript != "Platform one." {
 		return Summary{}, errors.New("summary must receive the persisted transcript")
