@@ -97,6 +97,8 @@ type GatewayLimits struct {
 }
 
 type GatewayError struct {
+	RetryAt                 time.Time
+	MaximumAudioMS          int64
 	Failure                 Failure
 	RejectedBeforeInference bool
 }

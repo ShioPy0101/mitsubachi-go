@@ -1,0 +1,159 @@
+package transcriptionbatch
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+)
+
+func TestDistributeUsesOffsetsAndNeverAssignsPadding(t *testing.T) {
+	parts := []Part{
+		{SegmentID: 7, StartMS: 0, EndMS: 1000, SourceStartMS: 500, SourceEndMS: 1500},
+		{SegmentID: 3, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
+		{SegmentID: 4, StartMS: 2250, EndMS: 2700, SourceEndMS: 450},
+	}
+	activity := []Activity{{Audible: true}, {Audible: true}, {}}
+	words := []Word{
+		{StartMS: 750, EndMS: 1100, Text: "東京"},
+		{StartMS: 1120, EndMS: 1200, Text: "雑音"},
+		{StartMS: 1210, EndMS: 1420, Text: "品川"},
+		{StartMS: 2300, EndMS: 2400, Text: "幻聴"},
+	}
+	got, err := distribute(parts, activity, words, 2700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].SegmentID != 7 || got[0].Text != "東京" || got[0].SourceStartMS != 500 ||
+		!reflect.DeepEqual(got[0].Timestamps, []audioanalysis.SpeechSegment{{Start: .75, End: 1, Text: "東京"}}) ||
+		got[1].Text != "品川" || got[1].Timestamps[0].Start != 0 ||
+		!got[2].Silence || got[2].Text != "" {
+		t.Fatalf("unexpected mapping: %+v", got)
+	}
+}
+
+func TestDistributeRejectsMissingWordsForAudibleParts(t *testing.T) {
+	parts := []Part{{SegmentID: 1, EndMS: 10_000}}
+	for _, words := range [][]Word{
+		nil,
+		{{StartMS: 100, EndMS: 200, Text: "部分"}},
+		{{StartMS: 100, EndMS: 10_300, Text: "範囲外"}},
+	} {
+		if _, err := distribute(parts, []Activity{{Audible: true, LastMS: 9500}}, words, 10_000); err == nil {
+			t.Fatalf("accepted missing or invalid timing: %+v", words)
+		}
+	}
+}
+
+type fakeQueue struct {
+	jobs     []Job
+	failed   []Failure
+	finished []int64
+	result   Result
+}
+
+func (q *fakeQueue) ClaimBatch(context.Context) (*Job, error) {
+	if len(q.jobs) == 0 {
+		return nil, nil
+	}
+	job := q.jobs[0]
+	q.jobs = q.jobs[1:]
+	return &job, nil
+}
+func (*fakeQueue) PermitBatch(context.Context, Job) error { return nil }
+func (q *fakeQueue) CompleteBatch(_ context.Context, job Job, result Result) error {
+	q.result = result
+	q.finished = append(q.finished, job.ID)
+	return nil
+}
+func (q *fakeQueue) FailBatch(_ context.Context, _ Job, result Failure) error {
+	q.failed = append(q.failed, result)
+	return nil
+}
+
+type fakeMedia struct{}
+
+func (fakeMedia) RenderTranscriptionBatch(_ context.Context, parts []Part) ([]byte, []Activity, error) {
+	activity := make([]Activity, len(parts))
+	for i := range activity {
+		activity[i].Audible = true
+	}
+	return []byte("mp3"), activity, nil
+}
+
+type fakeProvider struct {
+	results []error
+	calls   int
+}
+
+func (p *fakeProvider) TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error) {
+	err := p.results[p.calls]
+	p.calls++
+	return Transcript{Words: []Word{{StartMS: 10, EndMS: 500, Text: "案内"}}}, err
+}
+
+func TestWorkerYieldsAfterQuotaAndKeepsTheSameProviderForRetries(t *testing.T) {
+	next := time.Now().Add(47 * time.Minute).Truncate(time.Second)
+	quota := &audioanalysis.GatewayError{
+		Failure: audioanalysis.Failure{GatewayStatus: 429, Code: "gateway_transcribe_rpd"},
+		RetryAt: next,
+	}
+	temporary := errors.New("provider disconnected")
+	first := Job{ID: 1, DurationMS: 1000, Parts: []Part{{SegmentID: 11, EndMS: 1000, SourceEndMS: 1000}}, Attempt: 1}
+	second := first
+	second.ID = 2
+	queue := &fakeQueue{jobs: []Job{first, second}}
+	provider := &fakeProvider{results: []error{quota, temporary, nil}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: provider}
+	for range 2 {
+		if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+			t.Fatalf("worker did not return its lease: claimed=%t err=%v", claimed, err)
+		}
+	}
+	if len(queue.failed) != 2 || !queue.failed[0].Quota || !queue.failed[0].RetryAt.Equal(next) ||
+		queue.failed[1].Quota || !queue.failed[1].Retryable || provider.calls != 2 {
+		t.Fatalf("unexpected deferrals %+v, calls=%d", queue.failed, provider.calls)
+	}
+	queue.jobs = append(queue.jobs, second)
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("retry failed: claimed=%t err=%v", claimed, err)
+	}
+	if !reflect.DeepEqual(queue.finished, []int64{2}) || provider.calls != 3 {
+		t.Fatalf("unexpected completion: %+v, calls=%d", queue.finished, provider.calls)
+	}
+	if claimed, err := w.RunOne(context.Background()); claimed || err != nil || provider.calls != 3 {
+		t.Fatalf("completed work was dispatched again: claimed=%t err=%v", claimed, err)
+	}
+}
+
+type twoPartGateway struct{ calls int }
+
+func (g *twoPartGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
+	g.calls++
+	if len(parts) != 2 {
+		return Transcript{}, errors.New("parts were not sent together")
+	}
+	return Transcript{Words: []Word{
+		{StartMS: 5, EndMS: 300, Text: "東京"},
+		{StartMS: 1255, EndMS: 1500, Text: "品川"},
+	}}, nil
+}
+
+func TestWorkerSendsTwoMaterialsInOneRequest(t *testing.T) {
+	queue := &fakeQueue{jobs: []Job{{ID: 5, DurationMS: 2000, Parts: []Part{
+		{SegmentID: 7, EndMS: 1000, SourceEndMS: 1000},
+		{SegmentID: 3, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
+	}}}}
+	provider := &twoPartGateway{}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: provider}
+	claimed, err := w.RunOne(context.Background())
+	if !claimed || err != nil || len(queue.failed) > 0 || provider.calls != 1 {
+		t.Fatalf("batch not completed in one call: %t %v %+v %d", claimed, err, queue.failed, provider.calls)
+	}
+	if len(queue.result.Parts) != 2 || queue.result.Parts[0].Text != "東京" || queue.result.Parts[1].Text != "品川" {
+		t.Fatalf("unexpected transcription: %+v", queue.result.Parts)
+	}
+}
