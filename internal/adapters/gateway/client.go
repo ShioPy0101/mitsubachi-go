@@ -3,49 +3,58 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
 )
 
 var requestIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
+var productionTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+const collectionPath = "/v1/collection-reviews"
 
 type Client struct {
-	origin *url.URL
-	token  string
-	http   *http.Client
+	DevkitRequestLimit func(context.Context) (int, error)
+	ProductionLimits   func(context.Context) (audioanalysis.GatewayLimits, error)
+	origin             *url.URL
+	devkit             bool
+	token              string
+	http               *http.Client
 }
 
-func New(rawOrigin, token, certificate, key string) (*Client, error) {
+func New(rawOrigin, productionToken, devkitToken string) (*Client, error) {
 	origin, err := url.Parse(rawOrigin)
-	if err != nil || origin.Hostname() == "" || origin.User != nil || origin.RawQuery != "" || origin.Fragment != "" ||
+	if err != nil || origin.Hostname() == "" || origin.User != nil || origin.ForceQuery || origin.RawQuery != "" || origin.Fragment != "" ||
 		(origin.Path != "" && origin.Path != "/") {
 		return nil, errors.New("invalid AI Gateway origin")
 	}
-	transport := &http.Transport{}
+	devkit := origin.Scheme == "http" && origin.Host == "127.0.0.1:8787"
+	token := productionToken
 	switch {
-	case origin.Scheme == "http" && origin.Host == "127.0.0.1:8787":
-		// The DevKit Gateway listens on loopback and uses its own development token.
-	case origin.Scheme == "https" && token == "":
-		pair, err := tls.LoadX509KeyPair(certificate, key)
-		if err != nil {
-			return nil, errors.New("could not load AI Gateway mTLS certificate and key")
-		}
-		transport.TLSClientConfig = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
-	default:
-		return nil, errors.New("AI Gateway requires mTLS or the DevKit loopback origin")
+	case devkit:
+		token = devkitToken
+	case origin.Scheme != "https":
+		return nil, errors.New("AI Gateway requires an HTTPS origin or the DevKit loopback origin")
+	case !productionTokenPattern.MatchString(productionToken):
+		return nil, errors.New("invalid or missing production AI Gateway token")
 	}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	return &Client{
-		origin: origin, token: token,
-		http: &http.Client{Transport: transport, Timeout: 125 * time.Second,
+		origin: origin, devkit: devkit, token: token,
+		http: &http.Client{Transport: transport, Timeout: 190 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
@@ -64,12 +73,15 @@ func (c *Client) Transcribe(ctx context.Context, data []byte) (audioanalysis.Tra
 	return wire.Transcript, err
 }
 
-func (c *Client) Summarize(ctx context.Context, transcript string) (audioanalysis.Summary, error) {
+func (c *Client) Summarize(ctx context.Context, transcript string, segments []audioanalysis.SpeechSegment) (audioanalysis.Summary, error) {
 	var result struct {
 		audioanalysis.Summary
 		ID string `json:"request_id"`
 	}
-	body, err := json.Marshal(map[string]string{"transcription": transcript})
+	body, err := json.Marshal(struct {
+		Transcription string                        `json:"transcription"`
+		Segments      []audioanalysis.SpeechSegment `json:"segments,omitempty"`
+	}{Transcription: transcript, Segments: segments})
 	if err != nil {
 		return result.Summary, err
 	}
@@ -80,6 +92,20 @@ func (c *Client) Summarize(ctx context.Context, transcript string) (audioanalysi
 	return result.Summary, err
 }
 
+func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.Input) (collectionreview.Result, error) {
+	var result collectionreview.Result
+	input.Snapshot = ""
+	body, err := json.Marshal(input)
+	if err != nil {
+		return result, err
+	}
+	err = c.request(ctx, collectionPath, "application/json", body, &result)
+	if !requestIDPattern.MatchString(result.RequestID) {
+		result.RequestID = ""
+	}
+	return result, err
+}
+
 func (c *Client) request(ctx context.Context, path, mediaType string, body []byte, result any) error {
 	url := *c.origin
 	url.Path = path
@@ -88,16 +114,112 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 		return err
 	}
 	req.Header.Set("Content-Type", mediaType)
-	if c.token != "" {
+	req.Header.Set("User-Agent", "Mitsubachi-Audio-Worker/1.0")
+	if c.devkit && c.token != "" && c.DevkitRequestLimit != nil {
+		limit, err := c.DevkitRequestLimit(ctx)
+		if err != nil {
+			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "development_settings_unavailable"}}
+		}
+		signDevkitLimit(req, c.token, limit)
+	} else if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if !c.devkit && c.ProductionLimits != nil {
+		limits, err := c.ProductionLimits(ctx)
+		if err != nil {
+			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "gateway_settings_unavailable"}}
+		}
+		encoded, err := json.Marshal(limits)
+		if err != nil {
+			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "gateway_settings_unavailable"}}
+		}
+		req.Header.Set("X-Gateway-Limits", string(encoded))
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "connection_failed"}}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("AI Gateway returned HTTP %d", resp.StatusCode)
+	limit := int64(128 << 10)
+	canHavePosts := path == collectionPath || path == "/v1/summaries"
+	if canHavePosts {
+		limit = 8 << 20
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(result)
+	if resp.StatusCode != http.StatusOK {
+		failure := audioanalysis.Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: resp.StatusCode}
+		var wire struct {
+			Error             string                       `json:"error"`
+			RequestID         string                       `json:"request_id"`
+			LimitMaximum      *int                         `json:"limit_maximum"`
+			LimitUsed         *int                         `json:"limit_used"`
+			FailureSource     string                       `json:"failure_source"`
+			FailureCode       string                       `json:"failure_code"`
+			ProviderStatus    int                          `json:"provider_status"`
+			RetryAfterSeconds int                          `json:"retry_after_seconds"`
+			ProviderPosts     []audioanalysis.ProviderPost `json:"provider_posts"`
+		}
+		errorLimit := int64(4 << 10)
+		if canHavePosts {
+			errorLimit = limit
+		}
+		authStatus := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+		if authStatus && !c.devkit {
+			errorLimit = 4 << 10
+		}
+		decoded := json.NewDecoder(io.LimitReader(resp.Body, errorLimit)).Decode(&wire) == nil
+		confirmed := !c.devkit && decoded &&
+			((resp.StatusCode == http.StatusUnauthorized && wire.Error == "authentication_required") ||
+				(resp.StatusCode == http.StatusForbidden && wire.Error == "source_ip_forbidden") ||
+				(resp.StatusCode == http.StatusServiceUnavailable && wire.Error == "gateway_auth_unavailable"))
+		if confirmed || (!c.devkit && authStatus) {
+			failure.Code = "gateway_authentication_failed"
+			return &audioanalysis.GatewayError{Failure: failure, RejectedBeforeInference: confirmed}
+		}
+		if decoded {
+			failure.ProviderPosts = wire.ProviderPosts
+			if requestIDPattern.MatchString(wire.RequestID) {
+				failure.RequestID = wire.RequestID
+			}
+			switch {
+			case c.devkit && wire.Error == "invalid_development_signature":
+				failure.Code = wire.Error
+			case c.devkit && resp.StatusCode == http.StatusUnauthorized:
+				failure.Code = "gateway_authentication_failed"
+			case wire.Error == "usage_limit" || wire.Error == "development_limit" ||
+				wire.Error == "meter_unavailable" || wire.Error == "inference_paused" || wire.Error == "development_settings_unavailable":
+				failure.Code = wire.Error
+				if wire.FailureSource == "gateway" && wire.FailureCode != "" {
+					failure.Code = wire.FailureCode
+				}
+			case wire.FailureSource == "gemini" || wire.FailureSource == "workers_ai":
+				failure.Source, failure.Code, failure.ProviderStatus = wire.FailureSource, wire.FailureCode, wire.ProviderStatus
+				if wire.RetryAfterSeconds > 0 && wire.RetryAfterSeconds <= 301 {
+					failure.RetryAfterSeconds = wire.RetryAfterSeconds
+				}
+			}
+			if failure.Code == "development_limit" && failure.Source == "gateway" &&
+				wire.LimitMaximum != nil && wire.LimitUsed != nil && *wire.LimitMaximum >= 0 &&
+				*wire.LimitUsed >= *wire.LimitMaximum {
+				failure.LimitMaximum, failure.LimitUsed = wire.LimitMaximum, wire.LimitUsed
+				failure.LimitScope, failure.LimitPeriod, failure.LimitUnit = "system", "process", "request_count"
+				failure.LimitRequested = 1
+			}
+		}
+		return &audioanalysis.GatewayError{Failure: failure}
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(result); err != nil {
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}
+	}
+	return nil
+}
+
+func signDevkitLimit(req *http.Request, token string, limit int) {
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	value := strconv.Itoa(limit)
+	message := strings.Join([]string{req.Method, req.URL.Path, timestamp, value}, "\n")
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(message))
+	req.Header.Set("X-Devkit-Request-Limit", value)
+	req.Header.Set("X-Devkit-Timestamp", timestamp)
+	req.Header.Set("X-Devkit-Signature", hex.EncodeToString(mac.Sum(nil)))
 }

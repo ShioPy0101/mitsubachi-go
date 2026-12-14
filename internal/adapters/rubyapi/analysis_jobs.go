@@ -36,8 +36,11 @@ func (c *Client) CompleteAnalysis(ctx context.Context, job audioanalysis.Job, re
 	return c.updateAnalysis(ctx, job, "complete", result)
 }
 
-func (c *Client) FailAnalysis(ctx context.Context, job audioanalysis.Job, dispatched bool) error {
-	return c.updateAnalysis(ctx, job, "fail", map[string]bool{"dispatched": dispatched})
+func (c *Client) FailAnalysis(ctx context.Context, job audioanalysis.Job, dispatched bool, failure audioanalysis.Failure) error {
+	return c.updateAnalysis(ctx, job, "fail", struct {
+		Dispatched bool                  `json:"dispatched"`
+		Failure    audioanalysis.Failure `json:"failure"`
+	}{Dispatched: dispatched, Failure: failure})
 }
 
 func (c *Client) updateAnalysis(ctx context.Context, job audioanalysis.Job, operation string, data any) error {

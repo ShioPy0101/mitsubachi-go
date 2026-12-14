@@ -9,7 +9,6 @@ import (
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/ffmpeg"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
-	"github.com/ShioPy0101/mitsubachi-go/internal/application/featureflags"
 )
 
 func TestMediaToolsProcessAudio(t *testing.T) {
@@ -21,7 +20,7 @@ func TestMediaToolsProcessAudio(t *testing.T) {
 	if err != nil {
 		t.Skip("ffprobe is unavailable")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	dir := t.TempDir()
 	original := filepath.Join(dir, "original.wav")
@@ -31,8 +30,8 @@ func TestMediaToolsProcessAudio(t *testing.T) {
 		t.Fatalf("generate fixture: %v: %s", err, log)
 	}
 	tools := ffmpeg.MediaTools{FFmpeg: encoder, FFprobe: ffprobe}
-	splitter := audiosplit.Splitter{Media: tools, Flags: enabledFlags{}}
-	split, err := splitter.Split(ctx, 17, original, dir, audiosplit.Settings{
+	splitter := audiosplit.Splitter{Media: tools}
+	split, err := splitter.Split(ctx, original, dir, audiosplit.Settings{
 		NoiseDB: -35, MinimumSilence: 200 * time.Millisecond, BitrateKbps: 96,
 	}, nil)
 	if err != nil {
@@ -56,13 +55,4 @@ func TestMediaToolsProcessAudio(t *testing.T) {
 		(result.Duration-time.Second).Abs() > 100*time.Millisecond {
 		t.Fatalf("unexpected MP3 metadata: %+v", result)
 	}
-}
-
-type enabledFlags struct{}
-
-func (enabledFlags) Snapshot(context.Context, int64) (map[string]bool, error) {
-	return map[string]bool{
-		featureflags.AIMaterialManagement: true,
-		featureflags.AudioAutoSplit:       true,
-	}, nil
 }
