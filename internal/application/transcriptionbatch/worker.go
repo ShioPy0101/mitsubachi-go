@@ -77,11 +77,15 @@ type Result struct {
 }
 
 type Failure struct {
-	Reason         string     `json:"reason"`
-	Retryable      bool       `json:"retryable"`
-	Quota          bool       `json:"quota"`
-	RetryAt        *time.Time `json:"retry_at,omitempty"`
-	MaximumAudioMS int64      `json:"maximum_audio_ms,omitempty"`
+	Reason            string     `json:"reason"`
+	Retryable         bool       `json:"retryable"`
+	Quota             bool       `json:"quota"`
+	RetryAt           *time.Time `json:"retry_at,omitempty"`
+	MaximumAudioMS    int64      `json:"maximum_audio_ms,omitempty"`
+	Source            string     `json:"failure_source,omitempty"`
+	GatewayStatus     int        `json:"gateway_status,omitempty"`
+	ProviderStatus    int        `json:"provider_status,omitempty"`
+	ProviderRPCStatus string     `json:"provider_rpc_status,omitempty"`
 	Metrics
 }
 
@@ -206,6 +210,10 @@ func gatewayFailure(err error, attempt int) Failure {
 	}
 	status := rejection.Failure.GatewayStatus
 	fail.Reason = rejection.Failure.Code
+	fail.Source = rejection.Failure.Source
+	fail.GatewayStatus = status
+	fail.ProviderStatus = rejection.Failure.ProviderStatus
+	fail.ProviderRPCStatus = rejection.Failure.ProviderRPCStatus
 	fail.GatewayRequestID = rejection.Failure.RequestID
 	fail.Quota = status == 429
 	if fail.Reason == "gateway_batch_above_quota" {

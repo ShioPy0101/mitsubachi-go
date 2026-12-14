@@ -190,6 +190,7 @@ func (c *Client) requestWithHeaders(ctx context.Context, path, mediaType string,
 			FailureSource     string                       `json:"failure_source"`
 			FailureCode       string                       `json:"failure_code"`
 			ProviderStatus    int                          `json:"provider_status"`
+			ProviderRPCStatus string                       `json:"provider_rpc_status"`
 			MaximumAudioMS    int64                        `json:"maximum_audio_ms"`
 			RetryAfterSeconds int                          `json:"retry_after_seconds"`
 			ProviderPosts     []audioanalysis.ProviderPost `json:"provider_posts"`
@@ -231,6 +232,9 @@ func (c *Client) requestWithHeaders(ctx context.Context, path, mediaType string,
 				}
 			case wire.FailureSource == "gemini" || wire.FailureSource == "workers_ai":
 				failure.Source, failure.Code, failure.ProviderStatus = wire.FailureSource, wire.FailureCode, wire.ProviderStatus
+				if path == batchPath {
+					failure.ProviderRPCStatus = wire.ProviderRPCStatus
+				}
 				if wire.RetryAfterSeconds > 0 && wire.RetryAfterSeconds <= 301 {
 					failure.RetryAfterSeconds = wire.RetryAfterSeconds
 				}

@@ -83,6 +83,7 @@ type Failure struct {
 	Source            string         `json:"failure_source"`
 	Code              string         `json:"failure_code"`
 	ProviderStatus    int            `json:"provider_status,omitempty"`
+	ProviderRPCStatus string         `json:"provider_rpc_status,omitempty"`
 	GatewayStatus     int            `json:"gateway_status,omitempty"`
 	RequestID         string         `json:"gateway_request_id,omitempty"`
 	RetryAfterSeconds int            `json:"retry_after_seconds,omitempty"`

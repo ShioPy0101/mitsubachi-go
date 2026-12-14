@@ -23,6 +23,22 @@ func response(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
 }
 
+func TestBatchRetainsProviderDiagnosticsFromGateway(t *testing.T) {
+	client, err := New("http://127.0.0.1:8787", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(502, `{"error":"inference_failed","failure_source":"gemini","failure_code":"provider_error","provider_status":500,"provider_rpc_status":"INTERNAL"}`), nil
+	})
+	var denial *audioanalysis.GatewayError
+	_, err = client.TranscribeBatch(t.Context(), nil, nil, nil)
+	if !errors.As(err, &denial) || denial.Failure.GatewayStatus != 502 ||
+		denial.Failure.ProviderStatus != 500 || denial.Failure.ProviderRPCStatus != "INTERNAL" {
+		t.Fatalf("batch provider diagnostics were lost: %+v, err=%v", denial, err)
+	}
+}
+
 func TestDevelopmentQuotaDetailsReachAnalysisWorker(t *testing.T) {
 	client, err := New("http://127.0.0.1:8787", strings.Repeat("ab", 32), "test-secret")
 	if err != nil {

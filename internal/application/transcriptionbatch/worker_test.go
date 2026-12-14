@@ -101,7 +101,9 @@ func TestWorkerYieldsAfterQuotaAndKeepsTheSameProviderForRetries(t *testing.T) {
 		Failure: audioanalysis.Failure{GatewayStatus: 429, Code: "gateway_transcribe_rpd"},
 		RetryAt: next,
 	}
-	temporary := errors.New("provider disconnected")
+	temporary := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
+		Source: "gemini", Code: "provider_error", GatewayStatus: 502, ProviderStatus: 500, ProviderRPCStatus: "INTERNAL",
+	}}
 	first := Job{ID: 1, DurationMS: 1000, Parts: []Part{{SegmentID: 11, EndMS: 1000, SourceEndMS: 1000}}, Attempt: 1}
 	second := first
 	second.ID = 2
@@ -116,6 +118,10 @@ func TestWorkerYieldsAfterQuotaAndKeepsTheSameProviderForRetries(t *testing.T) {
 	if len(queue.failed) != 2 || !queue.failed[0].Quota || !queue.failed[0].RetryAt.Equal(next) ||
 		queue.failed[1].Quota || !queue.failed[1].Retryable || provider.calls != 2 {
 		t.Fatalf("unexpected deferrals %+v, calls=%d", queue.failed, provider.calls)
+	}
+	if got := queue.failed[1]; got.Source != "gemini" || got.GatewayStatus != 502 ||
+		got.ProviderStatus != 500 || got.ProviderRPCStatus != "INTERNAL" {
+		t.Fatalf("batch provider diagnostics were lost: %+v", got)
 	}
 	queue.jobs = append(queue.jobs, second)
 	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
