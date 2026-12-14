@@ -123,3 +123,14 @@ func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, i
 func secondsArg(duration time.Duration) string {
 	return strconv.FormatFloat(duration.Seconds(), 'f', 6, 64)
 }
+
+// CopyMP3 creates a temporary inference window without re-encoding the Drive asset.
+func (t MediaTools) CopyMP3(ctx context.Context, source, destination string, interval audio.Interval) error {
+	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || interval.Start < 0 || interval.End <= interval.Start {
+		return fmt.Errorf("invalid MP3 chunk")
+	}
+	return exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-loglevel", "error", "-n",
+		"-protocol_whitelist", "file", "-ss", secondsArg(interval.Start), "-i", source,
+		"-t", secondsArg(interval.End-interval.Start), "-map", "0:a:0", "-map_metadata", "-1",
+		"-c:a", "copy", "-f", "mp3", destination).Run()
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"os"
 	"os/exec"
@@ -9,22 +10,58 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/collectiondb"
 	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/ffmpeg"
+	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/gateway"
 	"github.com/ShioPy0101/mitsubachi-go/internal/adapters/rubyapi"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
+	migrateOnly := flag.Bool("migrate-only", false, "apply audio database migrations and exit")
+	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected audio-worker arguments")
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if *migrateOnly {
+		databaseURL := os.Getenv("MITSUBACHI_AI_DATABASE_URL")
+		if databaseURL == "" {
+			log.Fatal("AI audio database configuration is required")
+		}
+		pool := migrateCollectionStore(ctx, databaseURL)
+		pool.Close()
+		return
+	}
+
 	registry, err := rubyapi.New(os.Getenv("MITSUBACHI_AI_INTERNAL_SOCKET"))
 	if err != nil {
 		log.Fatal(err)
 	}
+	media := ffmpeg.MediaTools{
+		FFmpeg:  mediaTool("MEDIA_FFMPEG_PATH", "ffmpeg"),
+		FFprobe: mediaTool("MEDIA_FFPROBE_PATH", "ffprobe"),
+	}
+	analysis := audioanalysis.Worker{Queue: registry, Media: media}
+	review := collectionreview.Worker{Files: registry}
+	var inferenceGateway *gateway.Client
+	if origin := os.Getenv("MITSUBACHI_AI_GATEWAY_URL"); origin != "" {
+		client, err := gateway.New(origin, os.Getenv("MITSUBACHI_AI_GATEWAY_TOKEN"), os.Getenv("DEVKIT_GATEWAY_TOKEN"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		inferenceGateway = client
+		analysis.Gateway = client
+		review.AI = client
+	}
 	worker := audiojobs.Worker{
-		Queue: registry,
-		Splitter: audiosplit.Splitter{Flags: registry, Media: ffmpeg.MediaTools{
-			FFmpeg: mediaTool("MEDIA_FFMPEG_PATH", "ffmpeg"), FFprobe: mediaTool("MEDIA_FFPROBE_PATH", "ffprobe"),
-		}},
+		Queue:    registry,
+		Splitter: audiosplit.Splitter{Media: media},
 		Settings: audiosplit.Settings{
 			NoiseDB: -35, MinimumSilence: 500 * time.Millisecond, Padding: 150 * time.Millisecond,
 			MinimumSpeech: 250 * time.Millisecond, BitrateKbps: 96, MaximumDuration: 2 * time.Hour, MaximumSegments: 100,
@@ -34,15 +71,49 @@ func main() {
 			return dir, func() { _ = os.RemoveAll(dir) }, err
 		},
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+	if databaseURL := os.Getenv("MITSUBACHI_AI_DATABASE_URL"); databaseURL != "" {
+		pool := migrateCollectionStore(ctx, databaseURL)
+		defer pool.Close()
+		store := collectiondb.Store{Pool: pool}
+		if inferenceGateway != nil {
+			inferenceGateway.DevkitRequestLimit = store.DevkitRequestLimit
+			inferenceGateway.ProductionLimits = store.ProductionGatewayLimits
+			review.Store = store
+			done := make(chan struct{})
+			defer func() { cancel(); <-done }()
+			go func() {
+				defer close(done)
+				for ctx.Err() == nil {
+					claimed, err := review.RunOne(ctx)
+					if err != nil {
+						log.Printf("collection review operation failed (claimed=%t)", claimed)
+					}
+					if claimed && err == nil {
+						continue
+					}
+					select {
+					case <-ctx.Done():
+					case <-time.After(2 * time.Second):
+					}
+				}
+			}()
+		}
+	}
 	for ctx.Err() == nil {
 		claimed, err := worker.RunOne(ctx)
 		if err != nil {
 			// FFmpeg and I/O errors can include local filenames. Log only the operation.
 			log.Printf("audio job operation failed (claimed=%t)", claimed)
 		}
-		if claimed && err == nil {
+		var analyzed bool
+		var analysisErr error
+		if analysis.Gateway != nil {
+			analyzed, analysisErr = analysis.RunOne(ctx)
+			if analysisErr != nil {
+				log.Printf("audio analysis operation failed (claimed=%t)", analyzed)
+			}
+		}
+		if (claimed && err == nil) || (analyzed && analysisErr == nil) {
 			continue
 		}
 		select {
@@ -50,6 +121,18 @@ func main() {
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+func migrateCollectionStore(ctx context.Context, databaseURL string) *pgxpool.Pool {
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		log.Fatal("invalid AI audio database configuration")
+	}
+	if err := (&collectiondb.Store{Pool: pool}).Migrate(ctx); err != nil {
+		pool.Close()
+		log.Fatal("AI audio schema migration failed")
+	}
+	return pool
 }
 
 func mediaTool(env, fallback string) string {

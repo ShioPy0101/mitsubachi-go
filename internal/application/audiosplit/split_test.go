@@ -2,38 +2,31 @@ package audiosplit
 
 import (
 	"context"
-	"errors"
 	"testing"
+	"time"
 
-	"github.com/ShioPy0101/mitsubachi-go/internal/application/featureflags"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
-func TestSplitStopsBeforeUsingMediaWhenFlagsDenyIt(t *testing.T) {
-	unavailable := errors.New("Ruby unavailable")
-	for _, tt := range []struct {
-		name  string
-		flags testFlags
-		want  error
-	}{
-		{"missing parent feature", testFlags{values: map[string]bool{featureflags.AudioAutoSplit: true}}, featureflags.ErrDisabled},
-		{"auto split disabled", testFlags{values: map[string]bool{featureflags.AIMaterialManagement: true}}, featureflags.ErrDisabled},
-		{"flag service unavailable", testFlags{err: unavailable}, unavailable},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			// No Media adapter is configured: a denied operation must never invoke it.
-			splitter := Splitter{Flags: tt.flags}
-			if _, err := splitter.Split(t.Context(), 17, "source", "staging", Settings{}, nil); !errors.Is(err, tt.want) {
-				t.Fatalf("Split error = %v; want %v", err, tt.want)
-			}
-		})
+type testMedia struct{}
+
+func (testMedia) Probe(context.Context, string) (audio.Metadata, error) {
+	return audio.Metadata{Duration: time.Second}, nil
+}
+func (testMedia) DetectSilence(context.Context, string, time.Duration, float64, time.Duration) ([]audio.Interval, error) {
+	return nil, nil
+}
+func (testMedia) EncodeMP3(context.Context, string, string, audio.Interval, int) error {
+	return nil
+}
+
+func TestSplittingUsesTheSettingsOfTheRubyJob(t *testing.T) {
+	splitter := Splitter{Media: testMedia{}}
+	result, err := splitter.Split(t.Context(), "source", "staging", Settings{MaximumSegmentDuration: 600 * time.Millisecond}, nil)
+	if err != nil || len(result.Segments) != 2 {
+		t.Fatalf("split result: %+v; error: %v", result, err)
 	}
-}
-
-type testFlags struct {
-	values map[string]bool
-	err    error
-}
-
-func (f testFlags) Snapshot(context.Context, int64) (map[string]bool, error) {
-	return f.values, f.err
+	if got := result.Segments[1].Interval.Start; got != 600*time.Millisecond {
+		t.Fatalf("second segment starts at %v", got)
+	}
 }
