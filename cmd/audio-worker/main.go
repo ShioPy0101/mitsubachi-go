@@ -124,7 +124,11 @@ func main() {
 }
 
 func migrateCollectionStore(ctx context.Context, databaseURL string) *pgxpool.Pool {
-	pool, err := pgxpool.New(ctx, databaseURL)
+	config, err := collectiondb.PoolConfig(databaseURL)
+	if err != nil {
+		log.Fatal("invalid AI audio database configuration")
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		log.Fatal("invalid AI audio database configuration")
 	}

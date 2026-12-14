@@ -32,7 +32,7 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Exec(context.Background(), "DROP SCHEMA "+testSchema+" CASCADE")
-	config, err := pgxpool.ParseConfig(*testDatabase)
+	config, err := PoolConfig(*testDatabase)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,5 +265,36 @@ func TestCollectionQueue(t *testing.T) {
 	var empty string
 	if err := pool.QueryRow(ctx, `SELECT state FROM ai_audio_collection_reviews WHERE audio_job_id=3`).Scan(&empty); err != nil || empty != "skipped" {
 		t.Fatalf("empty collection was not skipped: %s %v", empty, err)
+	}
+}
+
+func TestPoolConfigUsesUTCSessionsLikeRails(t *testing.T) {
+	config, err := PoolConfig("postgres:///mitsubachi?host=/tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := config.ConnConfig.RuntimeParams["timezone"]; got != "UTC" {
+		t.Fatalf("session time zone = %q, want UTC", got)
+	}
+	if testing.Short() || *testDatabase == "" {
+		return
+	}
+	// Against a server whose default is not UTC, now() must still match UTC.
+	config, err = PoolConfig(*testDatabase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	var skew float64
+	if err := pool.QueryRow(context.Background(),
+		`SELECT abs(extract(epoch FROM (now()::timestamp - (now() AT TIME ZONE 'UTC'))))`).Scan(&skew); err != nil {
+		t.Fatal(err)
+	}
+	if skew != 0 {
+		t.Fatalf("now() differs from UTC by %v seconds", skew)
 	}
 }
