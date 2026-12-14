@@ -2,6 +2,7 @@ package collectiondb
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"strconv"
@@ -206,6 +207,29 @@ func TestCollectionQueue(t *testing.T) {
 			}
 			execute(`UPDATE ai_audio_collection_reviews SET next_attempt_at=now()-interval '1 second' WHERE audio_job_id=1`)
 		}
+	}
+
+	// An input the application could not serve is read again later; a
+	// refused one fails at once.
+	execute(`SELECT retry_ai_audio_collection_review(1)`)
+	for _, cause := range []error{
+		fmt.Errorf("%w: connection refused", collectionreview.ErrSourceUnavailable),
+		errors.New("audio job API: HTTP 404"),
+	} {
+		job, err := store.Claim(ctx)
+		if err != nil || job == nil || job.ID != 1 {
+			t.Fatalf("could not claim collection: %+v %v", job, err)
+		}
+		if err := store.Finish(ctx, *job, "review_source_unavailable", cause); err != nil {
+			t.Fatal(err)
+		}
+		retried := errors.Is(cause, collectionreview.ErrSourceUnavailable)
+		var state string
+		if err := pool.QueryRow(ctx, `SELECT state||':'||coalesce(error_code,'') FROM ai_audio_collection_reviews WHERE audio_job_id=1`).
+			Scan(&state); err != nil || (retried && state != "waiting:retry_scheduled") || (!retried && state != "failed:review_source_unavailable") {
+			t.Fatalf("unexpected state after %v: %s %v", cause, state, err)
+		}
+		execute(`UPDATE ai_audio_collection_reviews SET next_attempt_at=now()-interval '1 second' WHERE audio_job_id=1`)
 	}
 
 	// A disabled quota never recovers by waiting.

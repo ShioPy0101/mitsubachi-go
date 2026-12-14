@@ -283,7 +283,8 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 			failure = upstream.Failure
 			failure.ProviderPosts = nil
 		}
-		// A provider failure can leave the review queued: a quota wait until
+		// A provider failure, or an input the application could not serve,
+		// can leave the review queued: a quota wait until
 		// the quota recovers, without counting a retry, or a transient failure
 		// after a capped exponential backoff, at most twice. Saved stages are
 		// kept, so the next attempt continues where this one stopped.
@@ -296,6 +297,9 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 			} else if errors.As(cause, &upstream) && audioanalysis.Transient(cause) {
 				schedule = "transient"
 			}
+		} else if code == "review_source_unavailable" && errors.Is(cause, collectionreview.ErrSourceUnavailable) {
+			// The application could not be reached: read the input again later.
+			schedule = "transient"
 		}
 		metadata, err := json.Marshal(failure)
 		if err != nil {

@@ -14,6 +14,11 @@ import (
 
 var ErrApplyRejected = errors.New("collection application rejected")
 
+// ErrSourceUnavailable marks an input that could not be read because the
+// application was unreachable or failed, not because the request was refused.
+// Reading it again later can succeed.
+var ErrSourceUnavailable = errors.New("collection source temporarily unavailable")
+
 type Item struct {
 	ID               int64    `json:"id"`
 	Position         int      `json:"position"`
