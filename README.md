@@ -7,6 +7,7 @@ Mitsubachi Drive の音声分割ワーカーです。Ruby が認可したジョ�
 - `MITSUBACHI_AI_INTERNAL_SOCKET` に Ruby の AI 内部 API の Unix ソケットの絶対パスを設定します。
 - FFmpeg と FFprobe は `PATH` から取得します。`MEDIA_FFMPEG_PATH` と `MEDIA_FFPROBE_PATH` で上書きできます。CI は FFmpeg 4.4 系を使います。
 - Ruby に分割ジョブのリース・進捗・完了 API がある環境で `go run ./cmd/audio-worker` を起動します。元音声のローカルパスが双方から読める構成を使います。
+- Ruby の内部 API が、組織の AI 設定、有効な所属、対象素材の組織を確認して処理対象を返します。ワーカーはリースが空の場合に素材を開かず、失効を示す HTTP 409 を受け取った場合は処理を中断します。
 
 ジョブごとの作業ディレクトリを処理後に削除します。Go 側に DB は不要です。停止・ロールバック時は Ruby が返すリースとジョブ進捗を確認してからワーカーを再開してください。
 

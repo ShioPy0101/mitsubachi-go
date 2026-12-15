@@ -20,6 +20,32 @@ func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error)
 	return fn(request)
 }
 
+func TestClaimUsesRubyAuthorizationWithoutMembershipFlags(t *testing.T) {
+	client := &Client{http: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/internal/ai/v1/audio_jobs/claim" || req.Body != nil {
+			t.Fatalf("unexpected claim request: %s", req.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":null}`))}, nil
+	})}}
+	job, err := client.Claim(t.Context())
+	if err != nil || job != nil {
+		t.Fatalf("Ruby returned no authorized lease, got job %+v and error %v", job, err)
+	}
+}
+
+func TestGeneratingPropagatesRevokedRubyLease(t *testing.T) {
+	client := &Client{http: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/internal/ai/v1/audio_jobs/12/generating" || req.Header.Get("X-AI-Lease") != "lease" {
+			t.Fatalf("unexpected request: %s", req.URL)
+		}
+		return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader(`{"error":"job_unavailable"}`))}, nil
+	})}}
+	err := client.Generating(t.Context(), audiojobs.Job{ID: 12, Token: "lease"})
+	if denied, ok := err.(jobHTTPError); !ok || denied.status != http.StatusConflict {
+		t.Fatalf("expired or unauthorized lease must stop processing, got %v", err)
+	}
+}
+
 func TestCompleteStreamsOnlyTheGeneratedSegments(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "segment_001.mp3")
 	if err := os.WriteFile(path, []byte("generated mp3"), 0600); err != nil {
