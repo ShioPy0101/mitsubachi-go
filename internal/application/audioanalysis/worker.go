@@ -87,14 +87,10 @@ type Failure struct {
 	GatewayStatus     int            `json:"gateway_status,omitempty"`
 	RequestID         string         `json:"gateway_request_id,omitempty"`
 	RetryAfterSeconds int            `json:"retry_after_seconds,omitempty"`
-}
-
-type GatewayLimits struct {
-	MonthlyLimitMicroUSD *int64 `json:"monthly_limit_micro_usd,omitempty"`
-	DailyAudioMSLimit    *int64 `json:"daily_audio_ms_limit,omitempty"`
-	DailyGeminiCallLimit *int64 `json:"daily_gemini_call_limit,omitempty"`
-	RequestsPerMinute    *int   `json:"requests_per_minute,omitempty"`
-	MaximumConcurrency   *int   `json:"maximum_concurrency,omitempty"`
+	// QuotaWait marks a request that was held because a provider quota was
+	// used up. It is not a failure: the work resumes at RetryAt.
+	QuotaWait bool       `json:"quota_wait,omitempty"`
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
 }
 
 type GatewayError struct {
@@ -168,7 +164,9 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	}
 	var gatewayError *GatewayError
 	if errors.As(runErr, &gatewayError) {
-		failure = gatewayError.Failure
+		// A quota wait carries its recovery time. Ruby keeps the analysis
+		// queued until then instead of failing it.
+		failure = Classify(gatewayError.Failure, runErr, time.Now())
 	}
 	if runErr == nil {
 		slog.Info("audio analysis completed", "analysis_id", job.ID, "operation", job.Operation,

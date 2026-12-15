@@ -3,10 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -27,14 +24,18 @@ var productionTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 const collectionPath = "/v1/collection-reviews"
 const batchPath = "/v1/batch-transcriptions"
+const quotaCheckPath = "/v1/quota/checks"
+const quotaPath = "/v1/quota"
+
+// The model the batch route sends to. Quota checks name it so the Gateway
+// applies the same pool as the transcription request.
+const batchModel = "gemini-transcribe-1"
 
 type Client struct {
-	DevkitRequestLimit func(context.Context) (int, error)
-	ProductionLimits   func(context.Context) (audioanalysis.GatewayLimits, error)
-	origin             *url.URL
-	devkit             bool
-	token              string
-	http               *http.Client
+	origin *url.URL
+	devkit bool
+	token  string
+	http   *http.Client
 }
 
 func New(rawOrigin, productionToken, devkitToken string) (*Client, error) {
@@ -111,7 +112,10 @@ func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.In
 func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []transcriptionbatch.Part, activity []transcriptionbatch.Activity) (transcriptionbatch.Transcript, error) {
 	var result struct {
 		transcriptionbatch.Transcript
-		RequestID string `json:"request_id"`
+		// Pointers tell a missing or null field apart from an empty value.
+		Words     *[]transcriptionbatch.Word `json:"words"`
+		NoSpeech  *bool                      `json:"no_speech"`
+		RequestID string                     `json:"request_id"`
 	}
 	var headers http.Header
 	if c.devkit {
@@ -129,7 +133,48 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 	if requestIDPattern.MatchString(result.RequestID) {
 		result.GatewayRequestID = result.RequestID
 	}
-	return result.Transcript, err
+	if err != nil {
+		return result.Transcript, err
+	}
+	// Structure, not content, decides whether the response is complete. An
+	// empty word list is a valid result (no speech in any part); a missing
+	// list, or no_speech contradicting the words, breaks the contract.
+	if result.Words == nil || (result.NoSpeech != nil && *result.NoSpeech != (len(*result.Words) == 0)) {
+		return result.Transcript, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
+			Source: "gateway", Code: "invalid_response", GatewayStatus: http.StatusOK, RequestID: result.GatewayRequestID,
+		}}
+	}
+	result.Transcript.Words = *result.Words
+	result.Transcript.NoSpeech = len(*result.Words) == 0
+	return result.Transcript, nil
+}
+
+// CheckBatchQuota asks the Gateway whether a batch of this length would be
+// admitted now, without using any quota. The transcription request reserves
+// again immediately before Gemini is called, so a race only defers the batch.
+func (c *Client) CheckBatchQuota(ctx context.Context, durationMS int64) error {
+	body, err := json.Marshal(map[string]any{"model": batchModel, "audio_ms": durationMS})
+	if err != nil {
+		return err
+	}
+	var admitted struct {
+		Admitted bool `json:"admitted"`
+	}
+	err = c.request(ctx, quotaCheckPath, "application/json", body, &admitted)
+	var rejection *audioanalysis.GatewayError
+	if errors.As(err, &rejection) && rejection.Failure.GatewayStatus == http.StatusNotFound {
+		// A Gateway older than the quota ledger. It still refuses at the request.
+		return nil
+	}
+	return err
+}
+
+// QuotaStatus returns the Gateway's provider quota report: limits, usage,
+// and waiting reasons per pool. It holds no request content.
+func (c *Client) QuotaStatus(ctx context.Context) (json.RawMessage, error) {
+	var status json.RawMessage
+	err := c.send(ctx, http.MethodGet, quotaPath, "", nil, nil, &status)
+	return status, err
 }
 
 func (c *Client) request(ctx context.Context, path, mediaType string, body []byte, result any) error {
@@ -137,36 +182,29 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 }
 
 func (c *Client) requestWithHeaders(ctx context.Context, path, mediaType string, body []byte, headers http.Header, result any) error {
+	return c.send(ctx, http.MethodPost, path, mediaType, body, headers, result)
+}
+
+func (c *Client) send(ctx context.Context, method, path, mediaType string, body []byte, headers http.Header, result any) error {
 	url := *c.origin
 	url.Path = path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url.String(), bytes.NewReader(body))
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url.String(), reader)
 	if err != nil {
 		return err
 	}
 	for name, values := range headers {
 		req.Header[name] = values
 	}
-	req.Header.Set("Content-Type", mediaType)
-	req.Header.Set("User-Agent", "Mitsubachi-Audio-Worker/1.0")
-	if c.devkit && c.token != "" && c.DevkitRequestLimit != nil {
-		limit, err := c.DevkitRequestLimit(ctx)
-		if err != nil {
-			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "development_settings_unavailable"}}
-		}
-		signDevkitLimit(req, c.token, limit)
-	} else if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if mediaType != "" {
+		req.Header.Set("Content-Type", mediaType)
 	}
-	if !c.devkit && c.ProductionLimits != nil {
-		limits, err := c.ProductionLimits(ctx)
-		if err != nil {
-			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "gateway_settings_unavailable"}}
-		}
-		encoded, err := json.Marshal(limits)
-		if err != nil {
-			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "gateway_settings_unavailable"}}
-		}
-		req.Header.Set("X-Gateway-Limits", string(encoded))
+	req.Header.Set("User-Agent", "Mitsubachi-Audio-Worker/1.0")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -185,6 +223,7 @@ func (c *Client) requestWithHeaders(ctx context.Context, path, mediaType string,
 		var wire struct {
 			Error             string                       `json:"error"`
 			RequestID         string                       `json:"request_id"`
+			RetryAt           string                       `json:"retry_at"`
 			LimitMaximum      *int                         `json:"limit_maximum"`
 			LimitUsed         *int                         `json:"limit_used"`
 			FailureSource     string                       `json:"failure_source"`
@@ -212,6 +251,7 @@ func (c *Client) requestWithHeaders(ctx context.Context, path, mediaType string,
 			failure.Code = "gateway_authentication_failed"
 			return &audioanalysis.GatewayError{Failure: failure, RejectedBeforeInference: confirmed}
 		}
+		rejected := false
 		if decoded {
 			failure.ProviderPosts = wire.ProviderPosts
 			if requestIDPattern.MatchString(wire.RequestID) {
@@ -224,17 +264,19 @@ func (c *Client) requestWithHeaders(ctx context.Context, path, mediaType string,
 				failure.Code = "gateway_authentication_failed"
 			case wire.Error == "batch_above_quota":
 				failure.Code = "gateway_batch_above_quota"
-			case wire.Error == "usage_limit" || wire.Error == "development_limit" ||
-				wire.Error == "meter_unavailable" || wire.Error == "inference_paused" || wire.Error == "development_settings_unavailable":
+				rejected = true
+			case wire.Error == "usage_limit" || wire.Error == "development_limit" || wire.Error == "request_above_quota" ||
+				wire.Error == "quota_not_configured" || wire.Error == "meter_unavailable" || wire.Error == "inference_paused" ||
+				wire.Error == "development_settings_unavailable":
+				// The Gateway refused before calling any provider.
 				failure.Code = wire.Error
 				if wire.FailureSource == "gateway" && wire.FailureCode != "" {
 					failure.Code = wire.FailureCode
 				}
+				rejected = len(wire.ProviderPosts) == 0
 			case wire.FailureSource == "gemini" || wire.FailureSource == "workers_ai":
 				failure.Source, failure.Code, failure.ProviderStatus = wire.FailureSource, wire.FailureCode, wire.ProviderStatus
-				if path == batchPath {
-					failure.ProviderRPCStatus = wire.ProviderRPCStatus
-				}
+				failure.ProviderRPCStatus = wire.ProviderRPCStatus
 				if wire.RetryAfterSeconds > 0 && wire.RetryAfterSeconds <= 301 {
 					failure.RetryAfterSeconds = wire.RetryAfterSeconds
 				}
@@ -247,33 +289,26 @@ func (c *Client) requestWithHeaders(ctx context.Context, path, mediaType string,
 				failure.LimitRequested = 1
 			}
 		}
-		var retryAt time.Time
-		if path == batchPath {
+		// The recovery time of a quota: the body, then the headers.
+		retryAt, _ := time.Parse(time.RFC3339Nano, wire.RetryAt)
+		if retryAt.IsZero() {
 			retryAt, _ = time.Parse(time.RFC3339Nano, resp.Header.Get("X-AI-Retry-At"))
-			if retryAt.IsZero() {
-				value := resp.Header.Get("Retry-After")
-				if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 && seconds <= 31*24*60*60 {
-					retryAt = time.Now().UTC().Add(time.Duration(seconds) * time.Second)
-				} else if date, err := http.ParseTime(value); err == nil {
-					retryAt = date
-				}
+		}
+		if retryAt.IsZero() {
+			value := resp.Header.Get("Retry-After")
+			if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 && seconds <= 31*24*60*60 {
+				retryAt = time.Now().UTC().Add(time.Duration(seconds) * time.Second)
+			} else if date, err := http.ParseTime(value); err == nil {
+				retryAt = date
 			}
 		}
-		return &audioanalysis.GatewayError{Failure: failure, RetryAt: retryAt, MaximumAudioMS: wire.MaximumAudioMS}
+		return &audioanalysis.GatewayError{Failure: failure, RetryAt: retryAt, MaximumAudioMS: wire.MaximumAudioMS,
+			RejectedBeforeInference: rejected}
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(result); err != nil {
-		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}
+		// The Gateway answered 2xx with a body that cannot be read: sending the
+		// same request again does not repair it.
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response", GatewayStatus: resp.StatusCode}}
 	}
 	return nil
-}
-
-func signDevkitLimit(req *http.Request, token string, limit int) {
-	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	value := strconv.Itoa(limit)
-	message := strings.Join([]string{req.Method, req.URL.Path, timestamp, value}, "\n")
-	mac := hmac.New(sha256.New, []byte(token))
-	mac.Write([]byte(message))
-	req.Header.Set("X-Devkit-Request-Limit", value)
-	req.Header.Set("X-Devkit-Timestamp", timestamp)
-	req.Header.Set("X-Devkit-Signature", hex.EncodeToString(mac.Sum(nil)))
 }

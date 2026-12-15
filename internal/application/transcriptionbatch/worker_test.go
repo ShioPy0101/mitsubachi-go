@@ -35,15 +35,55 @@ func TestDistributeUsesOffsetsAndNeverAssignsPadding(t *testing.T) {
 	}
 }
 
-func TestDistributeRejectsMissingWordsForAudibleParts(t *testing.T) {
+func TestDistributeStoresAudiblePartsWithoutWordsAsEmptyResults(t *testing.T) {
+	// Energy marks a chime or noise as audible. Gemini answered the whole batch,
+	// so a part that received no words has no speech; it is not incomplete.
+	parts := []Part{
+		{SegmentID: 1, StartMS: 0, EndMS: 21_216, SourceEndMS: 21_216},
+		{SegmentID: 2, StartMS: 21_466, EndMS: 23_194, SourceEndMS: 1_728},
+		{SegmentID: 3, StartMS: 23_444, EndMS: 32_276, SourceEndMS: 8_832},
+	}
+	activity := []Activity{
+		{Audible: true, FirstMS: 0, LastMS: 21_000},
+		{Audible: true, FirstMS: 100, LastMS: 1_600},
+		{Audible: true, FirstMS: 200, LastMS: 8_800},
+	}
+	for name, words := range map[string][]Word{
+		"chime between announcements": {
+			{StartMS: 80, EndMS: 600, Text: "まもなく"},
+			{StartMS: 23_700, EndMS: 24_200, Text: "お出口"},
+		},
+		// Speech followed by a long chime in the same part, and an audible
+		// last part without words: neither is judged by length or position.
+		"speech only at the start": {{StartMS: 80, EndMS: 600, Text: "まもなく"}},
+		"no words at all":          {},
+	} {
+		got, err := distribute(parts, activity, words, 32_276)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(got) != len(parts) {
+			t.Fatalf("%s: every requested part needs a result: %+v", name, got)
+		}
+		for i, result := range got {
+			if result.SegmentID != parts[i].SegmentID || result.Silence != (result.Text == "") ||
+				(result.Silence && len(result.Timestamps) != 0) {
+				t.Fatalf("%s: inconsistent part result: %+v", name, result)
+			}
+		}
+	}
+}
+
+func TestDistributeRejectsStructurallyInvalidWords(t *testing.T) {
 	parts := []Part{{SegmentID: 1, EndMS: 10_000}}
 	for _, words := range [][]Word{
-		nil,
-		{{StartMS: 100, EndMS: 200, Text: "部分"}},
 		{{StartMS: 100, EndMS: 10_300, Text: "範囲外"}},
+		{{StartMS: 500, EndMS: 600, Text: "後"}, {StartMS: 100, EndMS: 200, Text: "前"}},
+		{{StartMS: 300, EndMS: 300, Text: "長さ0"}},
+		{{StartMS: 100, EndMS: 200, Text: " "}},
 	} {
 		if _, err := distribute(parts, []Activity{{Audible: true, LastMS: 9500}}, words, 10_000); err == nil {
-			t.Fatalf("accepted missing or invalid timing: %+v", words)
+			t.Fatalf("accepted invalid word timing: %+v", words)
 		}
 	}
 }
@@ -161,5 +201,136 @@ func TestWorkerSendsTwoMaterialsInOneRequest(t *testing.T) {
 	}
 	if len(queue.result.Parts) != 2 || queue.result.Parts[0].Text != "東京" || queue.result.Parts[1].Text != "品川" {
 		t.Fatalf("unexpected transcription: %+v", queue.result.Parts)
+	}
+}
+
+type noSpeechGateway struct {
+	calls int
+	words []Word
+}
+
+func (g *noSpeechGateway) TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error) {
+	g.calls++
+	return Transcript{Words: g.words, NoSpeech: len(g.words) == 0, Metrics: Metrics{RequestCount: 1}}, nil
+}
+
+func TestWorkerStoresConfirmedNoSpeechAsSilenceWithoutRetrying(t *testing.T) {
+	job := Job{ID: 9, DurationMS: 2000, Parts: []Part{
+		{SegmentID: 7, EndMS: 1000, SourceEndMS: 1000},
+		{SegmentID: 3, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
+	}}
+	queue := &fakeQueue{jobs: []Job{job}}
+	provider := &noSpeechGateway{}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: provider}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("worker failed: claimed=%t err=%v", claimed, err)
+	}
+	if len(queue.failed) != 0 || provider.calls != 1 || len(queue.result.Parts) != 2 {
+		t.Fatalf("no-speech batch was not completed once: failed=%+v calls=%d", queue.failed, provider.calls)
+	}
+	for _, part := range queue.result.Parts {
+		if !part.Silence || part.Text != "" || part.Timestamps != nil {
+			t.Fatalf("no-speech part was not stored as silence: %+v", part)
+		}
+	}
+}
+
+func TestWorkerCompletesAnEmptyTranscriptOnceWithoutRetrying(t *testing.T) {
+	// The Gateway client has already checked the structure of the response,
+	// so an empty word list is a valid result for every requested part.
+	queue := &fakeQueue{jobs: []Job{{ID: 10, DurationMS: 1000, Parts: []Part{{SegmentID: 1, EndMS: 1000, SourceEndMS: 1000}}}}}
+	calls := 0
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
+		calls++
+		return Transcript{Words: []Word{}}, nil
+	})}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("worker failed: claimed=%t err=%v", claimed, err)
+	}
+	if len(queue.failed) != 0 || len(queue.finished) != 1 || calls != 1 ||
+		len(queue.result.Parts) != 1 || !queue.result.Parts[0].Silence {
+		t.Fatalf("empty transcript was not completed once: failed=%+v result=%+v calls=%d", queue.failed, queue.result, calls)
+	}
+}
+
+type gatewayFunc func() (Transcript, error)
+
+func (f gatewayFunc) TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error) {
+	return f()
+}
+
+type checkedProvider struct {
+	fakeProvider
+	checks  []int64
+	refusal error
+}
+
+func (p *checkedProvider) CheckBatchQuota(_ context.Context, durationMS int64) error {
+	p.checks = append(p.checks, durationMS)
+	return p.refusal
+}
+
+type countingMedia struct {
+	fakeMedia
+	renders int
+}
+
+func (m *countingMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part) ([]byte, []Activity, error) {
+	m.renders++
+	return m.fakeMedia.RenderTranscriptionBatch(ctx, parts)
+}
+
+func TestQuotaWaitIsDecidedBeforeRenderingAndLetsOtherBatchesRun(t *testing.T) {
+	recovers := time.Now().Add(20 * time.Minute).Truncate(time.Second)
+	job := Job{ID: 1, DurationMS: 1000, Parts: []Part{{SegmentID: 11, EndMS: 1000, SourceEndMS: 1000}}, Attempt: 2}
+	other := job
+	other.ID = 2
+	queue := &fakeQueue{jobs: []Job{job, other}}
+	media := &countingMedia{}
+	provider := &checkedProvider{fakeProvider: fakeProvider{results: []error{nil}}, refusal: &audioanalysis.GatewayError{
+		Failure: audioanalysis.Failure{Source: "gateway", Code: "quota_tpm", GatewayStatus: 429}, RetryAt: recovers,
+	}}
+	w := Worker{Queue: queue, Media: media, Gateway: provider}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	got := queue.failed[0]
+	if !got.Quota || !got.RetryAt.Equal(recovers) || media.renders != 0 || provider.calls != 0 ||
+		!reflect.DeepEqual(provider.checks, []int64{1000}) {
+		t.Fatalf("expected a quota wait before rendering: %+v renders=%d calls=%d", got, media.renders, provider.calls)
+	}
+	// The quota recovered; the next batch is checked again and sent.
+	provider.refusal = nil
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	if !reflect.DeepEqual(queue.finished, []int64{2}) || provider.calls != 1 || media.renders != 1 {
+		t.Fatalf("the next batch did not run: finished=%v calls=%d", queue.finished, provider.calls)
+	}
+}
+
+func TestQuotaWaitsDoNotRunOutOfAttempts(t *testing.T) {
+	recovers := time.Now().Add(time.Hour)
+	refusal := &audioanalysis.GatewayError{
+		Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_quota_exhausted", GatewayStatus: 429, ProviderStatus: 429},
+		RetryAt: recovers,
+	}
+	got := schedule(gatewayFailure(refusal, MaximumAttempts), MaximumAttempts)
+	if !got.Quota || got.RetryAt == nil {
+		t.Fatalf("a quota wait on the last attempt must stay scheduled: %+v", got)
+	}
+}
+
+func TestBackoffGrowsExponentiallyAndIsCapped(t *testing.T) {
+	var previous time.Duration
+	for attempt := 1; attempt <= 10; attempt++ {
+		delay := audioanalysis.Backoff(attempt)
+		if delay < previous || delay > 5*time.Minute {
+			t.Fatalf("attempt %d: %v after %v", attempt, delay, previous)
+		}
+		previous = delay
+	}
+	if audioanalysis.Backoff(1) != 15*time.Second || audioanalysis.Backoff(3) != time.Minute || previous != 5*time.Minute {
+		t.Fatalf("unexpected backoff schedule")
 	}
 }

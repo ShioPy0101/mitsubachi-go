@@ -114,6 +114,11 @@ type jobHTTPError struct{ status int }
 
 func (err jobHTTPError) QuotaExceeded() bool { return err.status == http.StatusTooManyRequests }
 
+// Permanent reports a rejection that repeating the same request cannot change.
+func (err jobHTTPError) Permanent() bool {
+	return err.status == http.StatusNotFound || err.status == http.StatusConflict || err.status == http.StatusUnprocessableEntity
+}
+
 func (err jobHTTPError) Error() string { return fmt.Sprintf("audio job API: HTTP %d", err.status) }
 
 func (c *Client) postJob(ctx context.Context, url, token string, body io.Reader, contentType string, length int64) (*http.Response, error) {

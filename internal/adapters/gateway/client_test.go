@@ -1,16 +1,13 @@
 package gateway
 
 import (
-	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 )
@@ -39,42 +36,87 @@ func TestBatchRetainsProviderDiagnosticsFromGateway(t *testing.T) {
 	}
 }
 
-func TestDevelopmentQuotaDetailsReachAnalysisWorker(t *testing.T) {
+func TestQuotaRefusalsCarryTheirRecoveryTimeOnEveryRoute(t *testing.T) {
 	client, err := New("http://127.0.0.1:8787", strings.Repeat("ab", 32), "test-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.DevkitRequestLimit = func(context.Context) (int, error) { return 20, nil }
-	client.ProductionLimits = func(context.Context) (audioanalysis.GatewayLimits, error) {
-		t.Fatal("DevKit must not read production limits")
-		return audioanalysis.GatewayLimits{}, nil
-	}
-	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Devkit-Request-Limit") != "20" {
-			t.Errorf("expected a signed limit without sending the shared token")
-		}
-		stamp := r.Header.Get("X-Devkit-Timestamp")
-		mac := hmac.New(sha256.New, []byte("test-secret"))
-		mac.Write([]byte(strings.Join([]string{"POST", "/v1/transcriptions", stamp, "20"}, "\n")))
-		if stamp == "" || r.Header.Get("X-Devkit-Signature") != hex.EncodeToString(mac.Sum(nil)) {
-			t.Errorf("invalid signature for configured limit")
-		}
-		return response(429, `{"error":"development_limit","request_id":"bc27630b-f0bd-4d81-9294-7840180fb6e6","limit_maximum":20,"limit_used":20}`), nil
-	})
-	var denial *audioanalysis.GatewayError
-	_, err = client.Transcribe(t.Context(), []byte("test"))
-	if !errors.As(err, &denial) {
-		t.Fatalf("expected Gateway rejection, got %v", err)
-	}
-	failure := denial.Failure
-	if failure.Source != "gateway" || failure.Code != "development_limit" || failure.GatewayStatus != 429 ||
-		failure.LimitMaximum == nil || *failure.LimitMaximum != 20 || failure.LimitUsed == nil || *failure.LimitUsed != 20 ||
-		failure.LimitScope != "system" || failure.LimitPeriod != "process" || failure.LimitRequested != 1 {
-		t.Fatalf("quota details were lost: %+v", failure)
+	retryAt := "2026-12-15T08:00:00Z"
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		source     string
+		code       string
+		rejected   bool
+	}{
+		{"Gateway ledger", `{"error":"usage_limit","failure_source":"gateway","failure_code":"quota_rpd","retry_at":"` + retryAt + `","request_id":"bc27630b-f0bd-4d81-9294-7840180fb6e6"}`, 429, "gateway", "quota_rpd", true},
+		{"Gemini named quota", `{"error":"inference_failed","failure_source":"gemini","failure_code":"provider_quota_exhausted","provider_status":429,"retry_at":"` + retryAt + `","provider_posts":[]}`, 429, "gemini", "provider_quota_exhausted", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("Authorization") != "Bearer test-secret" || r.Header.Get("X-Devkit-Request-Limit") != "" ||
+					r.Header.Get("X-Gateway-Limits") != "" {
+					t.Error("expected only the DevKit Bearer token, without limits")
+				}
+				return response(tc.status, tc.body), nil
+			})
+			for _, call := range []func() error{
+				func() error { _, err := client.Summarize(t.Context(), "test", nil); return err },
+				func() error { _, err := client.Transcribe(t.Context(), []byte("test")); return err },
+				func() error { _, err := client.TranscribeBatch(t.Context(), nil, nil, nil); return err },
+			} {
+				var denial *audioanalysis.GatewayError
+				if err := call(); !errors.As(err, &denial) {
+					t.Fatalf("expected Gateway rejection, got %v", err)
+				}
+				failure := denial.Failure
+				if failure.Source != tc.source || failure.Code != tc.code || failure.GatewayStatus != 429 ||
+					denial.RejectedBeforeInference != tc.rejected || denial.RetryAt.Format(time.RFC3339) != retryAt {
+					t.Fatalf("quota details were lost: %+v", denial)
+				}
+				wait, ok := audioanalysis.QuotaWait(denial, time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))
+				if !ok || wait.Format(time.RFC3339) != retryAt {
+					t.Fatalf("not a quota wait until %s: %v %t", retryAt, wait, ok)
+				}
+			}
+		})
 	}
 }
 
-func TestProductionBearerAndLimitsOnHTTPS(t *testing.T) {
+func TestBatchQuotaCheckReportsAdmissionAndToleratesOlderGateways(t *testing.T) {
+	client, err := New("http://127.0.0.1:8787", "", "test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+		code   string
+	}{
+		{200, `{"admitted":true}`, ""},
+		{404, `{"error":"not_found"}`, ""},
+		{429, `{"error":"usage_limit","failure_source":"gateway","failure_code":"quota_rpm","retry_at":"2026-12-15T08:00:00Z"}`, "quota_rpm"},
+		{422, `{"error":"batch_above_quota","failure_code":"gateway_batch_above_quota","maximum_audio_ms":120000}`, "gateway_batch_above_quota"},
+	} {
+		client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(r.Body)
+			if r.URL.Path != "/v1/quota/checks" || string(body) != `{"audio_ms":600000,"model":"gemini-transcribe-1"}` {
+				t.Errorf("unexpected quota check %s %s", r.URL.Path, body)
+			}
+			return response(tc.status, tc.body), nil
+		})
+		err := client.CheckBatchQuota(t.Context(), 600_000)
+		var denial *audioanalysis.GatewayError
+		if tc.code == "" && err != nil || tc.code != "" && (!errors.As(err, &denial) || denial.Failure.Code != tc.code) {
+			t.Fatalf("status %d: %v", tc.status, err)
+		}
+		if tc.status == 422 && denial.MaximumAudioMS != 120_000 {
+			t.Fatalf("maximum audio was lost: %+v", denial)
+		}
+	}
+}
+
+func TestProductionBearerOnHTTPSWithoutLimitHeaders(t *testing.T) {
 	token := strings.Repeat("ab", 32)
 	client, err := New("https://gateway.example", token, "devkit")
 	if err != nil {
@@ -84,19 +126,11 @@ func TestProductionBearerAndLimitsOnHTTPS(t *testing.T) {
 	if transport.TLSClientConfig.InsecureSkipVerify || len(transport.TLSClientConfig.Certificates) != 0 {
 		t.Fatal("expected default server certificate verification without a client certificate")
 	}
-	client.DevkitRequestLimit = func(context.Context) (int, error) {
-		t.Fatal("production must not read DevKit limits")
-		return 0, nil
-	}
-	daily := int64(2)
-	client.ProductionLimits = func(context.Context) (audioanalysis.GatewayLimits, error) {
-		return audioanalysis.GatewayLimits{DailyGeminiCallLimit: &daily}, nil
-	}
 	client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Scheme != "https" || req.Header.Get("Authorization") != "Bearer "+token ||
-			req.Header.Get("X-Gateway-Limits") != `{"daily_gemini_call_limit":2}` ||
+			req.Header.Get("X-Gateway-Limits") != "" ||
 			req.Header.Get("X-Devkit-Signature") != "" || req.UserAgent() != "Mitsubachi-Audio-Worker/1.0" {
-			t.Error("expected production Bearer and usage limits")
+			t.Error("expected only the production Bearer token")
 		}
 		return response(200, `{"transcription":"test"}`), nil
 	})
@@ -190,5 +224,46 @@ func TestProductionNeverFollowsRedirects(t *testing.T) {
 	var denial *audioanalysis.GatewayError
 	if !errors.As(err, &denial) || denial.Failure.GatewayStatus != 307 || requests != 1 {
 		t.Fatal("expected a single Gateway redirect response")
+	}
+}
+
+func TestBatchResponseSeparatesAnEmptyTranscriptFromAStructuralError(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		words      int
+		noSpeech   bool
+		valid      bool
+	}{
+		{"empty words with no speech", `{"words":[],"no_speech":true,"request_id":"r"}`, 0, true, true},
+		// The Gateway confirms speech by words; an empty array is a result.
+		{"empty words from an older Gateway", `{"words":[]}`, 0, true, true},
+		{"words", `{"words":[{"start_ms":0,"end_ms":10,"text":"a"}],"no_speech":false}`, 1, false, true},
+		{"missing words", `{"no_speech":true}`, 0, false, false},
+		{"null words", `{"words":null,"no_speech":true}`, 0, false, false},
+		{"words is not an array", `{"words":{},"no_speech":false}`, 0, false, false},
+		{"no speech with words", `{"words":[{"start_ms":0,"end_ms":10,"text":"a"}],"no_speech":true}`, 0, false, false},
+		{"broken JSON", `{"words":[`, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := New("http://127.0.0.1:8787", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return response(200, tc.body), nil
+			})
+			transcript, err := client.TranscribeBatch(t.Context(), nil, nil, nil)
+			if !tc.valid {
+				var rejection *audioanalysis.GatewayError
+				if !errors.As(err, &rejection) || rejection.Failure.Code != "invalid_response" ||
+					rejection.Failure.GatewayStatus != 200 {
+					t.Fatalf("structural error was accepted or misclassified: %+v, err=%v", transcript, err)
+				}
+				return
+			}
+			if err != nil || len(transcript.Words) != tc.words || transcript.Words == nil || transcript.NoSpeech != tc.noSpeech {
+				t.Fatalf("valid response was rejected or changed: %+v, err=%v", transcript, err)
+			}
+		})
 	}
 }

@@ -2,6 +2,7 @@ package collectiondb
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"strconv"
@@ -143,25 +144,53 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("expired review audit missing: %d %v", count, err)
 	}
 
-	rpm := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
-		Source: "gemini", Code: "provider_rpm_limit", ProviderStatus: 429, RetryAfterSeconds: 90,
-	}}
-	for _, delay := range []int{90, 125, 0} {
-		if delay == 90 {
-			execute(`SELECT retry_ai_audio_collection_review(1)`)
-		} else {
-			execute(`UPDATE ai_audio_collection_reviews
-				SET next_attempt_at=now()-interval '1 second' WHERE audio_job_id=1`)
-		}
+	// A quota wait keeps the review queued until the quota recovers, as often
+	// as it happens, without counting a retry.
+	recovers := time.Now().Add(90 * time.Second)
+	quota := &audioanalysis.GatewayError{
+		Failure: audioanalysis.Failure{Source: "gateway", Code: "quota_rpd", GatewayStatus: 429},
+		RetryAt: recovers, RejectedBeforeInference: true,
+	}
+	execute(`SELECT retry_ai_audio_collection_review(1)`)
+	for range 4 {
 		job, err := store.Claim(ctx)
 		if err != nil || job == nil || job.ID != 1 || len(job.Plan) != 0 {
-			t.Fatalf("could not claim collection retry: %+v %v", job, err)
+			t.Fatalf("could not claim collection after its quota recovered: %+v %v", job, err)
 		}
-		if err := store.Finish(ctx, *job, "review_provider_failed", rpm); err != nil {
+		if err := store.Finish(ctx, *job, "review_provider_failed", quota); err != nil {
 			t.Fatal(err)
 		}
 		var waiting bool
-		if err := pool.QueryRow(ctx, `SELECT state='waiting' AND error_code='provider_rpm_limit'
+		if err := pool.QueryRow(ctx, `SELECT state='waiting' AND error_code='quota_waiting' AND retry_count=0
+			  AND next_attempt_at BETWEEN $1::timestamptz - interval '2 seconds' AND $1::timestamptz + interval '2 seconds'
+			FROM ai_audio_collection_reviews WHERE audio_job_id=1`, recovers).Scan(&waiting); err != nil || !waiting {
+			t.Fatalf("quota wait was not scheduled at the recovery time: %v %v", waiting, err)
+		}
+		if next, err := store.Claim(ctx); err != nil || next != nil {
+			t.Fatalf("reclaimed before the quota recovered: %+v %v", next, err)
+		}
+		execute(`UPDATE ai_audio_collection_reviews SET next_attempt_at=now()-interval '1 second' WHERE audio_job_id=1`)
+	}
+	var waits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='quota_wait'
+		AND details->>'failure_code'='quota_rpd' AND details->>'quota_wait'='true'`).Scan(&waits); err != nil || waits != 4 {
+		t.Fatalf("quota waits were not audited: %d %v", waits, err)
+	}
+
+	// A transient provider failure retries after 30 and 60 seconds, then fails.
+	unavailable := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
+		Source: "gemini", Code: "provider_error", GatewayStatus: 502, ProviderStatus: 503,
+	}}
+	for _, delay := range []int{30, 60, 0} {
+		job, err := store.Claim(ctx)
+		if err != nil || job == nil || job.ID != 1 {
+			t.Fatalf("could not claim collection retry: %+v %v", job, err)
+		}
+		if err := store.Finish(ctx, *job, "review_provider_failed", unavailable); err != nil {
+			t.Fatal(err)
+		}
+		var waiting bool
+		if err := pool.QueryRow(ctx, `SELECT state='waiting' AND error_code='retry_scheduled'
 			FROM ai_audio_collection_reviews WHERE audio_job_id=1`).Scan(&waiting); err != nil || waiting != (delay > 0) {
 			t.Fatalf("unexpected retry state: %v %v", waiting, err)
 		}
@@ -176,7 +205,48 @@ func TestCollectionQueue(t *testing.T) {
 				Scan(&recorded); err != nil || !recorded {
 				t.Fatalf("retry was not audited: %v %v", recorded, err)
 			}
+			execute(`UPDATE ai_audio_collection_reviews SET next_attempt_at=now()-interval '1 second' WHERE audio_job_id=1`)
 		}
+	}
+
+	// An input the application could not serve is read again later; a
+	// refused one fails at once.
+	execute(`SELECT retry_ai_audio_collection_review(1)`)
+	for _, cause := range []error{
+		fmt.Errorf("%w: connection refused", collectionreview.ErrSourceUnavailable),
+		errors.New("audio job API: HTTP 404"),
+	} {
+		job, err := store.Claim(ctx)
+		if err != nil || job == nil || job.ID != 1 {
+			t.Fatalf("could not claim collection: %+v %v", job, err)
+		}
+		if err := store.Finish(ctx, *job, "review_source_unavailable", cause); err != nil {
+			t.Fatal(err)
+		}
+		retried := errors.Is(cause, collectionreview.ErrSourceUnavailable)
+		var state string
+		if err := pool.QueryRow(ctx, `SELECT state||':'||coalesce(error_code,'') FROM ai_audio_collection_reviews WHERE audio_job_id=1`).
+			Scan(&state); err != nil || (retried && state != "waiting:retry_scheduled") || (!retried && state != "failed:review_source_unavailable") {
+			t.Fatalf("unexpected state after %v: %s %v", cause, state, err)
+		}
+		execute(`UPDATE ai_audio_collection_reviews SET next_attempt_at=now()-interval '1 second' WHERE audio_job_id=1`)
+	}
+
+	// A disabled quota never recovers by waiting.
+	execute(`SELECT retry_ai_audio_collection_review(1)`)
+	job, err = store.Claim(ctx)
+	if err != nil || job == nil {
+		t.Fatalf("could not claim collection: %+v %v", job, err)
+	}
+	disabled := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
+		Source: "gemini", Code: "provider_quota_disabled", GatewayStatus: 422, ProviderStatus: 429,
+	}}
+	if err := store.Finish(ctx, *job, "review_provider_failed", disabled); err != nil {
+		t.Fatal(err)
+	}
+	var failed bool
+	if err := pool.QueryRow(ctx, `SELECT state='failed' FROM ai_audio_collection_reviews WHERE audio_job_id=1`).Scan(&failed); err != nil || !failed {
+		t.Fatalf("a disabled quota was scheduled again: %v %v", failed, err)
 	}
 
 	execute(`
