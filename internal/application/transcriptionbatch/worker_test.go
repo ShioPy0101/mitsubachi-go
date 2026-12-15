@@ -35,15 +35,55 @@ func TestDistributeUsesOffsetsAndNeverAssignsPadding(t *testing.T) {
 	}
 }
 
-func TestDistributeRejectsMissingWordsForAudibleParts(t *testing.T) {
+func TestDistributeStoresAudiblePartsWithoutWordsAsEmptyResults(t *testing.T) {
+	// Energy marks a chime or noise as audible. Gemini answered the whole batch,
+	// so a part that received no words has no speech; it is not incomplete.
+	parts := []Part{
+		{SegmentID: 1, StartMS: 0, EndMS: 21_216, SourceEndMS: 21_216},
+		{SegmentID: 2, StartMS: 21_466, EndMS: 23_194, SourceEndMS: 1_728},
+		{SegmentID: 3, StartMS: 23_444, EndMS: 32_276, SourceEndMS: 8_832},
+	}
+	activity := []Activity{
+		{Audible: true, FirstMS: 0, LastMS: 21_000},
+		{Audible: true, FirstMS: 100, LastMS: 1_600},
+		{Audible: true, FirstMS: 200, LastMS: 8_800},
+	}
+	for name, words := range map[string][]Word{
+		"chime between announcements": {
+			{StartMS: 80, EndMS: 600, Text: "まもなく"},
+			{StartMS: 23_700, EndMS: 24_200, Text: "お出口"},
+		},
+		// Speech followed by a long chime in the same part, and an audible
+		// last part without words: neither is judged by length or position.
+		"speech only at the start": {{StartMS: 80, EndMS: 600, Text: "まもなく"}},
+		"no words at all":          {},
+	} {
+		got, err := distribute(parts, activity, words, 32_276)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(got) != len(parts) {
+			t.Fatalf("%s: every requested part needs a result: %+v", name, got)
+		}
+		for i, result := range got {
+			if result.SegmentID != parts[i].SegmentID || result.Silence != (result.Text == "") ||
+				(result.Silence && len(result.Timestamps) != 0) {
+				t.Fatalf("%s: inconsistent part result: %+v", name, result)
+			}
+		}
+	}
+}
+
+func TestDistributeRejectsStructurallyInvalidWords(t *testing.T) {
 	parts := []Part{{SegmentID: 1, EndMS: 10_000}}
 	for _, words := range [][]Word{
-		nil,
-		{{StartMS: 100, EndMS: 200, Text: "部分"}},
 		{{StartMS: 100, EndMS: 10_300, Text: "範囲外"}},
+		{{StartMS: 500, EndMS: 600, Text: "後"}, {StartMS: 100, EndMS: 200, Text: "前"}},
+		{{StartMS: 300, EndMS: 300, Text: "長さ0"}},
+		{{StartMS: 100, EndMS: 200, Text: " "}},
 	} {
 		if _, err := distribute(parts, []Activity{{Audible: true, LastMS: 9500}}, words, 10_000); err == nil {
-			t.Fatalf("accepted missing or invalid timing: %+v", words)
+			t.Fatalf("accepted invalid word timing: %+v", words)
 		}
 	}
 }
@@ -195,14 +235,21 @@ func TestWorkerStoresConfirmedNoSpeechAsSilenceWithoutRetrying(t *testing.T) {
 	}
 }
 
-func TestWorkerStillRejectsAnEmptyTranscriptWithoutTheNoSpeechConfirmation(t *testing.T) {
+func TestWorkerCompletesAnEmptyTranscriptOnceWithoutRetrying(t *testing.T) {
+	// The Gateway client has already checked the structure of the response,
+	// so an empty word list is a valid result for every requested part.
 	queue := &fakeQueue{jobs: []Job{{ID: 10, DurationMS: 1000, Parts: []Part{{SegmentID: 1, EndMS: 1000, SourceEndMS: 1000}}}}}
-	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) { return Transcript{}, nil })}
+	calls := 0
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
+		calls++
+		return Transcript{Words: []Word{}}, nil
+	})}
 	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
 		t.Fatalf("worker failed: claimed=%t err=%v", claimed, err)
 	}
-	if len(queue.failed) != 1 || queue.failed[0].Reason != "incomplete_transcription" || len(queue.finished) != 0 {
-		t.Fatalf("unconfirmed empty transcript was accepted: failed=%+v finished=%+v", queue.failed, queue.finished)
+	if len(queue.failed) != 0 || len(queue.finished) != 1 || calls != 1 ||
+		len(queue.result.Parts) != 1 || !queue.result.Parts[0].Silence {
+		t.Fatalf("empty transcript was not completed once: failed=%+v result=%+v calls=%d", queue.failed, queue.result, calls)
 	}
 }
 

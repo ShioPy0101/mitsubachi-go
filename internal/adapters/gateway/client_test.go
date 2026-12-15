@@ -226,3 +226,44 @@ func TestProductionNeverFollowsRedirects(t *testing.T) {
 		t.Fatal("expected a single Gateway redirect response")
 	}
 }
+
+func TestBatchResponseSeparatesAnEmptyTranscriptFromAStructuralError(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		words      int
+		noSpeech   bool
+		valid      bool
+	}{
+		{"empty words with no speech", `{"words":[],"no_speech":true,"request_id":"r"}`, 0, true, true},
+		// The Gateway confirms speech by words; an empty array is a result.
+		{"empty words from an older Gateway", `{"words":[]}`, 0, true, true},
+		{"words", `{"words":[{"start_ms":0,"end_ms":10,"text":"a"}],"no_speech":false}`, 1, false, true},
+		{"missing words", `{"no_speech":true}`, 0, false, false},
+		{"null words", `{"words":null,"no_speech":true}`, 0, false, false},
+		{"words is not an array", `{"words":{},"no_speech":false}`, 0, false, false},
+		{"no speech with words", `{"words":[{"start_ms":0,"end_ms":10,"text":"a"}],"no_speech":true}`, 0, false, false},
+		{"broken JSON", `{"words":[`, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := New("http://127.0.0.1:8787", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return response(200, tc.body), nil
+			})
+			transcript, err := client.TranscribeBatch(t.Context(), nil, nil, nil)
+			if !tc.valid {
+				var rejection *audioanalysis.GatewayError
+				if !errors.As(err, &rejection) || rejection.Failure.Code != "invalid_response" ||
+					rejection.Failure.GatewayStatus != 200 {
+					t.Fatalf("structural error was accepted or misclassified: %+v, err=%v", transcript, err)
+				}
+				return
+			}
+			if err != nil || len(transcript.Words) != tc.words || transcript.Words == nil || transcript.NoSpeech != tc.noSpeech {
+				t.Fatalf("valid response was rejected or changed: %+v, err=%v", transcript, err)
+			}
+		})
+	}
+}

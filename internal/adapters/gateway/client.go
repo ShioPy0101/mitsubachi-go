@@ -112,7 +112,10 @@ func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.In
 func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []transcriptionbatch.Part, activity []transcriptionbatch.Activity) (transcriptionbatch.Transcript, error) {
 	var result struct {
 		transcriptionbatch.Transcript
-		RequestID string `json:"request_id"`
+		// Pointers tell a missing or null field apart from an empty value.
+		Words     *[]transcriptionbatch.Word `json:"words"`
+		NoSpeech  *bool                      `json:"no_speech"`
+		RequestID string                     `json:"request_id"`
 	}
 	var headers http.Header
 	if c.devkit {
@@ -130,7 +133,20 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 	if requestIDPattern.MatchString(result.RequestID) {
 		result.GatewayRequestID = result.RequestID
 	}
-	return result.Transcript, err
+	if err != nil {
+		return result.Transcript, err
+	}
+	// Structure, not content, decides whether the response is complete. An
+	// empty word list is a valid result (no speech in any part); a missing
+	// list, or no_speech contradicting the words, breaks the contract.
+	if result.Words == nil || (result.NoSpeech != nil && *result.NoSpeech != (len(*result.Words) == 0)) {
+		return result.Transcript, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
+			Source: "gateway", Code: "invalid_response", GatewayStatus: http.StatusOK, RequestID: result.GatewayRequestID,
+		}}
+	}
+	result.Transcript.Words = *result.Words
+	result.Transcript.NoSpeech = len(*result.Words) == 0
+	return result.Transcript, nil
 }
 
 // CheckBatchQuota asks the Gateway whether a batch of this length would be
@@ -290,7 +306,9 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 			RejectedBeforeInference: rejected}
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(result); err != nil {
-		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}
+		// The Gateway answered 2xx with a body that cannot be read: sending the
+		// same request again does not repair it.
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response", GatewayStatus: resp.StatusCode}}
 	}
 	return nil
 }
