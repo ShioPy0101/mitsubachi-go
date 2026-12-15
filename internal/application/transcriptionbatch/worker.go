@@ -15,6 +15,10 @@ import (
 const MaximumMS = 3_600_000
 const MaximumAudioBytes = 15_000_000
 
+// MaximumAttempts bounds automatic retries of transient failures for one
+// batch. Ruby enforces the same ceiling only as a backstop for crashed workers.
+const MaximumAttempts = 3
+
 type Part struct {
 	SegmentID     int64  `json:"segment_id"`
 	StartMS       int64  `json:"start_ms"`
@@ -141,6 +145,7 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		}
 		return true, nil
 	}
+	failure = schedule(failure, job.Attempt)
 	failure.ElapsedMS = time.Since(started).Milliseconds()
 	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFinish()
@@ -149,7 +154,7 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	}
 	slog.Info("audio batch deferred or failed", "organization_id", job.OrganizationID,
 		"audio_job_id", job.JobID, "batch_id", job.ID, "provider", "gemini_transcribe",
-		"reason", failure.Reason, "quota_wait", failure.Quota)
+		"reason", failure.Reason, "quota_wait", failure.Quota, "retry_scheduled", failure.RetryAt != nil)
 	// The database owns the next execution time. Yield the worker to other jobs.
 	return true, nil
 }
@@ -160,13 +165,12 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	}
 	audio, activity, err := w.Media.RenderTranscriptionBatch(ctx, job.Parts)
 	if err != nil {
-		return Result{}, Failure{Reason: "prepare_failed", Retryable: true}, err
+		// Decoding the same stored sources fails the same way again. Only an
+		// interrupted worker (shutdown or timeout) is worth another attempt.
+		return Result{}, Failure{Reason: "prepare_failed", Retryable: ctx.Err() != nil, RetryAt: backoff(job.Attempt)}, err
 	}
 	if err := w.Queue.PermitBatch(ctx, job); err != nil {
-		var limited interface{ QuotaExceeded() bool }
-		quota := errors.As(err, &limited) && limited.QuotaExceeded()
-		retryAt := time.Now().UTC().Add(time.Minute)
-		return Result{}, Failure{Reason: "analysis_permit_failed", Retryable: true, Quota: quota, RetryAt: &retryAt}, err
+		return Result{}, permitFailure(err, job.Attempt), err
 	}
 	var transcript Transcript
 	hasAudio := false
@@ -180,8 +184,10 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 		}
 	}
 	parts, err := distribute(job.Parts, activity, transcript.Words, job.DurationMS)
+	// Gemini completed this request. Sending the same audio again, whole or
+	// split, does not make a missing or inconsistent timeline reliable.
 	return Result{Parts: parts, Metrics: transcript.Metrics},
-		Failure{Reason: "incomplete_transcription", Retryable: true, Metrics: transcript.Metrics}, err
+		Failure{Reason: "incomplete_transcription", Metrics: transcript.Metrics}, err
 }
 
 func validateJob(job Job) error {
@@ -202,35 +208,82 @@ func validateJob(job Job) error {
 	return nil
 }
 
+// Failure classes. Ruby follows the decision and only stores the schedule:
+//   - quota: a limit rejected the request before inference; wait until the
+//     limit resets without using an attempt.
+//   - transient: no usable answer arrived (transport, timeout, 5xx, provider
+//     429); retry after a delay, bounded by MaximumAttempts.
+//   - permanent: anything else, including every case in which Gemini answered
+//     with HTTP 2xx. The same input would fail the same way, so stop at once.
 func gatewayFailure(err error, attempt int) Failure {
-	fail := Failure{Reason: "connection_failed", Retryable: true}
-	delay := time.Duration(15*max(1, min(attempt, 4))) * time.Second
-	next := time.Now().UTC().Add(delay)
-	fail.RetryAt = &next
+	fail := Failure{Reason: "connection_failed", Retryable: true, RetryAt: backoff(attempt)}
 	var rejection *audioanalysis.GatewayError
 	if !errors.As(err, &rejection) {
 		return fail
 	}
 	status := rejection.Failure.GatewayStatus
+	provider := rejection.Failure.ProviderStatus
+	fromGemini := rejection.Failure.Source == "gemini"
 	fail.Reason = rejection.Failure.Code
 	fail.Source = rejection.Failure.Source
 	fail.GatewayStatus = status
-	fail.ProviderStatus = rejection.Failure.ProviderStatus
+	fail.ProviderStatus = provider
 	fail.ProviderRPCStatus = rejection.Failure.ProviderRPCStatus
 	fail.GatewayRequestID = rejection.Failure.RequestID
-	fail.Quota = status == 429
-	if fail.Reason == "gateway_batch_above_quota" {
-		fail.MaximumAudioMS = rejection.MaximumAudioMS
-	}
-	fail.Retryable = fail.Quota || status == 0 || status == 408 || status >= 500
-	if fail.Quota {
-		next = time.Now().UTC().Add(time.Minute)
-	}
-	if rejection.RetryAt.After(time.Now()) {
-		next = rejection.RetryAt
-	}
-	if rejection.Failure.Source == "gemini" {
+	if fromGemini {
 		fail.RequestCount = 1
+	}
+	switch {
+	case fail.Reason == "gateway_batch_above_quota":
+		// Rejected before inference. Ruby repacks once to the reported size.
+		fail.Retryable = false
+		fail.MaximumAudioMS = rejection.MaximumAudioMS
+	case !fromGemini && status == 429:
+		fail.Quota = true
+		next := time.Now().UTC().Add(time.Minute)
+		fail.RetryAt = &next
+	case fromGemini && provider >= 200 && provider < 300:
+		fail.Retryable = false
+	case fromGemini:
+		// Provider status 0 means Gemini never answered (timeout, network).
+		fail.Retryable = provider == 0 || provider == 408 || provider == 429 || provider >= 500
+	default:
+		fail.Retryable = status == 0 || status == 408 || status >= 500
+	}
+	if fail.Retryable && rejection.RetryAt.After(*fail.RetryAt) {
+		next := rejection.RetryAt
+		fail.RetryAt = &next
+	}
+	return fail
+}
+
+// permitFailure classifies a rejected usage reservation from Ruby.
+func permitFailure(err error, attempt int) Failure {
+	fail := Failure{Reason: "analysis_permit_failed", Retryable: true, RetryAt: backoff(attempt)}
+	var limited interface{ QuotaExceeded() bool }
+	var gone interface{ Permanent() bool }
+	switch {
+	case errors.As(err, &limited) && limited.QuotaExceeded():
+		next := time.Now().UTC().Add(time.Minute)
+		fail.Quota, fail.RetryAt = true, &next
+	case errors.As(err, &gone) && gone.Permanent():
+		// The job was withdrawn, its sources changed, or AI is no longer allowed.
+		fail.Retryable = false
+	}
+	return fail
+}
+
+func backoff(attempt int) *time.Time {
+	next := time.Now().UTC().Add(time.Duration(15*max(1, min(attempt, 4))) * time.Second)
+	return &next
+}
+
+// schedule keeps a retry time only for failures that will run again. A
+// transient failure on the last attempt stays retryable, so a person may
+// request it again, but it is not scheduled automatically.
+func schedule(fail Failure, attempt int) Failure {
+	if !fail.Quota && (!fail.Retryable || attempt >= MaximumAttempts) {
+		fail.RetryAt = nil
 	}
 	return fail
 }
