@@ -368,3 +368,81 @@ func TestPoolConfigUsesUTCSessionsLikeRails(t *testing.T) {
 		t.Fatalf("now() differs from UTC by %v seconds", skew)
 	}
 }
+
+func TestClaimCompanionsTakesOnlyReadyReviewsOfTheSameMember(t *testing.T) {
+	if *testDatabase == "" {
+		t.Skip("collection-test-db is not configured")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, *testDatabase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(context.Background())
+	testSchema := pgx.Identifier{"collection_group_" + strconv.FormatInt(time.Now().UnixNano(), 10)}.Sanitize()
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+testSchema); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(context.Background(), "DROP SCHEMA "+testSchema+" CASCADE")
+	config, err := PoolConfig(*testDatabase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = testSchema
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store := Store{Pool: pool}
+	execute := func(statement string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, statement, pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execute(`
+		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint,
+			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb);
+		CREATE TABLE organization_memberships(id bigint PRIMARY KEY, user_id bigint);
+		CREATE TABLE ai_audit_events(organization_id bigint, actor_user_id bigint, audio_job_id bigint,
+			event text, operation text, details jsonb, created_at timestamptz);
+		CREATE TABLE ai_audio_segments(id bigint PRIMARY KEY, ai_audio_job_id bigint);
+		CREATE TABLE ai_audio_analyses(ai_audio_segment_id bigint PRIMARY KEY,
+			transcription_state text, transcription text, summary_state text, summary jsonb,
+			id bigint GENERATED ALWAYS AS (ai_audio_segment_id) STORED, error_code text,
+			updated_at timestamptz DEFAULT now(), lease_expires_at timestamptz);
+		CREATE TABLE ai_audio_analysis_usages(ai_audio_analysis_id bigint, operation text, state text, updated_at timestamptz DEFAULT now());
+		INSERT INTO ai_audio_jobs VALUES
+			(1,'completed',1,7,17,31,'{"collection_pipeline":"two_stage"}'),
+			(2,'completed',2,7,17,32,'{"collection_pipeline":"two_stage"}'),
+			(3,'completed',3,7,18,33,'{"collection_pipeline":"two_stage"}'),
+			(4,'completed',4,8,17,34,'{"collection_pipeline":"two_stage"}'),
+			(5,'completed',5,7,17,35,'{"collection_pipeline":"two_stage"}');
+		INSERT INTO ai_audio_segments VALUES (1,1),(2,2),(3,3),(4,4),(5,5);
+		INSERT INTO ai_audio_analyses VALUES
+			(1,'succeeded','一','queued',NULL),(2,'succeeded','二','queued',NULL),(3,'succeeded','三','queued',NULL),
+			(4,'succeeded','四','queued',NULL),(5,'running',NULL,'idle',NULL);
+	`)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	execute(`SELECT enqueue_ai_audio_collection_review(id) FROM ai_audio_jobs`)
+	lead, err := store.Claim(ctx)
+	if err != nil || lead == nil || lead.ID != 1 {
+		t.Fatalf("lead %+v %v", lead, err)
+	}
+	// Job 3 is another member, job 4 another organization, job 5 not ready.
+	companions, err := store.ClaimCompanions(ctx, *lead, 4)
+	if err != nil || len(companions) != 1 || companions[0].ID != 2 || len(companions[0].Token) != 64 || companions[0].Token == lead.Token {
+		t.Fatalf("companions %+v %v", companions, err)
+	}
+	var state string
+	if err := pool.QueryRow(ctx, `SELECT state FROM ai_audio_collection_reviews WHERE audio_job_id=2`).Scan(&state); err != nil || state != "running" {
+		t.Fatalf("companion not leased: %s %v", state, err)
+	}
+	if more, err := store.ClaimCompanions(ctx, *lead, 4); err != nil || len(more) != 0 {
+		t.Fatalf("a leased review was claimed twice: %+v %v", more, err)
+	}
+}

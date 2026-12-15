@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -98,6 +100,7 @@ type Job struct {
 
 type Store interface {
 	Claim(context.Context) (*Job, error)
+	ClaimCompanions(context.Context, Job, int) ([]Job, error)
 	RenewLease(context.Context, Job) error
 	Checkpoint(context.Context, Job, Input, Result) error
 	SaveProgress(context.Context, Job, Input, Progress, string, string, int) error
@@ -114,10 +117,26 @@ type Provider interface {
 	ReviewCollection(context.Context, Input) (Result, error)
 }
 
+// SyntaxDocument is one source recording in a shared syntax request.
+type SyntaxDocument struct {
+	Source string `json:"source_filename"`
+	Folder string `json:"folder_name"`
+	Items  []Item `json:"items"`
+}
+
+// DocumentProvider corrects the syntax of several independent recordings in
+// one request. Each document is reviewed on its own.
+type DocumentProvider interface {
+	ReviewSyntaxDocuments(context.Context, []SyntaxDocument) (Result, error)
+}
+
 type Worker struct {
 	Store Store
 	Files Files
 	AI    Provider
+	// SyntaxDocuments is how many reviews of one member may share a syntax
+	// request (1 keeps each review on its own requests).
+	SyntaxDocuments int
 }
 
 func (w Worker) RunOne(ctx context.Context) (bool, error) {
@@ -125,12 +144,52 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	if err != nil || job == nil {
 		return false, err
 	}
+	jobs := []*Job{job}
+	if _, ok := w.AI.(DocumentProvider); ok && w.SyntaxDocuments > 1 && job.TwoStage && len(job.Plan) == 0 && len(job.Progress) == 0 {
+		more, err := w.Store.ClaimCompanions(ctx, *job, w.SyntaxDocuments-1)
+		if err != nil {
+			slog.Warn("collection review companions could not be claimed", "audio_job_id", job.ID)
+		}
+		for i := range more {
+			jobs = append(jobs, &more[i])
+		}
+	}
+	if len(jobs) == 1 {
+		return true, w.run(ctx, job)
+	}
+	if waitErr := w.syntaxTogether(ctx, jobs); waitErr != nil {
+		// The shared request waits for a quota: every review waits with it.
+		var errs []error
+		for _, job := range jobs {
+			finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			errs = append(errs, w.Store.Finish(finish, *job, "review_provider_failed", waitErr))
+			cancel()
+		}
+		return true, errors.Join(errs...)
+	}
+	// Naming stays one request per review; the reviews run side by side.
+	errs := make([]error, len(jobs))
+	var wg sync.WaitGroup
+	for i, job := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = w.run(ctx, job)
+		}()
+	}
+	wg.Wait()
+	return true, errors.Join(errs...)
+}
+
+// run reviews one claimed job to the end.
+func (w Worker) run(ctx context.Context, job *Job) error {
+	var err error
 	tracked := &trackedProvider{provider: w.AI, store: w.Store, job: job}
 	w.AI = tracked
-	fail := func(code string, cause error) (bool, error) {
+	fail := func(code string, cause error) error {
 		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		return true, errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
+		return errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
 	}
 	var input Input
 	var result Result
@@ -167,7 +226,7 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		}
 		return fail("review_apply_failed", err)
 	}
-	return true, w.Store.Finish(ctx, *job, "", nil)
+	return w.Store.Finish(ctx, *job, "", nil)
 }
 
 type trackedProvider struct {
