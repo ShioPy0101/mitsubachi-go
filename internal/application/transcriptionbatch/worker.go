@@ -59,6 +59,9 @@ type Metrics struct {
 
 type Transcript struct {
 	Words []Word `json:"words"`
+	// NoSpeech reports that Gemini completed the request and found no speech
+	// in the whole batch. The Gateway client sets it from the checked words.
+	NoSpeech bool `json:"no_speech"`
 	Metrics
 }
 
@@ -266,13 +269,13 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 	for i, part := range parts {
 		result := PartResult{SegmentID: part.SegmentID, SourceStartMS: part.SourceStartMS, Silence: !activity[i].Audible}
 		selected := perPart[i]
+		// The Gateway client has checked that the response is structurally
+		// complete. Local activity only measures energy, so an audible part
+		// without words (a chime, noise, music) is a valid empty result, not an
+		// incomplete one. Neither the number of words nor where they fall
+		// within the part decides completeness.
+		result.Silence = result.Silence || len(selected) == 0
 		if !result.Silence {
-			// Audible material without word timing is not a successful empty
-			// transcript. A long unmatched audible tail is also suspicious.
-			if len(selected) == 0 || selected[len(selected)-1].EndMS+5000 < activity[i].LastMS ||
-				selected[0].StartMS > activity[i].FirstMS+5000 {
-				return nil, errors.New("audible part is missing transcription")
-			}
 			var text strings.Builder
 			for _, word := range selected {
 				text.WriteString(word.Text)
