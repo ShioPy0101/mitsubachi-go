@@ -111,6 +111,12 @@ type Gateway interface {
 	TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error)
 }
 
+// QuotaChecker is implemented by Gateways that report whether a batch of a
+// given length would be admitted now, without using quota.
+type QuotaChecker interface {
+	CheckBatchQuota(context.Context, int64) error
+}
+
 type Worker struct {
 	Queue   Queue
 	Media   Media
@@ -163,6 +169,13 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	if err := validateJob(job); err != nil {
 		return Result{}, Failure{Reason: "invalid_batch"}, err
 	}
+	// Ask before rendering and uploading the audio. A batch that has to wait
+	// goes back to the queue with its recovery time, and other jobs run.
+	if checker, ok := w.Gateway.(QuotaChecker); ok {
+		if err := checker.CheckBatchQuota(ctx, job.DurationMS); err != nil {
+			return Result{}, gatewayFailure(err, job.Attempt), err
+		}
+	}
 	audio, activity, err := w.Media.RenderTranscriptionBatch(ctx, job.Parts)
 	if err != nil {
 		// Decoding the same stored sources fails the same way again. Only an
@@ -208,13 +221,11 @@ func validateJob(job Job) error {
 	return nil
 }
 
-// Failure classes. Ruby follows the decision and only stores the schedule:
-//   - quota: a limit rejected the request before inference; wait until the
-//     limit resets without using an attempt.
-//   - transient: no usable answer arrived (transport, timeout, 5xx, provider
-//     429); retry after a delay, bounded by MaximumAttempts.
-//   - permanent: anything else, including every case in which Gemini answered
-//     with HTTP 2xx. The same input would fail the same way, so stop at once.
+// gatewayFailure applies the shared classes (audioanalysis.QuotaWait,
+// Transient) to a batch. Ruby follows the decision and only stores the
+// schedule. A quota wait does not use an attempt; a transient failure retries
+// after a capped exponential backoff, bounded by MaximumAttempts; anything
+// else, including every case in which Gemini answered HTTP 2xx, stops at once.
 func gatewayFailure(err error, attempt int) Failure {
 	fail := Failure{Reason: "connection_failed", Retryable: true, RetryAt: backoff(attempt)}
 	var rejection *audioanalysis.GatewayError
@@ -233,25 +244,24 @@ func gatewayFailure(err error, attempt int) Failure {
 	if fromGemini {
 		fail.RequestCount = 1
 	}
+	if retryAt, ok := audioanalysis.QuotaWait(err, time.Now()); ok {
+		fail.Quota, fail.RetryAt = true, &retryAt
+		return fail
+	}
 	switch {
-	case fail.Reason == "gateway_batch_above_quota":
-		// Rejected before inference. Ruby repacks once to the reported size.
+	case fail.Reason == "gateway_batch_above_quota" || fail.Reason == "quota_request_too_large":
+		// Rejected before inference. Ruby repacks once to the reported size;
+		// without a size that fits, the batch fails instead of waiting forever.
 		fail.Retryable = false
 		fail.MaximumAudioMS = rejection.MaximumAudioMS
-	case !fromGemini && status == 429:
-		fail.Quota = true
-		next := time.Now().UTC().Add(time.Minute)
-		fail.RetryAt = &next
 	case fromGemini && provider >= 200 && provider < 300:
 		fail.Retryable = false
-	case fromGemini:
-		// Provider status 0 means Gemini never answered (timeout, network).
-		fail.Retryable = provider == 0 || provider == 408 || provider == 429 || provider >= 500
 	default:
-		fail.Retryable = status == 0 || status == 408 || status >= 500
+		fail.Retryable = audioanalysis.Transient(err)
 	}
+	// A provider 429 without quota details may still say when to come back.
 	if fail.Retryable && rejection.RetryAt.After(*fail.RetryAt) {
-		next := rejection.RetryAt
+		next := rejection.RetryAt.UTC()
 		fail.RetryAt = &next
 	}
 	return fail
@@ -274,7 +284,7 @@ func permitFailure(err error, attempt int) Failure {
 }
 
 func backoff(attempt int) *time.Time {
-	next := time.Now().UTC().Add(time.Duration(15*max(1, min(attempt, 4))) * time.Second)
+	next := time.Now().UTC().Add(audioanalysis.Backoff(attempt))
 	return &next
 }
 

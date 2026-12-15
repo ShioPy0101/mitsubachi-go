@@ -18,6 +18,10 @@ func (c *Client) CollectionInput(ctx context.Context, job collectionreview.Job) 
 	path := fmt.Sprintf("http://ruby/internal/ai/v1/collections/%d/input", job.ID)
 	response, err := c.postJob(ctx, path, job.Token, nil, "", 0)
 	if err != nil {
+		var responseError jobHTTPError
+		if !errors.As(err, &responseError) || responseError.status >= http.StatusInternalServerError {
+			err = fmt.Errorf("%w: %w", collectionreview.ErrSourceUnavailable, err)
+		}
 		return reply.Data, err
 	}
 	defer response.Body.Close()
