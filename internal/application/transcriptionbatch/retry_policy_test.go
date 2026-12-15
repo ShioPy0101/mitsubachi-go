@@ -115,10 +115,12 @@ func TestUndecodableSourcesFailWithoutCallingGemini(t *testing.T) {
 }
 
 func TestIncompleteTimelineIsNotSentAgain(t *testing.T) {
+	// A structurally broken answer (words out of order) after Gemini completed
+	// the request: sending the same audio again does not repair it.
 	queue := &fakeQueue{jobs: []Job{{ID: 2, DurationMS: 10_000, Attempt: 1, Parts: []Part{{SegmentID: 1, EndMS: 10_000, SourceEndMS: 10_000}}}}}
-	// An audible part without words and without a no-speech confirmation.
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
-		return Transcript{Metrics: Metrics{RequestCount: 1}}, nil
+		return Transcript{Words: []Word{{StartMS: 500, EndMS: 600, Text: "後"}, {StartMS: 100, EndMS: 200, Text: "前"}},
+			Metrics: Metrics{RequestCount: 1}}, nil
 	})}
 	if _, err := w.RunOne(context.Background()); err != nil {
 		t.Fatal(err)
@@ -126,5 +128,18 @@ func TestIncompleteTimelineIsNotSentAgain(t *testing.T) {
 	if len(queue.failed) != 1 || queue.failed[0].Reason != "incomplete_transcription" ||
 		queue.failed[0].Retryable || queue.failed[0].RetryAt != nil {
 		t.Fatalf("incomplete timeline should end the batch: %+v", queue.failed)
+	}
+}
+
+func TestAnUnreadableSuccessfulGatewayResponseIsNotSentAgain(t *testing.T) {
+	queue := &fakeQueue{jobs: []Job{{ID: 3, DurationMS: 10_000, Attempt: 1, Parts: []Part{{SegmentID: 1, EndMS: 10_000, SourceEndMS: 10_000}}}}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
+		return Transcript{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response", GatewayStatus: 200}}
+	})}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(queue.failed) != 1 || queue.failed[0].Reason != "invalid_response" || queue.failed[0].Retryable {
+		t.Fatalf("a contract violation after HTTP 2xx should end the batch: %+v", queue.failed)
 	}
 }
