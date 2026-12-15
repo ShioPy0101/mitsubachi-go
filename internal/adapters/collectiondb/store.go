@@ -312,6 +312,11 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 			} else if errors.As(cause, &upstream) && audioanalysis.Transient(cause) {
 				schedule = "transient"
 			}
+		} else if retryAt, ok := audioanalysis.QuotaWait(cause, time.Now()); ok && code == "review_source_unavailable" {
+			// The organization's allocation is used up until retryAt (Ruby
+			// answered the input with a recovery time): wait like a quota.
+			failure = audioanalysis.AllocationFailure(retryAt)
+			schedule, quotaDelay = "quota", max(1, int(math.Ceil(time.Until(retryAt).Seconds())))
 		} else if code == "review_source_unavailable" && errors.Is(cause, collectionreview.ErrSourceUnavailable) {
 			// The application could not be reached: read the input again later.
 			schedule = "transient"

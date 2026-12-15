@@ -62,3 +62,14 @@ func TestOnlyFailuresWithoutAUsableAnswerAreTransient(t *testing.T) {
 		}
 	}
 }
+
+func TestAllocationWaitWaitsUntilTheAllocationRecovers(t *testing.T) {
+	now := time.Now()
+	month := now.Add(20 * 24 * time.Hour)
+	if got, ok := QuotaWait(&AllocationWait{RetryAt: month}, now); !ok || !got.Equal(month.UTC()) {
+		t.Fatalf("a monthly allocation wait must not be cut to a day: %v %t", got, ok)
+	}
+	if got := AllocationFailure(month); !got.QuotaWait || got.Source != "mitsubachi" || got.Code != "analysis_limit" {
+		t.Fatalf("unexpected failure %+v", got)
+	}
+}

@@ -27,8 +27,35 @@ const maximumQuotaWait = 26 * time.Hour
 // ledger refused without a recovery time.
 const fallbackQuotaWait = time.Minute
 
+// maximumAllocationWait bounds the wait for the organization's own
+// allocation, which recovers at the next day or month (UTC).
+const maximumAllocationWait = 32 * 24 * time.Hour
+
+// AllocationWait reports that the organization's AI allocation in Ruby is
+// used up until RetryAt. Ruby owns the allocation; the work waits like a
+// provider quota wait, without using an attempt.
+type AllocationWait struct{ RetryAt time.Time }
+
+func (e *AllocationWait) Error() string { return "organization AI allocation used up" }
+
+// AllocationFailure is the failure reported for an allocation wait.
+func AllocationFailure(retryAt time.Time) Failure {
+	return Failure{Source: "mitsubachi", Code: "analysis_limit", QuotaWait: true, RetryAt: &retryAt}
+}
+
 // QuotaWait reports whether err is a quota wait and when to try again.
 func QuotaWait(err error, now time.Time) (time.Time, bool) {
+	var allocation *AllocationWait
+	if errors.As(err, &allocation) {
+		retryAt := allocation.RetryAt
+		if !retryAt.After(now) {
+			retryAt = now.Add(fallbackQuotaWait)
+		}
+		if limit := now.Add(maximumAllocationWait); retryAt.After(limit) {
+			retryAt = limit
+		}
+		return retryAt.UTC(), true
+	}
 	var rejection *GatewayError
 	if !errors.As(err, &rejection) {
 		return time.Time{}, false

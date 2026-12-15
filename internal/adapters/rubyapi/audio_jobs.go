@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
@@ -136,6 +138,19 @@ func (c *Client) postJob(ctx context.Context, url, token string, body io.Reader,
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// The organization's allocation is used up. With retry_at it recovers
+		// then and the work waits; without it, it never will.
+		var body struct {
+			RetryAt time.Time `json:"retry_at"`
+		}
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&body)
+		resp.Body.Close()
+		if decodeErr == nil && !body.RetryAt.IsZero() {
+			return nil, &audioanalysis.AllocationWait{RetryAt: body.RetryAt}
+		}
+		return nil, jobHTTPError{status: resp.StatusCode}
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()

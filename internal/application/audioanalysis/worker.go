@@ -163,10 +163,14 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		}
 	}
 	var gatewayError *GatewayError
+	var allocation *AllocationWait
 	if errors.As(runErr, &gatewayError) {
 		// A quota wait carries its recovery time. Ruby keeps the analysis
 		// queued until then instead of failing it.
 		failure = Classify(gatewayError.Failure, runErr, time.Now())
+	} else if errors.As(runErr, &allocation) {
+		retryAt, _ := QuotaWait(runErr, time.Now())
+		failure = AllocationFailure(retryAt)
 	}
 	if runErr == nil {
 		slog.Info("audio analysis completed", "analysis_id", job.ID, "operation", job.Operation,
