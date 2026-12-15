@@ -30,6 +30,21 @@ type Store struct {
 	*pgxpool.Pool
 }
 
+// PoolConfig parses the shared Rails database URL for the worker.
+//
+// The tables use timestamp without time zone, and Rails writes them in UTC.
+// SQL here calls now() and compares it with Rails-written columns, so the
+// session must use UTC too, whatever the server's default TimeZone is.
+// Otherwise a server in Asia/Tokyo shifts every comparison by nine hours.
+func PoolConfig(databaseURL string) (*pgxpool.Config, error) {
+	config, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	config.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	return config, nil
+}
+
 func (s Store) Migrate(ctx context.Context) error {
 	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(511090271949834914)`); err != nil {
