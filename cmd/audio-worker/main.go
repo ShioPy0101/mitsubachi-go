@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -106,24 +107,29 @@ func main() {
 	}
 	if inferenceGateway != nil {
 		batch := transcriptionbatch.Worker{Queue: registry, Gateway: inferenceGateway, Media: media}
-		done := make(chan struct{})
-		defer func() { cancel(); <-done }()
-		go func() {
-			defer close(done)
-			for ctx.Err() == nil {
-				claimed, err := batch.RunOne(ctx)
-				if err != nil {
-					log.Printf("audio transcription batch operation failed (claimed=%t)", claimed)
+		// Workers bound how many requests run at once. They do not bound how
+		// many requests a minute use: the Gateway admits each request against
+		// the provider quota, atomically, so workers never spend the same quota.
+		for range transcriptionWorkers() {
+			done := make(chan struct{})
+			defer func() { cancel(); <-done }()
+			go func() {
+				defer close(done)
+				for ctx.Err() == nil {
+					claimed, err := batch.RunOne(ctx)
+					if err != nil {
+						log.Printf("audio transcription batch operation failed (claimed=%t)", claimed)
+					}
+					if claimed && err == nil {
+						continue
+					}
+					select {
+					case <-ctx.Done():
+					case <-time.After(2 * time.Second):
+					}
 				}
-				if claimed && err == nil {
-					continue
-				}
-				select {
-				case <-ctx.Done():
-				case <-time.After(2 * time.Second):
-				}
-			}
-		}()
+			}()
+		}
 	}
 
 	for ctx.Err() == nil {
@@ -148,6 +154,21 @@ func main() {
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+// transcriptionWorkers reads MITSUBACHI_AI_TRANSCRIPTION_WORKERS (1-8).
+func transcriptionWorkers() int {
+	const fallback = 2
+	value := os.Getenv("MITSUBACHI_AI_TRANSCRIPTION_WORKERS")
+	if value == "" {
+		return fallback
+	}
+	workers, err := strconv.Atoi(value)
+	if err != nil || workers < 1 || workers > 8 {
+		log.Printf("MITSUBACHI_AI_TRANSCRIPTION_WORKERS must be 1-8; using %d", fallback)
+		return fallback
+	}
+	return workers
 }
 
 func migrateCollectionStore(ctx context.Context, databaseURL string) *pgxpool.Pool {

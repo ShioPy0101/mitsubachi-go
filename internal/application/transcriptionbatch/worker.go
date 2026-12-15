@@ -53,7 +53,11 @@ type Word struct {
 }
 
 type Metrics struct {
-	GatewayRequestID     string `json:"gateway_request_id,omitempty"`
+	GatewayRequestID string `json:"gateway_request_id,omitempty"`
+	// DispatchID names the provider request that carried this batch together
+	// with DispatchSize batches. Usage and request counts sit on one of them.
+	DispatchID           string `json:"dispatch_id,omitempty"`
+	DispatchSize         int    `json:"dispatch_size,omitempty"`
 	EstimatedInputTokens *int   `json:"estimated_input_tokens,omitempty"`
 	InputTokens          *int   `json:"input_tokens,omitempty"`
 	OutputTokens         *int   `json:"output_tokens,omitempty"`
@@ -96,8 +100,15 @@ type Failure struct {
 	Metrics
 }
 
+// Dispatch is a group of batches leased together. Ruby only groups batches
+// of one organization member, and each keeps its own lease and outcome.
+type Dispatch struct {
+	ID      string `json:"dispatch_id"`
+	Batches []Job  `json:"batches"`
+}
+
 type Queue interface {
-	ClaimBatch(context.Context) (*Job, error)
+	ClaimDispatch(context.Context) (*Dispatch, error)
 	PermitBatch(context.Context, Job) error
 	CompleteBatch(context.Context, Job, Result) error
 	FailBatch(context.Context, Job, Failure) error
@@ -128,41 +139,52 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	claim, stop := context.WithTimeout(ctx, 5*time.Second)
-	job, err := w.Queue.ClaimBatch(claim)
+	dispatch, err := w.Queue.ClaimDispatch(claim)
 	stop()
-	if job == nil || err != nil {
+	if dispatch == nil || len(dispatch.Batches) == 0 || err != nil {
 		return false, err
 	}
+	return true, w.runDispatch(ctx, *dispatch)
+}
+
+// runAlone sends one batch in its own provider request and reports it.
+func (w Worker) runAlone(ctx context.Context, job Job) error {
 	started := time.Now()
 	work, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	result, failure, runErr := w.process(work, *job)
+	result, failure, runErr := w.process(work, job)
+	return w.report(ctx, job, result, failure, runErr, started)
+}
+
+// report stores the outcome of one batch. Ruby owns the next execution time.
+func (w Worker) report(ctx context.Context, job Job, result Result, failure Failure, runErr error, started time.Time) error {
 	if runErr == nil {
 		result.ElapsedMS = time.Since(started).Milliseconds()
 		save, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		err := w.Queue.CompleteBatch(save, *job, result)
+		err := w.Queue.CompleteBatch(save, job, result)
 		cancelSave()
 		if err != nil {
 			// A transport timeout does not tell us whether the database
 			// committed. Retrying the same completion does not rerun inference.
 			retry, stopRetry := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer stopRetry()
-			return true, w.Queue.CompleteBatch(retry, *job, result)
+			return w.Queue.CompleteBatch(retry, job, result)
 		}
-		return true, nil
+		return nil
 	}
 	failure = schedule(failure, job.Attempt)
 	failure.ElapsedMS = time.Since(started).Milliseconds()
 	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFinish()
-	if err := w.Queue.FailBatch(finish, *job, failure); err != nil {
-		return true, errors.Join(runErr, err)
+	if err := w.Queue.FailBatch(finish, job, failure); err != nil {
+		return errors.Join(runErr, err)
 	}
 	slog.Info("audio batch deferred or failed", "organization_id", job.OrganizationID,
 		"audio_job_id", job.JobID, "batch_id", job.ID, "provider", "gemini_transcribe",
-		"reason", failure.Reason, "quota_wait", failure.Quota, "retry_scheduled", failure.RetryAt != nil)
+		"dispatch_id", failure.DispatchID, "reason", failure.Reason, "quota_wait", failure.Quota,
+		"retry_scheduled", failure.RetryAt != nil)
 	// The database owns the next execution time. Yield the worker to other jobs.
-	return true, nil
+	return nil
 }
 
 func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {

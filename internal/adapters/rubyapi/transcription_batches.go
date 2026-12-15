@@ -12,16 +12,18 @@ import (
 
 const transcriptionBatches = "http://ruby/internal/ai/v1/transcription_batches/"
 
-func (c *Client) ClaimBatch(ctx context.Context) (*transcriptionbatch.Job, error) {
-	response, err := c.postJob(ctx, transcriptionBatches+"claim", "", nil, "", 0)
+// ClaimDispatch leases the next batch together with the ready batches of the
+// same organization member that fit in one provider request.
+func (c *Client) ClaimDispatch(ctx context.Context) (*transcriptionbatch.Dispatch, error) {
+	response, err := c.postJob(ctx, transcriptionBatches+"claim_group", "", nil, "", 0)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
 	var body struct {
-		Data *transcriptionbatch.Job `json:"data"`
+		Data *transcriptionbatch.Dispatch `json:"data"`
 	}
-	err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&body)
+	err = json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(&body)
 	return body.Data, err
 }
 

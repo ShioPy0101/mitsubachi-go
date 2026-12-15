@@ -90,27 +90,45 @@ func TestDistributeRejectsStructurallyInvalidWords(t *testing.T) {
 
 type fakeQueue struct {
 	jobs     []Job
+	groups   [][]Job
 	failed   []Failure
 	finished []int64
 	result   Result
+	// Per batch, for dispatches of several batches.
+	results    map[int64]Result
+	failures   map[int64]Failure
+	permitErrs map[int64]error
 }
 
-func (q *fakeQueue) ClaimBatch(context.Context) (*Job, error) {
+func (q *fakeQueue) ClaimDispatch(context.Context) (*Dispatch, error) {
+	if len(q.groups) > 0 {
+		group := q.groups[0]
+		q.groups = q.groups[1:]
+		return &Dispatch{ID: "6f1c2b0e-8a3d-4c55-9a8e-2b7f3d1e0c4a", Batches: group}, nil
+	}
 	if len(q.jobs) == 0 {
 		return nil, nil
 	}
 	job := q.jobs[0]
 	q.jobs = q.jobs[1:]
-	return &job, nil
+	return &Dispatch{Batches: []Job{job}}, nil
 }
-func (*fakeQueue) PermitBatch(context.Context, Job) error { return nil }
+func (q *fakeQueue) PermitBatch(_ context.Context, job Job) error { return q.permitErrs[job.ID] }
 func (q *fakeQueue) CompleteBatch(_ context.Context, job Job, result Result) error {
 	q.result = result
 	q.finished = append(q.finished, job.ID)
+	if q.results == nil {
+		q.results = map[int64]Result{}
+	}
+	q.results[job.ID] = result
 	return nil
 }
-func (q *fakeQueue) FailBatch(_ context.Context, _ Job, result Failure) error {
+func (q *fakeQueue) FailBatch(_ context.Context, job Job, result Failure) error {
 	q.failed = append(q.failed, result)
+	if q.failures == nil {
+		q.failures = map[int64]Failure{}
+	}
+	q.failures[job.ID] = result
 	return nil
 }
 
