@@ -137,7 +137,7 @@ func TestDispatchSendsTheOtherBatchesAloneWhenOneSourceCannotBeDecoded(t *testin
 }
 
 func TestDispatchNeverSendsAudioOfABatchThatIsNoLongerPermitted(t *testing.T) {
-	queue := &fakeQueue{groups: [][]Job{groupOf()}, permitErrs: map[int64]error{2: permitError{permanent: true}}}
+	queue := &fakeQueue{groups: [][]Job{groupOf()}, permits: map[int64]string{2: "rejected"}}
 	media := &selectiveMedia{}
 	gateway := &recordingGateway{}
 	w := Worker{Queue: queue, Media: media, Gateway: gateway}
@@ -151,8 +151,8 @@ func TestDispatchNeverSendsAudioOfABatchThatIsNoLongerPermitted(t *testing.T) {
 			}
 		}
 	}
-	if !reflect.DeepEqual(queue.finished, []int64{1}) || queue.failures[2].Reason != "analysis_permit_failed" ||
-		queue.failures[2].Retryable {
+	// Ruby finished the refused batch while answering; nothing is reported for it.
+	if !reflect.DeepEqual(queue.finished, []int64{1}) || len(queue.failures) != 0 {
 		t.Fatalf("unexpected outcome: finished=%v failed=%+v", queue.finished, queue.failures)
 	}
 }

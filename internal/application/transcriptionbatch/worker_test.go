@@ -93,43 +93,86 @@ type fakeQueue struct {
 	groups   [][]Job
 	failed   []Failure
 	finished []int64
+	released []int64
 	result   Result
 	// Per batch, for dispatches of several batches.
 	results    map[int64]Result
 	failures   map[int64]Failure
-	permitErrs map[int64]error
+	permits    map[int64]string
+	permitErr  error
+	leaseCalls int
+	leases     []Lease
 }
 
-func (q *fakeQueue) ClaimDispatch(context.Context) (*Dispatch, error) {
+func (q *fakeQueue) LeaseBatches(_ context.Context, lease Lease) ([]Job, error) {
+	q.leaseCalls++
+	q.leases = append(q.leases, lease)
 	if len(q.groups) > 0 {
 		group := q.groups[0]
 		q.groups = q.groups[1:]
-		return &Dispatch{ID: "6f1c2b0e-8a3d-4c55-9a8e-2b7f3d1e0c4a", Batches: group}, nil
+		return group, nil
 	}
 	if len(q.jobs) == 0 {
 		return nil, nil
 	}
 	job := q.jobs[0]
 	q.jobs = q.jobs[1:]
-	return &Dispatch{Batches: []Job{job}}, nil
+	return []Job{job}, nil
 }
-func (q *fakeQueue) PermitBatch(_ context.Context, job Job) error { return q.permitErrs[job.ID] }
-func (q *fakeQueue) CompleteBatch(_ context.Context, job Job, result Result) error {
-	q.result = result
-	q.finished = append(q.finished, job.ID)
-	if q.results == nil {
-		q.results = map[int64]Result{}
+
+func (q *fakeQueue) PermitBatches(_ context.Context, jobs []Job) ([]Permit, error) {
+	if q.permitErr != nil {
+		return nil, q.permitErr
 	}
-	q.results[job.ID] = result
+	answers := make([]Permit, len(jobs))
+	for i, job := range jobs {
+		status := q.permits[job.ID]
+		if status == "" {
+			status = "permitted"
+		}
+		answers[i] = Permit{ID: job.ID, Status: status}
+	}
+	return answers, nil
+}
+
+func (q *fakeQueue) ReportBatches(_ context.Context, reports []Report) error {
+	for _, report := range reports {
+		switch report.Outcome {
+		case "completed":
+			result := report.Payload.(Result)
+			q.result = result
+			q.finished = append(q.finished, report.ID)
+			if q.results == nil {
+				q.results = map[int64]Result{}
+			}
+			q.results[report.ID] = result
+		case "failed":
+			failure := report.Payload.(Failure)
+			q.failed = append(q.failed, failure)
+			if q.failures == nil {
+				q.failures = map[int64]Failure{}
+			}
+			q.failures[report.ID] = failure
+		case "released":
+			q.released = append(q.released, report.ID)
+		}
+	}
 	return nil
 }
-func (q *fakeQueue) FailBatch(_ context.Context, job Job, result Failure) error {
-	q.failed = append(q.failed, result)
-	if q.failures == nil {
-		q.failures = map[int64]Failure{}
+
+// RunOne leases the next ready group and sends it, as one scheduler turn
+// with an elapsed window would.
+func (w Worker) RunOne(ctx context.Context) (bool, error) {
+	jobs, err := w.Queue.LeaseBatches(ctx, Lease{Limit: maxLease, PerOwner: maxLease, Order: "fair"})
+	if err != nil || len(jobs) == 0 {
+		return false, err
 	}
-	q.failures[job.ID] = result
-	return nil
+	id := ""
+	if len(jobs) > 1 {
+		id = "6f1c2b0e-8a3d-4c55-9a8e-2b7f3d1e0c4a"
+	}
+	_, err = w.runDispatch(ctx, Dispatch{ID: id, Batches: jobs})
+	return true, err
 }
 
 type fakeMedia struct{}

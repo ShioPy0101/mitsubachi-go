@@ -106,30 +106,24 @@ func main() {
 		}
 	}
 	if inferenceGateway != nil {
-		batch := transcriptionbatch.Worker{Queue: registry, Gateway: inferenceGateway, Media: media}
-		// Workers bound how many requests run at once. They do not bound how
-		// many requests a minute use: the Gateway admits each request against
-		// the provider quota, atomically, so workers never spend the same quota.
-		for range transcriptionWorkers() {
-			done := make(chan struct{})
-			defer func() { cancel(); <-done }()
-			go func() {
-				defer close(done)
-				for ctx.Err() == nil {
-					claimed, err := batch.RunOne(ctx)
-					if err != nil {
-						log.Printf("audio transcription batch operation failed (claimed=%t)", claimed)
-					}
-					if claimed && err == nil {
-						continue
-					}
-					select {
-					case <-ctx.Done():
-					case <-time.After(2 * time.Second):
-					}
-				}
-			}()
+		// The scheduler leases ready batches in bulk, groups each member's
+		// batches into one request and runs them on a pool of workers. Workers
+		// bound how many requests run at once, not how many a minute use: the
+		// Gateway admits each request against the provider quota, atomically.
+		scheduler := transcriptionbatch.Scheduler{
+			Worker:     transcriptionbatch.Worker{Queue: registry, Gateway: inferenceGateway, Media: media},
+			Workers:    envInt("MITSUBACHI_AI_TRANSCRIPTION_WORKERS", 2, 1, 8),
+			Window:     time.Duration(envInt("MITSUBACHI_AI_DISPATCH_WINDOW_MS", 3000, 0, 60_000)) * time.Millisecond,
+			MaxBatches: envInt("MITSUBACHI_AI_DISPATCH_MAX_BATCHES", 20, 1, 100),
+			Policy:     dispatchPolicy(),
+			Idle:       2 * time.Second,
 		}
+		done := make(chan struct{})
+		defer func() { cancel(); <-done }()
+		go func() {
+			defer close(done)
+			scheduler.Run(ctx)
+		}()
 	}
 
 	for ctx.Err() == nil {
@@ -156,19 +150,32 @@ func main() {
 	}
 }
 
-// transcriptionWorkers reads MITSUBACHI_AI_TRANSCRIPTION_WORKERS (1-8).
-func transcriptionWorkers() int {
-	const fallback = 2
-	value := os.Getenv("MITSUBACHI_AI_TRANSCRIPTION_WORKERS")
+// envInt reads an integer setting within [low, high], or uses fallback.
+func envInt(name string, fallback, low, high int) int {
+	value := os.Getenv(name)
 	if value == "" {
 		return fallback
 	}
-	workers, err := strconv.Atoi(value)
-	if err != nil || workers < 1 || workers > 8 {
-		log.Printf("MITSUBACHI_AI_TRANSCRIPTION_WORKERS must be 1-8; using %d", fallback)
+	number, err := strconv.Atoi(value)
+	if err != nil || number < low || number > high {
+		log.Printf("%s must be %d-%d; using %d", name, low, high, fallback)
 		return fallback
 	}
-	return workers
+	return number
+}
+
+// dispatchPolicy reads MITSUBACHI_AI_DISPATCH_POLICY: fair (default) serves
+// the organization, then the member, served longest ago; fifo keeps arrival order.
+func dispatchPolicy() string {
+	switch policy := os.Getenv("MITSUBACHI_AI_DISPATCH_POLICY"); policy {
+	case "", "fair":
+		return "fair"
+	case "fifo":
+		return policy
+	default:
+		log.Printf("MITSUBACHI_AI_DISPATCH_POLICY must be fair or fifo; using fair")
+		return "fair"
+	}
 }
 
 func migrateCollectionStore(ctx context.Context, databaseURL string) *pgxpool.Pool {

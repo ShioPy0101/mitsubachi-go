@@ -14,7 +14,7 @@ import (
 const GroupPaddingMS = 250
 
 // runDispatch sends every batch of a dispatch in one provider request when it
-// can, and reports each batch on its own. Only the request is shared:
+// can, and saves every outcome in one call. Only the request is shared:
 // permission, retry decisions and stored results stay per batch.
 //
 // A failure that belongs to one batch (its sources no longer decode, or the
@@ -22,47 +22,52 @@ const GroupPaddingMS = 250
 // group is broken up and each batch runs alone. A failure that would recur
 // for any request of the group (quota wait, transient outage) is applied to
 // every batch, so they come back at the same time and can be grouped again.
-func (w Worker) runDispatch(ctx context.Context, dispatch Dispatch) error {
-	started := time.Now()
-	var errs []error
+//
+// It returns when a provider quota recovers, if a quota wait was reported.
+func (w Worker) runDispatch(ctx context.Context, dispatch Dispatch) (time.Time, error) {
+	r := &reports{started: time.Now()}
+	outcome := w.send(ctx, dispatch, r)
+	err := w.save(ctx, r)
+	if len(dispatch.Batches) > 1 {
+		slog.Info("audio dispatch finished", "dispatch_id", dispatch.ID, "organization_id", dispatch.Batches[0].OrganizationID,
+			"batch_count", len(dispatch.Batches), "audio_ms", groupDuration(dispatch.Batches), "provider", "gemini_transcribe",
+			"outcome", outcome, "elapsed_ms", time.Since(r.started).Milliseconds())
+	}
+	return r.quotaUntil, err
+}
+
+func (w Worker) send(ctx context.Context, dispatch Dispatch, r *reports) string {
 	jobs := make([]Job, 0, len(dispatch.Batches))
 	for _, job := range dispatch.Batches {
 		if err := validateJob(job); err != nil {
-			errs = append(errs, w.report(ctx, job, Result{}, Failure{Reason: "invalid_batch"}, err, started))
+			r.add(job, Result{}, Failure{Reason: "invalid_batch"}, err)
 			continue
 		}
 		jobs = append(jobs, job)
 	}
 	switch len(jobs) {
 	case 0:
-		return errors.Join(errs...)
+		return "invalid"
 	case 1:
-		return errors.Join(append(errs, w.runAlone(ctx, jobs[0]))...)
+		w.runAlone(ctx, jobs[0], r)
+		return "alone"
 	}
 
 	work, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	outcome := "completed"
-	defer func() {
-		slog.Info("audio dispatch finished", "dispatch_id", dispatch.ID, "organization_id", jobs[0].OrganizationID,
-			"batch_count", len(jobs), "audio_ms", groupDuration(jobs), "provider", "gemini_transcribe",
-			"outcome", outcome, "elapsed_ms", time.Since(started).Milliseconds())
-	}()
-	alone := func(reason string, group []Job) error {
-		outcome = "split:" + reason
+	alone := func(reason string, group []Job) string {
 		for _, job := range group {
-			errs = append(errs, w.runAlone(ctx, job))
+			w.runAlone(ctx, job, r)
 		}
-		return errors.Join(errs...)
+		return "split:" + reason
 	}
-	failAll := func(group []Job, failure func(Job) Failure, cause error) error {
-		outcome = "failed:" + failure(group[0]).Reason
+	failAll := func(group []Job, failure func(Job) Failure, cause error) string {
 		for _, job := range group {
 			fail := failure(job)
 			fail.DispatchID, fail.DispatchSize = dispatch.ID, len(group)
-			errs = append(errs, w.report(ctx, job, Result{}, fail, cause, started))
+			r.add(job, Result{}, fail, cause)
 		}
-		return errors.Join(errs...)
+		return "failed:" + failure(group[0]).Reason
 	}
 
 	if groupDuration(jobs) >= MaximumMS {
@@ -78,34 +83,45 @@ func (w Worker) runDispatch(ctx context.Context, dispatch Dispatch) error {
 	}
 	// Permit before rendering: audio of a batch whose job was withdrawn or
 	// whose owner lost access must never reach the shared request.
-	permitted := jobs[:0:0]
-	for _, job := range jobs {
-		if err := w.Queue.PermitBatch(work, job); err != nil {
-			errs = append(errs, w.report(ctx, job, Result{}, permitFailure(err, job.Attempt), err, started))
-			continue
-		}
-		permitted = append(permitted, job)
-	}
-	switch len(permitted) {
+	jobs = w.permit(work, jobs, r)
+	switch len(jobs) {
 	case 0:
-		outcome = "not_permitted"
-		return errors.Join(errs...)
+		return "not_permitted"
 	case 1:
-		return errors.Join(append(errs, w.runAlone(ctx, permitted[0]))...)
+		// Already permitted: send it alone without asking again.
+		w.sendPermitted(ctx, dispatch, jobs, r)
+		return "alone"
 	}
-	jobs = permitted
+	return w.sendPermitted(ctx, dispatch, jobs, r)
+}
 
+// sendPermitted renders, sends and distributes batches Ruby has permitted.
+func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job, r *reports) string {
+	work, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	failAll := func(failure func(Job) Failure, cause error) string {
+		for _, job := range jobs {
+			fail := failure(job)
+			fail.DispatchID, fail.DispatchSize = dispatch.ID, len(jobs)
+			r.add(job, Result{}, fail, cause)
+		}
+		return "failed:" + failure(jobs[0]).Reason
+	}
 	parts, owners := combine(jobs)
 	duration := groupDuration(jobs)
 	audio, activity, err := w.Media.RenderTranscriptionBatch(work, parts)
 	if err != nil {
-		if ctx.Err() != nil || work.Err() != nil {
-			return failAll(jobs, func(job Job) Failure {
-				return Failure{Reason: "prepare_failed", Retryable: true, RetryAt: backoff(job.Attempt)}
+		if ctx.Err() != nil || work.Err() != nil || len(jobs) == 1 {
+			retryable := ctx.Err() != nil || work.Err() != nil
+			return failAll(func(job Job) Failure {
+				return Failure{Reason: "prepare_failed", Retryable: retryable, RetryAt: backoff(job.Attempt)}
 			}, err)
 		}
 		// Find the batch whose sources fail; the others still run.
-		return alone("prepare_failed", jobs)
+		for _, job := range jobs {
+			w.runAlone(ctx, job, r)
+		}
+		return "split:prepare_failed"
 	}
 	var transcript Transcript
 	for _, part := range activity {
@@ -115,16 +131,19 @@ func (w Worker) runDispatch(ctx context.Context, dispatch Dispatch) error {
 		}
 	}
 	if err != nil {
-		if splitOnRejection(err) {
-			return alone("above_quota", jobs)
+		if splitOnRejection(err) && len(jobs) > 1 {
+			for _, job := range jobs {
+				w.runAlone(ctx, job, r)
+			}
+			return "split:above_quota"
 		}
-		return failAll(jobs, func(job Job) Failure { return gatewayFailure(err, job.Attempt) }, err)
+		return failAll(func(job Job) Failure { return gatewayFailure(err, job.Attempt) }, err)
 	}
 	results, err := distribute(parts, activity, transcript.Words, duration)
 	if err != nil {
 		// Gemini completed the request. As for a single batch, the same audio
 		// is not sent again, whole or split.
-		return failAll(jobs, func(Job) Failure {
+		return failAll(func(Job) Failure {
 			return Failure{Reason: "incomplete_transcription", Metrics: transcript.Metrics}
 		}, err)
 	}
@@ -133,16 +152,19 @@ func (w Worker) runDispatch(ctx context.Context, dispatch Dispatch) error {
 		byJob[owners[i]] = append(byJob[owners[i]], result)
 	}
 	for i, job := range jobs {
-		metrics := Metrics{GatewayRequestID: transcript.GatewayRequestID, DispatchID: dispatch.ID, DispatchSize: len(jobs)}
+		metrics := Metrics{GatewayRequestID: transcript.GatewayRequestID}
+		if len(jobs) > 1 {
+			metrics.DispatchID, metrics.DispatchSize = dispatch.ID, len(jobs)
+		}
 		if i == 0 {
 			// One provider request: count it, and its token usage, once.
 			metrics.EstimatedInputTokens = transcript.EstimatedInputTokens
 			metrics.InputTokens, metrics.OutputTokens = transcript.InputTokens, transcript.OutputTokens
 			metrics.RequestCount = transcript.RequestCount
 		}
-		errs = append(errs, w.report(ctx, job, Result{Parts: byJob[i], Metrics: metrics}, Failure{}, nil, started))
+		r.add(job, Result{Parts: byJob[i], Metrics: metrics}, Failure{}, nil)
 	}
-	return errors.Join(errs...)
+	return "completed"
 }
 
 // combine lays the batches end to end on one timeline. owners maps each
