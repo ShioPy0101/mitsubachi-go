@@ -18,6 +18,7 @@ import (
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/transcriptionbatch"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -99,6 +100,28 @@ func main() {
 			}()
 		}
 	}
+	if inferenceGateway != nil {
+		batch := transcriptionbatch.Worker{Queue: registry, Gateway: inferenceGateway, Media: media}
+		done := make(chan struct{})
+		defer func() { cancel(); <-done }()
+		go func() {
+			defer close(done)
+			for ctx.Err() == nil {
+				claimed, err := batch.RunOne(ctx)
+				if err != nil {
+					log.Printf("audio transcription batch operation failed (claimed=%t)", claimed)
+				}
+				if claimed && err == nil {
+					continue
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+				}
+			}
+		}()
+	}
+
 	for ctx.Err() == nil {
 		claimed, err := worker.RunOne(ctx)
 		if err != nil {

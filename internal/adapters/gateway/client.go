@@ -19,12 +19,14 @@ import (
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/transcriptionbatch"
 )
 
 var requestIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
 var productionTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 const collectionPath = "/v1/collection-reviews"
+const batchPath = "/v1/batch-transcriptions"
 
 type Client struct {
 	DevkitRequestLimit func(context.Context) (int, error)
@@ -106,12 +108,43 @@ func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.In
 	return result, err
 }
 
+func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []transcriptionbatch.Part, activity []transcriptionbatch.Activity) (transcriptionbatch.Transcript, error) {
+	var result struct {
+		transcriptionbatch.Transcript
+		RequestID string `json:"request_id"`
+	}
+	var headers http.Header
+	if c.devkit {
+		// Only the loopback mock uses the hints to return synthetic words at
+		// the expected locations. Real inference never consumes these hints.
+		var positions []string
+		for i, part := range parts {
+			if activity[i].Audible {
+				positions = append(positions, strconv.FormatInt(part.StartMS+activity[i].FirstMS, 10)+":"+strconv.FormatInt(part.StartMS+activity[i].LastMS, 10))
+			}
+		}
+		headers = http.Header{"X-Devkit-Batch-Marks": []string{strings.Join(positions, ",")}}
+	}
+	err := c.requestWithHeaders(ctx, batchPath, "audio/mpeg", data, headers, &result)
+	if requestIDPattern.MatchString(result.RequestID) {
+		result.GatewayRequestID = result.RequestID
+	}
+	return result.Transcript, err
+}
+
 func (c *Client) request(ctx context.Context, path, mediaType string, body []byte, result any) error {
+	return c.requestWithHeaders(ctx, path, mediaType, body, nil, result)
+}
+
+func (c *Client) requestWithHeaders(ctx context.Context, path, mediaType string, body []byte, headers http.Header, result any) error {
 	url := *c.origin
 	url.Path = path
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url.String(), bytes.NewReader(body))
 	if err != nil {
 		return err
+	}
+	for name, values := range headers {
+		req.Header[name] = values
 	}
 	req.Header.Set("Content-Type", mediaType)
 	req.Header.Set("User-Agent", "Mitsubachi-Audio-Worker/1.0")
@@ -144,6 +177,8 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 	canHavePosts := path == collectionPath || path == "/v1/summaries"
 	if canHavePosts {
 		limit = 8 << 20
+	} else if path == batchPath {
+		limit = 4 << 20
 	}
 	if resp.StatusCode != http.StatusOK {
 		failure := audioanalysis.Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: resp.StatusCode}
@@ -155,6 +190,8 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 			FailureSource     string                       `json:"failure_source"`
 			FailureCode       string                       `json:"failure_code"`
 			ProviderStatus    int                          `json:"provider_status"`
+			ProviderRPCStatus string                       `json:"provider_rpc_status"`
+			MaximumAudioMS    int64                        `json:"maximum_audio_ms"`
 			RetryAfterSeconds int                          `json:"retry_after_seconds"`
 			ProviderPosts     []audioanalysis.ProviderPost `json:"provider_posts"`
 		}
@@ -185,6 +222,8 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 				failure.Code = wire.Error
 			case c.devkit && resp.StatusCode == http.StatusUnauthorized:
 				failure.Code = "gateway_authentication_failed"
+			case wire.Error == "batch_above_quota":
+				failure.Code = "gateway_batch_above_quota"
 			case wire.Error == "usage_limit" || wire.Error == "development_limit" ||
 				wire.Error == "meter_unavailable" || wire.Error == "inference_paused" || wire.Error == "development_settings_unavailable":
 				failure.Code = wire.Error
@@ -193,6 +232,9 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 				}
 			case wire.FailureSource == "gemini" || wire.FailureSource == "workers_ai":
 				failure.Source, failure.Code, failure.ProviderStatus = wire.FailureSource, wire.FailureCode, wire.ProviderStatus
+				if path == batchPath {
+					failure.ProviderRPCStatus = wire.ProviderRPCStatus
+				}
 				if wire.RetryAfterSeconds > 0 && wire.RetryAfterSeconds <= 301 {
 					failure.RetryAfterSeconds = wire.RetryAfterSeconds
 				}
@@ -205,7 +247,19 @@ func (c *Client) request(ctx context.Context, path, mediaType string, body []byt
 				failure.LimitRequested = 1
 			}
 		}
-		return &audioanalysis.GatewayError{Failure: failure}
+		var retryAt time.Time
+		if path == batchPath {
+			retryAt, _ = time.Parse(time.RFC3339Nano, resp.Header.Get("X-AI-Retry-At"))
+			if retryAt.IsZero() {
+				value := resp.Header.Get("Retry-After")
+				if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 && seconds <= 31*24*60*60 {
+					retryAt = time.Now().UTC().Add(time.Duration(seconds) * time.Second)
+				} else if date, err := http.ParseTime(value); err == nil {
+					retryAt = date
+				}
+			}
+		}
+		return &audioanalysis.GatewayError{Failure: failure, RetryAt: retryAt, MaximumAudioMS: wire.MaximumAudioMS}
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(result); err != nil {
 		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response"}}

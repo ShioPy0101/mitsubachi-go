@@ -112,6 +112,8 @@ func (c *Client) Complete(ctx context.Context, job audiojobs.Job, segments []aud
 
 type jobHTTPError struct{ status int }
 
+func (err jobHTTPError) QuotaExceeded() bool { return err.status == http.StatusTooManyRequests }
+
 func (err jobHTTPError) Error() string { return fmt.Sprintf("audio job API: HTTP %d", err.status) }
 
 func (c *Client) postJob(ctx context.Context, url, token string, body io.Reader, contentType string, length int64) (*http.Response, error) {
