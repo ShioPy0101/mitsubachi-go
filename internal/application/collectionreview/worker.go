@@ -126,11 +126,11 @@ type Document struct {
 	Folder       string        `json:"folder_name"`
 	FolderHint   *string       `json:"folder_hint,omitempty"`
 	Destinations []Destination `json:"destinations,omitempty"`
+	GroupContext []string      `json:"group_context,omitempty"`
 	Items        []Item        `json:"items"`
 }
 
-// DocumentResult is one document's part of a shared organization or full
-// response.
+// DocumentResult is one document's part of an integrated response.
 type DocumentResult struct {
 	ID            int64   `json:"document_id"`
 	Folder        *string `json:"folder_title"`
@@ -144,56 +144,18 @@ type Usage struct {
 	OutputTokens int64 `json:"output_tokens"`
 }
 
-// DocumentsResult answers a shared request: Items for the syntax stage,
-// Documents for organization and full.
+// DocumentsResult answers an integrated request.
 type DocumentsResult struct {
 	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
 	RequestID     string                       `json:"request_id,omitempty"`
-	Items         []Edit                       `json:"items"`
 	Documents     []DocumentResult             `json:"documents"`
 	Usage         *Usage                       `json:"usage,omitempty"`
 }
 
-// DocumentProvider reviews several independent recordings in one request.
+// DocumentProvider corrects and organizes several independent recordings of
+// one member in one request.
 type DocumentProvider interface {
 	ReviewDocuments(ctx context.Context, stage string, documents []Document) (DocumentsResult, error)
-}
-
-// Aggregation is how reviews of one member share provider requests.
-type Aggregation string
-
-const (
-	// AggregateNone sends each review on its own requests.
-	AggregateNone Aggregation = "file"
-	// AggregateSyntax shares only the syntax stage.
-	AggregateSyntax Aggregation = "syntax"
-	// AggregateStaged shares the syntax stage, then the organization stage.
-	AggregateStaged Aggregation = "staged"
-	// AggregateFull corrects and organizes in one shared request; what it
-	// leaves undone goes through the staged rounds.
-	AggregateFull Aggregation = "full"
-)
-
-// rounds lists the shared stages of a mode, in order.
-func (a Aggregation) rounds() []string {
-	switch a {
-	case AggregateSyntax:
-		return []string{"syntax"}
-	case AggregateStaged:
-		return []string{"syntax", "organization"}
-	case AggregateFull:
-		return []string{"full", "syntax", "organization"}
-	}
-	return nil
-}
-
-// ParseAggregation reads a mode name; unknown names mean AggregateNone.
-func ParseAggregation(name string) Aggregation {
-	switch mode := Aggregation(name); mode {
-	case AggregateSyntax, AggregateStaged, AggregateFull:
-		return mode
-	}
-	return AggregateNone
 }
 
 // StageRecord describes the request whose results a progress save holds.
@@ -213,10 +175,6 @@ type Worker struct {
 	Store Store
 	Files Files
 	AI    Provider
-	// Aggregation and Documents decide how reviews of one member share
-	// requests, and at most how many recordings one request holds.
-	Aggregation Aggregation
-	Documents   int
 }
 
 func (w Worker) RunOne(ctx context.Context) (bool, error) {
@@ -225,10 +183,8 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	jobs := []*Job{job}
-	_, shares := w.AI.(DocumentProvider)
-	shares = shares && w.Aggregation != AggregateNone && job.TwoStage && len(job.Plan) == 0
-	if shares && w.Documents > 1 && len(job.Progress) == 0 {
-		more, err := w.Store.ClaimCompanions(ctx, *job, w.Documents-1)
+	if w.integrated(*job) && len(job.Progress) == 0 {
+		more, err := w.Store.ClaimCompanions(ctx, *job, requestCapacity.Documents-1)
 		if err != nil {
 			slog.Warn("collection review companions could not be claimed", "audio_job_id", job.ID)
 		}
@@ -236,80 +192,122 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 			jobs = append(jobs, &more[i])
 		}
 	}
-	// One recording gains nothing from sharing only its syntax request.
-	if !shares || (len(jobs) == 1 && w.Aggregation == AggregateSyntax) {
-		return true, w.run(ctx, job)
+	wait, err := w.Dispatch(ctx, jobs)
+	if wait != nil {
+		return true, w.Defer(ctx, jobs, wait)
 	}
-	if waitErr := w.together(ctx, jobs); waitErr != nil {
-		// A shared request waits for a quota: every review waits with it.
-		var errs []error
-		for _, job := range jobs {
-			finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			errs = append(errs, w.Store.Finish(finish, *job, "review_provider_failed", waitErr))
-			cancel()
-		}
-		return true, errors.Join(errs...)
+	return true, err
+}
+
+// integrated reports whether a review is corrected and organized in
+// integrated requests, which several reviews of one member can share.
+func (w Worker) integrated(job Job) bool {
+	_, documents := w.AI.(DocumentProvider)
+	return documents && job.TwoStage && len(job.Plan) == 0
+}
+
+// Dispatch runs leased reviews of one member to the end. When a request
+// has to wait for a quota, nothing is finished and the wait is returned:
+// the caller holds the reviews or lets them wait in the queue.
+func (w Worker) Dispatch(ctx context.Context, jobs []*Job) (wait error, err error) {
+	if len(jobs) == 1 && !w.integrated(*jobs[0]) {
+		return nil, w.run(ctx, jobs[0])
 	}
-	// Each review finishes on its own: what the shared requests saved is
-	// skipped, anything missing is requested for that review alone, and the
-	// result is applied. The reviews run side by side.
-	errs := make([]error, len(jobs))
+	members, wait := w.together(ctx, jobs)
+	if wait != nil {
+		return wait, nil
+	}
+	// Each review is checked, saved and applied on its own, side by side.
+	errs := make([]error, len(members))
 	var wg sync.WaitGroup
-	for i, job := range jobs {
+	for i, m := range members {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[i] = w.run(ctx, job)
+			errs[i] = w.complete(ctx, m)
 		}()
 	}
 	wg.Wait()
-	return true, errors.Join(errs...)
+	return nil, errors.Join(errs...)
 }
 
-// run reviews one claimed job to the end.
+// Defer lets reviews wait in the queue until a quota recovers.
+func (w Worker) Defer(ctx context.Context, jobs []*Job, wait error) error {
+	var errs []error
+	for _, job := range jobs {
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		errs = append(errs, w.Store.Finish(finish, *job, "review_provider_failed", wait))
+		cancel()
+	}
+	return errors.Join(errs...)
+}
+
+func (w Worker) fail(ctx context.Context, job *Job, code string, cause error) error {
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
+}
+
+// complete checks, saves and applies the plan of an integrated review.
+func (w Worker) complete(ctx context.Context, m *member) error {
+	if !m.loaded {
+		_, err := w.Files.CollectionInput(ctx, *m.job)
+		if err == nil {
+			err = errors.New("collection input has no materials")
+		}
+		return w.fail(ctx, m.job, "review_source_unavailable", err)
+	}
+	result, err := m.result()
+	if err != nil {
+		return w.fail(ctx, m.job, "review_provider_failed", err)
+	}
+	if err := Validate(m.input, result); err != nil {
+		return w.fail(ctx, m.job, "review_invalid", err)
+	}
+	if err := w.Store.Checkpoint(ctx, *m.job, m.input, result); err != nil {
+		return w.fail(ctx, m.job, "review_checkpoint_failed", err)
+	}
+	return w.apply(ctx, m.job)
+}
+
+// run reviews one claimed job that is not integrated: a stored plan to
+// apply, or a review of the older single-request kind.
 func (w Worker) run(ctx context.Context, job *Job) error {
-	var err error
 	tracked := &trackedProvider{provider: w.AI, store: w.Store, job: job}
 	w.AI = tracked
-	fail := func(code string, cause error) error {
-		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		return errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
-	}
 	var input Input
 	var result Result
 	if len(job.Plan) > 0 {
 		if err := errors.Join(json.Unmarshal(job.Input, &input), json.Unmarshal(job.Plan, &result)); err != nil {
-			return fail("review_apply_rejected", err)
+			return w.fail(ctx, job, "review_apply_rejected", err)
 		}
 		if err := Validate(input, result); err != nil {
-			return fail("review_apply_rejected", err)
+			return w.fail(ctx, job, "review_apply_rejected", err)
 		}
-	} else {
-		input, err = w.Files.CollectionInput(ctx, *job)
-		if err != nil {
-			return fail("review_source_unavailable", err)
-		}
-		if job.TwoStage {
-			result, err = w.runStages(ctx, *job, input)
-		} else {
-			result, err = w.reviewAndAudit(ctx, *job, input)
-		}
-		if err != nil {
-			return fail("review_provider_failed", err)
-		}
-		if err := Validate(input, result); err != nil {
-			return fail("review_invalid", err)
-		}
-		if err := w.Store.Checkpoint(ctx, *job, input, result); err != nil {
-			return fail("review_checkpoint_failed", err)
-		}
+		return w.apply(ctx, job)
 	}
+	input, err := w.Files.CollectionInput(ctx, *job)
+	if err != nil {
+		return w.fail(ctx, job, "review_source_unavailable", err)
+	}
+	if result, err = w.reviewAndAudit(ctx, *job, input); err != nil {
+		return w.fail(ctx, job, "review_provider_failed", err)
+	}
+	if err := Validate(input, result); err != nil {
+		return w.fail(ctx, job, "review_invalid", err)
+	}
+	if err := w.Store.Checkpoint(ctx, *job, input, result); err != nil {
+		return w.fail(ctx, job, "review_checkpoint_failed", err)
+	}
+	return w.apply(ctx, job)
+}
+
+func (w Worker) apply(ctx context.Context, job *Job) error {
 	if err := w.Files.ApplyCollection(ctx, *job); err != nil {
 		if errors.Is(err, ErrApplyRejected) {
-			return fail("review_apply_rejected", err)
+			return w.fail(ctx, job, "review_apply_rejected", err)
 		}
-		return fail("review_apply_failed", err)
+		return w.fail(ctx, job, "review_apply_failed", err)
 	}
 	return w.Store.Finish(ctx, *job, "", nil)
 }

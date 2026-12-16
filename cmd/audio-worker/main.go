@@ -53,8 +53,7 @@ func main() {
 	// Reviews of one member may share their syntax request, one document per
 	// recording. Off (1) until it is compared with separate requests on real
 	// recordings; naming always stays one request per review.
-	review := collectionreview.Worker{Files: registry, Aggregation: collectionAggregation(),
-		Documents: envInt("MITSUBACHI_AI_COLLECTION_DOCUMENTS", envInt("MITSUBACHI_AI_SYNTAX_DOCUMENTS", 5, 1, 50), 1, 50)}
+	review := collectionreview.Worker{Files: registry}
 	var inferenceGateway *gateway.Client
 	if origin := os.Getenv("MITSUBACHI_AI_GATEWAY_URL"); origin != "" {
 		client, err := gateway.New(origin, os.Getenv("MITSUBACHI_AI_GATEWAY_TOKEN"), os.Getenv("DEVKIT_GATEWAY_TOKEN"))
@@ -152,19 +151,6 @@ func main() {
 		case <-time.After(2 * time.Second):
 		}
 	}
-}
-
-// collectionAggregation reads how collection reviews share requests:
-// file (each on its own), syntax, staged or full. The older setting
-// MITSUBACHI_AI_SYNTAX_DOCUMENTS above 1 still means syntax.
-func collectionAggregation() collectionreview.Aggregation {
-	if name := os.Getenv("MITSUBACHI_AI_COLLECTION_AGGREGATION"); name != "" {
-		return collectionreview.ParseAggregation(name)
-	}
-	if envInt("MITSUBACHI_AI_SYNTAX_DOCUMENTS", 1, 1, 50) > 1 {
-		return collectionreview.AggregateSyntax
-	}
-	return collectionreview.AggregateNone
 }
 
 // envInt reads an integer setting within [low, high], or uses fallback.
