@@ -2,6 +2,8 @@ package collectionreview
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"log/slog"
 	"sort"
 	"strconv"
@@ -16,6 +18,26 @@ type PoolStore interface {
 	LeaseReviews(ctx context.Context, limit, perOwner int) ([]Job, error)
 	ReleaseReviews(ctx context.Context, jobs []Job) error
 	RenewLeases(ctx context.Context, jobs []Job) ([]int64, error)
+	// RecordDispatch records why and when reviews were sent together.
+	RecordDispatch(ctx context.Context, jobs []Job, decision Decision) error
+}
+
+// Decision is why the pool sent a group of reviews in one request.
+type Decision struct {
+	// ID links the reviews sent together, and their saved results.
+	ID string
+	// Reason is capacity (the request is full), window (the oldest waited
+	// the longest allowed), or alone (a review that runs on its own).
+	Reason   string
+	Waited   time.Duration
+	Segments int
+	Bytes    int
+}
+
+func newDecisionID() string {
+	id := make([]byte, 16)
+	_, _ = rand.Read(id)
+	return hex.EncodeToString(id)
 }
 
 // Owner is the organization member a review belongs to. Requests are only
@@ -130,8 +152,19 @@ func (s Scheduler) Run(ctx context.Context) {
 				break
 			}
 			busy++
+			decision := Decision{ID: newDecisionID(), Reason: s.reason(g, now), Waited: now.Sub(g.since)}
+			for i := range g.jobs {
+				items, bytes := g.jobs[i].size()
+				decision.Segments, decision.Bytes = decision.Segments+items, decision.Bytes+bytes
+				g.jobs[i].DecisionID = decision.ID
+			}
+			record, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if err := s.Pool.RecordDispatch(record, g.jobs, decision); err != nil {
+				slog.Warn("collection review dispatch could not be recorded", "review_count", len(g.jobs))
+			}
+			cancel()
 			slog.Info("collection review group dispatched", "organization_id", g.owner.OrganizationID,
-				"review_count", len(g.jobs), "waited_ms", now.Sub(g.since).Milliseconds(), "reason", s.reason(g, now))
+				"review_count", len(g.jobs), "waited_ms", decision.Waited.Milliseconds(), "reason", decision.Reason)
 			go func(jobs []Job) {
 				pointers := make([]*Job, len(jobs))
 				for i := range jobs {

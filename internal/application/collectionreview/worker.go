@@ -99,11 +99,13 @@ type Job struct {
 	// Segments and TextBytes size the review's request.
 	Segments  int
 	TextBytes int
-	Progress       json.RawMessage
-	ID             int64
-	Token          string
-	Input          json.RawMessage
-	Plan           json.RawMessage
+	// DecisionID is the pool's decision that sent the review.
+	DecisionID string
+	Progress   json.RawMessage
+	ID         int64
+	Token      string
+	Input      json.RawMessage
+	Plan       json.RawMessage
 }
 
 type Store interface {

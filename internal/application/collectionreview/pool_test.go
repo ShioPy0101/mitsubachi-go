@@ -17,12 +17,13 @@ type arrival struct {
 
 // fakePool hands out reviews as they become ready, the way the queue would.
 type fakePool struct {
-	mu       sync.Mutex
-	start    time.Time
-	arrivals []arrival
-	leased   map[int64]bool
-	released []int64
-	leases   int
+	mu        sync.Mutex
+	start     time.Time
+	arrivals  []arrival
+	leased    map[int64]bool
+	released  []int64
+	leases    int
+	decisions []Decision
 }
 
 func (p *fakePool) LeaseReviews(_ context.Context, limit, perOwner int) ([]Job, error) {
@@ -53,6 +54,12 @@ func (p *fakePool) ReleaseReviews(_ context.Context, jobs []Job) error {
 	return nil
 }
 func (p *fakePool) RenewLeases(context.Context, []Job) ([]int64, error) { return nil, nil }
+func (p *fakePool) RecordDispatch(_ context.Context, jobs []Job, decision Decision) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.decisions = append(p.decisions, decision)
+	return nil
+}
 
 type sent struct {
 	ids []int64
@@ -149,6 +156,11 @@ func TestAFullGroupIsSentAtOnceAndTheRestKeepsItsWait(t *testing.T) {
 	}
 	if len(pool.released) != 1 || pool.released[0] != 4 {
 		t.Fatalf("the held review must be released on stop: %v", pool.released)
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if len(pool.decisions) != 1 || pool.decisions[0].Reason != "capacity" || len(pool.decisions[0].ID) != 32 {
+		t.Fatalf("the decision must be recorded with its reason: %+v", pool.decisions)
 	}
 }
 
