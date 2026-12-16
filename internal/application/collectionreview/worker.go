@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -92,16 +91,19 @@ type ContextPoint struct {
 type Job struct {
 	MayHaveInferred bool
 	TwoStage        bool
-	Progress        json.RawMessage
-	ID              int64
-	Token           string
-	Input           json.RawMessage
-	Plan            json.RawMessage
+	// Owner and readiness, filled when the pool leases the review.
+	OrganizationID int64
+	MembershipID   int64
+	SubmissionID   string
+	ReadyAt        time.Time
+	Progress       json.RawMessage
+	ID             int64
+	Token          string
+	Input          json.RawMessage
+	Plan           json.RawMessage
 }
 
 type Store interface {
-	Claim(context.Context) (*Job, error)
-	ClaimCompanions(context.Context, Job, int) ([]Job, error)
 	RenewLease(context.Context, Job) error
 	Checkpoint(context.Context, Job, Input, Result) error
 	SaveProgress(context.Context, Job, Input, Progress, StageRecord) error
@@ -175,28 +177,6 @@ type Worker struct {
 	Store Store
 	Files Files
 	AI    Provider
-}
-
-func (w Worker) RunOne(ctx context.Context) (bool, error) {
-	job, err := w.Store.Claim(ctx)
-	if err != nil || job == nil {
-		return false, err
-	}
-	jobs := []*Job{job}
-	if w.integrated(*job) && len(job.Progress) == 0 {
-		more, err := w.Store.ClaimCompanions(ctx, *job, requestCapacity.Documents-1)
-		if err != nil {
-			slog.Warn("collection review companions could not be claimed", "audio_job_id", job.ID)
-		}
-		for i := range more {
-			jobs = append(jobs, &more[i])
-		}
-	}
-	wait, err := w.Dispatch(ctx, jobs)
-	if wait != nil {
-		return true, w.Defer(ctx, jobs, wait)
-	}
-	return true, err
 }
 
 // integrated reports whether a review is corrected and organized in

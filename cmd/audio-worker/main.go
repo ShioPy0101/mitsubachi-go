@@ -50,9 +50,6 @@ func main() {
 		FFprobe: mediaTool("MEDIA_FFPROBE_PATH", "ffprobe"),
 	}
 	analysis := audioanalysis.Worker{Queue: registry, Media: media}
-	// Reviews of one member may share their syntax request, one document per
-	// recording. Off (1) until it is compared with separate requests on real
-	// recordings; naming always stays one request per review.
 	review := collectionreview.Worker{Files: registry}
 	var inferenceGateway *gateway.Client
 	if origin := os.Getenv("MITSUBACHI_AI_GATEWAY_URL"); origin != "" {
@@ -88,23 +85,22 @@ func main() {
 				defer close(reported)
 				reportQuotaStatus(ctx, inferenceGateway, store)
 			}()
+			// Ready reviews of all uploads go to one pool. A member's reviews
+			// share an integrated request, one document per recording; the
+			// oldest waits at most the window for others, not longer.
+			pool := collectionreview.Scheduler{
+				Worker:    review,
+				Pool:      store,
+				Workers:   envInt("MITSUBACHI_AI_COLLECTION_WORKERS", 2, 1, 8),
+				Window:    time.Duration(envInt("MITSUBACHI_AI_COLLECTION_WINDOW_MS", 5000, 0, 60_000)) * time.Millisecond,
+				HoldQuota: time.Duration(envInt("MITSUBACHI_AI_COLLECTION_HOLD_QUOTA_MS", 60_000, 0, 300_000)) * time.Millisecond,
+				Idle:      2 * time.Second,
+			}
 			done := make(chan struct{})
 			defer func() { cancel(); <-done }()
 			go func() {
 				defer close(done)
-				for ctx.Err() == nil {
-					claimed, err := review.RunOne(ctx)
-					if err != nil {
-						log.Printf("collection review operation failed (claimed=%t)", claimed)
-					}
-					if claimed && err == nil {
-						continue
-					}
-					select {
-					case <-ctx.Done():
-					case <-time.After(2 * time.Second):
-					}
-				}
+				pool.Run(ctx)
 			}()
 		}
 	}

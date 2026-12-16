@@ -138,7 +138,9 @@ const readyReview = `
 			)
 `
 
-func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
+// upkeep fails expired leases and reviews whose prerequisites failed, and
+// skips reviews of jobs without segments. It runs before every claim.
+func (s Store) upkeep(ctx context.Context) error {
 	if _, err := s.Exec(ctx, `
 		WITH failed AS (
 			UPDATE ai_audio_collection_reviews
@@ -148,7 +150,7 @@ func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
 			          '{"failure_source":"mitsubachi","failure_code":"review_timeout"}'::jsonb AS metadata
 		)
 	`+settleFailedReviews+auditFailedReviews); err != nil {
-		return nil, err
+		return err
 	}
 	if _, err := s.Exec(ctx, `
 		UPDATE ai_audio_collection_reviews AS review
@@ -157,7 +159,7 @@ func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
 		WHERE review.audio_job_id=job.id AND review.state='waiting' AND job.state='completed'
 		  AND NOT EXISTS (SELECT 1 FROM ai_audio_segments WHERE ai_audio_job_id=job.id)
 	`); err != nil {
-		return nil, err
+		return err
 	}
 	if _, err := s.Exec(ctx, `
 		WITH candidates AS (
@@ -195,7 +197,7 @@ func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
 				'{"failure_source":"mitsubachi","failure_code":"review_prerequisite_failed"}'::jsonb AS metadata
 		)
 	`+settleFailedReviews+auditFailedReviews); err != nil {
-		return nil, err
+		return err
 	}
 	if _, err := s.Exec(ctx, `
 		WITH failed AS (
@@ -211,41 +213,20 @@ func (s Store) Claim(ctx context.Context) (*collectionreview.Job, error) {
 			ORDER BY review.audio_job_id FOR UPDATE OF review SKIP LOCKED LIMIT 50
 		)
 	`+settleFailedReviews+" SELECT 1"); err != nil {
-		return nil, err
+		return err
 	}
-
-	token := make([]byte, 32)
-	if _, err := rand.Read(token); err != nil {
-		return nil, err
-	}
-	var job collectionreview.Job
-	err := s.QueryRow(ctx, `
-		WITH candidate AS (
-			SELECT review.audio_job_id, coalesce(job.processing_options->>'collection_pipeline'='two_stage', false) AS two_stage
-			FROM ai_audio_collection_reviews AS review
-			JOIN ai_audio_jobs AS job ON job.id=review.audio_job_id
-`+readyReview+`
-			ORDER BY review.audio_job_id FOR UPDATE OF review SKIP LOCKED LIMIT 1
-		)
-		UPDATE ai_audio_collection_reviews AS review
-		SET state=CASE WHEN result IS NULL THEN 'running' ELSE 'applying' END,
-		    lease_token=$1, lease_expires_at=now() + interval '10 minutes', updated_at=now(),
-		    next_attempt_at=NULL, error_code=NULL
-		FROM candidate WHERE review.audio_job_id=candidate.audio_job_id
-		RETURNING review.audio_job_id, lease_token, input, result, candidate.two_stage, stage_progress
-	`, hex.EncodeToString(token)).Scan(&job.ID, &job.Token, &job.Input, &job.Plan, &job.TwoStage, &job.Progress)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	return &job, err
+	return nil
 }
 
-// ClaimCompanions leases up to limit more two-stage reviews of the lead's
-// organization member that are ready and have not started, so their syntax
-// stage can share one request. Reviews of other members are never taken.
-func (s Store) ClaimCompanions(ctx context.Context, lead collectionreview.Job, limit int) ([]collectionreview.Job, error) {
+// LeaseReviews leases up to limit ready reviews in one statement, at most
+// perOwner of each organization member, oldest first. The pool in the
+// worker groups them; the database stays the record of what is leased.
+func (s Store) LeaseReviews(ctx context.Context, limit, perOwner int) ([]collectionreview.Job, error) {
 	if limit < 1 {
 		return nil, nil
+	}
+	if err := s.upkeep(ctx); err != nil {
+		return nil, err
 	}
 	tokens := make([]string, limit)
 	for i := range tokens {
@@ -256,40 +237,97 @@ func (s Store) ClaimCompanions(ctx context.Context, lead collectionreview.Job, l
 		tokens[i] = hex.EncodeToString(token)
 	}
 	rows, err := s.Query(ctx, `
-		WITH owner AS (SELECT organization_id, organization_membership_id FROM ai_audio_jobs WHERE id=$1),
-		candidate AS (
-			SELECT review.audio_job_id
+		WITH ready AS (
+			SELECT review.audio_job_id,
+			       row_number() OVER (PARTITION BY job.organization_id, job.organization_membership_id
+			                          ORDER BY coalesce(review.next_attempt_at, review.updated_at), review.audio_job_id) AS owner_rank
 			FROM ai_audio_collection_reviews AS review
 			JOIN ai_audio_jobs AS job ON job.id=review.audio_job_id
-			JOIN owner ON owner.organization_id=job.organization_id
-			  AND owner.organization_membership_id=job.organization_membership_id
 	`+readyReview+`
-			  AND review.audio_job_id<>$1 AND review.result IS NULL AND review.stage_progress IS NULL
-			  AND job.processing_options->>'collection_pipeline'='two_stage'
-			ORDER BY review.audio_job_id FOR UPDATE OF review SKIP LOCKED LIMIT $2
+		), candidate AS (
+			SELECT review.audio_job_id, coalesce(review.next_attempt_at, review.updated_at) AS ready_at
+			FROM ai_audio_collection_reviews AS review JOIN ready USING (audio_job_id)
+			WHERE ready.owner_rank <= $2
+			ORDER BY coalesce(review.next_attempt_at, review.updated_at), review.audio_job_id
+			FOR UPDATE OF review SKIP LOCKED LIMIT $1
 		), numbered AS (
-			SELECT audio_job_id, row_number() OVER (ORDER BY audio_job_id) AS position FROM candidate
+			SELECT audio_job_id, ready_at, row_number() OVER (ORDER BY audio_job_id) AS position FROM candidate
 		)
 		UPDATE ai_audio_collection_reviews AS review
-		SET state='running', lease_token=token.value,
-		    lease_expires_at=now() + interval '10 minutes', updated_at=now(), next_attempt_at=NULL, error_code=NULL
-		FROM numbered JOIN unnest($3::text[]) WITH ORDINALITY AS token(value, position) USING (position)
-		WHERE review.audio_job_id=numbered.audio_job_id
-		RETURNING review.audio_job_id, review.lease_token, review.input, review.stage_progress
-	`, lead.ID, limit, tokens)
+		SET state=CASE WHEN review.result IS NULL THEN 'running' ELSE 'applying' END,
+		    lease_token=token.value, lease_expires_at=now() + interval '10 minutes', updated_at=now(),
+		    next_attempt_at=NULL, error_code=NULL
+		FROM numbered JOIN unnest($3::text[]) WITH ORDINALITY AS token(value, position) USING (position),
+		     ai_audio_jobs AS job
+		WHERE review.audio_job_id=numbered.audio_job_id AND job.id=review.audio_job_id
+		RETURNING review.audio_job_id, review.lease_token, review.input, review.result,
+		          coalesce(job.processing_options->>'collection_pipeline'='two_stage', false), review.stage_progress,
+		          job.organization_id, job.organization_membership_id, coalesce(job.submission_id::text, ''), numbered.ready_at
+	`, limit, max(perOwner, 1), tokens)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var jobs []collectionreview.Job
 	for rows.Next() {
-		job := collectionreview.Job{TwoStage: true}
-		if err := rows.Scan(&job.ID, &job.Token, &job.Input, &job.Progress); err != nil {
+		var job collectionreview.Job
+		if err := rows.Scan(&job.ID, &job.Token, &job.Input, &job.Plan, &job.TwoStage, &job.Progress,
+			&job.OrganizationID, &job.MembershipID, &job.SubmissionID, &job.ReadyAt); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
 	}
 	return jobs, rows.Err()
+}
+
+// ReleaseReviews returns leased reviews that never started to the queue,
+// keeping their progress, so another worker can take them at once.
+func (s Store) ReleaseReviews(ctx context.Context, jobs []collectionreview.Job) error {
+	ids, tokens := make([]int64, len(jobs)), make([]string, len(jobs))
+	for i, job := range jobs {
+		ids[i], tokens[i] = job.ID, job.Token
+	}
+	_, err := s.Exec(ctx, `
+		UPDATE ai_audio_collection_reviews AS review
+		SET state='waiting', lease_token=NULL, lease_expires_at=NULL, updated_at=now()
+		FROM unnest($1::bigint[], $2::text[]) AS lease(id, token)
+		WHERE review.audio_job_id=lease.id AND review.lease_token=lease.token
+		  AND review.state IN ('running','applying') AND review.lease_expires_at > now()
+	`, ids, tokens)
+	return err
+}
+
+// RenewLeases extends the leases of reviews held in the pool, in one
+// statement, and returns the ids whose lease was lost.
+func (s Store) RenewLeases(ctx context.Context, jobs []collectionreview.Job) ([]int64, error) {
+	ids, tokens := make([]int64, len(jobs)), make([]string, len(jobs))
+	for i, job := range jobs {
+		ids[i], tokens[i] = job.ID, job.Token
+	}
+	rows, err := s.Query(ctx, `
+		WITH renewed AS (
+			UPDATE ai_audio_collection_reviews AS review
+			SET lease_expires_at=now() + interval '10 minutes', updated_at=now()
+			FROM unnest($1::bigint[], $2::text[]) AS lease(id, token)
+			WHERE review.audio_job_id=lease.id AND review.lease_token=lease.token
+			  AND review.state IN ('running','applying') AND review.lease_expires_at > now()
+			RETURNING review.audio_job_id
+		)
+		SELECT id FROM unnest($1::bigint[]) AS id WHERE id NOT IN (SELECT audio_job_id FROM renewed)
+	`, ids, tokens)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var lost []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		lost = append(lost, id)
+	}
+	return lost, rows.Err()
 }
 
 func (s Store) RenewLease(ctx context.Context, job collectionreview.Job) error {
