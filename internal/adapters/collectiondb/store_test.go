@@ -179,6 +179,45 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("quota waits were not audited: %d %v", waits, err)
 	}
 
+	// A person cancels a quota wait: the review stops as cancelled, is not
+	// claimed, and starts again when retried.
+	job, err = claim(ctx, store)
+	if err != nil || job == nil || job.ID != 1 {
+		t.Fatalf("could not claim collection before cancelling: %+v %v", job, err)
+	}
+	if err := store.Finish(ctx, *job, "review_provider_failed", quota); err != nil {
+		t.Fatal(err)
+	}
+	var cancelled, again bool
+	if err := pool.QueryRow(ctx, `SELECT cancel_ai_audio_collection_quota_wait(1), cancel_ai_audio_collection_quota_wait(1)`).Scan(&cancelled, &again); err != nil || !cancelled || again {
+		t.Fatalf("quota wait was not cancelled once: %v %v %v", cancelled, again, err)
+	}
+	if next, err := claim(ctx, store); err != nil || next != nil {
+		t.Fatalf("claimed a cancelled review: %+v %v", next, err)
+	}
+	execute(`SELECT retry_ai_audio_collection_review(1)`)
+
+	// A review waiting for a transcription that Rails cancelled in the same
+	// transaction is cancelled with it, not failed as a prerequisite; a review
+	// that only waits is not cancelled.
+	var plain bool
+	if err := pool.QueryRow(ctx, `SELECT cancel_ai_audio_collection_quota_wait(1)`).Scan(&plain); err != nil || plain {
+		t.Fatalf("a review waiting for no quota was cancelled: %v %v", plain, err)
+	}
+	execute(`UPDATE ai_audio_analyses SET transcription_state='failed', error_code='quota_wait_cancelled' WHERE ai_audio_segment_id=11`)
+	if err := pool.QueryRow(ctx, `SELECT cancel_ai_audio_collection_quota_wait(1)`).Scan(&plain); err != nil || !plain {
+		t.Fatalf("a review waiting for a cancelled transcription was not cancelled: %v %v", plain, err)
+	}
+	if _, err := claim(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	var cancelledCode string
+	if err := pool.QueryRow(ctx, `SELECT error_code FROM ai_audio_collection_reviews WHERE audio_job_id=1`).Scan(&cancelledCode); err != nil || cancelledCode != "review_cancelled" {
+		t.Fatalf("upkeep turned a cancelled review into %q: %v", cancelledCode, err)
+	}
+	execute(`UPDATE ai_audio_analyses SET transcription_state='succeeded', error_code=NULL WHERE ai_audio_segment_id=11`)
+	execute(`SELECT retry_ai_audio_collection_review(1)`)
+
 	// A transient provider failure retries after 30 and 60 seconds, then fails.
 	unavailable := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
 		Source: "gemini", Code: "provider_error", GatewayStatus: 502, ProviderStatus: 503,
@@ -195,6 +234,10 @@ func TestCollectionQueue(t *testing.T) {
 		if err := pool.QueryRow(ctx, `SELECT state='waiting' AND error_code='retry_scheduled'
 			FROM ai_audio_collection_reviews WHERE audio_job_id=1`).Scan(&waiting); err != nil || waiting != (delay > 0) {
 			t.Fatalf("unexpected retry state: %v %v", waiting, err)
+		}
+		var cancelled bool
+		if err := pool.QueryRow(ctx, `SELECT cancel_ai_audio_collection_quota_wait(1)`).Scan(&cancelled); err != nil || cancelled {
+			t.Fatalf("a retry wait was cancelled as a quota wait: %v %v", cancelled, err)
 		}
 		if next, err := claim(ctx, store); err != nil || next != nil {
 			t.Fatalf("reclaimed without waiting: %+v %v", next, err)
