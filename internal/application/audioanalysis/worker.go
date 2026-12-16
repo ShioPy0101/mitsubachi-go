@@ -84,7 +84,9 @@ type Failure struct {
 	// Class names who stopped the work (see the Class constants), apart from
 	// the provider's and the Gateway's HTTP status, the code and whether the
 	// work is tried again.
-	Class             string `json:"failure_class,omitempty"`
+	Class string `json:"failure_class,omitempty"`
+	// Model is the model a failed provider request was sent to.
+	Model             string `json:"model,omitempty"`
 	ProviderStatus    int    `json:"provider_status,omitempty"`
 	ProviderRPCStatus string `json:"provider_rpc_status,omitempty"`
 	GatewayStatus     int    `json:"gateway_status,omitempty"`

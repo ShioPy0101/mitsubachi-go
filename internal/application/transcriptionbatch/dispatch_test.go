@@ -272,3 +272,22 @@ func TestDispatchSendsAgainOnlyTheBatchesWhoseTextCannotBePlacedSafely(t *testin
 		}
 	}
 }
+
+type modelGateway struct{ recordingGateway }
+
+func (g *modelGateway) TranscribeBatch(ctx context.Context, audio []byte, parts []Part, activity []Activity) (Transcript, error) {
+	transcript, err := g.recordingGateway.TranscribeBatch(ctx, audio, parts, activity)
+	transcript.Model = "gemini-transcribe-1"
+	return transcript, err
+}
+
+func TestDispatchReportsTheModelOnEveryBatchItCarried(t *testing.T) {
+	queue := &fakeQueue{groups: [][]Job{groupOf()}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: &modelGateway{}}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if queue.results[1].Model != "gemini-transcribe-1" || queue.results[2].Model != "gemini-transcribe-1" {
+		t.Fatalf("model missing: %+v / %+v", queue.results[1].Metrics, queue.results[2].Metrics)
+	}
+}

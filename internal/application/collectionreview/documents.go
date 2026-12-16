@@ -252,7 +252,7 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 		document, ok := returned[m.job.ID]
 		accepted := 0
 		if ok {
-			accepted = m.accept(live.documents[i], document)
+			accepted = m.accept(live.documents[i], document, result.Model)
 		} else {
 			m.left.add("document_not_returned", 1)
 		}
@@ -260,7 +260,7 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 			unsaved++
 			continue
 		}
-		record := StageRecord{Stage: integratedStage, RequestID: result.RequestID, Saved: accepted,
+		record := StageRecord{Stage: integratedStage, RequestID: result.RequestID, Model: result.Model, Saved: accepted,
 			Documents: len(live.members), Primary: saved == 0}
 		if record.Primary {
 			record.Usage = result.Usage
@@ -324,7 +324,7 @@ func documentsByID(documents []DocumentResult) map[int64]DocumentResult {
 // and reports how many items it kept. A change that cannot be applied, a
 // folder that disagrees with the one already fixed, or a destination that
 // is not a candidate is left out on its own; the rest of the item is kept.
-func (m *member) accept(sent Document, returned DocumentResult) int {
+func (m *member) accept(sent Document, returned DocumentResult, model string) int {
 	edits := editsByID(returned.Items)
 	var corrections, names []Edit
 	for _, item := range sent.Items {
@@ -338,7 +338,9 @@ func (m *member) accept(sent Document, returned DocumentResult) int {
 		if correction.Text != nil {
 			named.Corrected, named.Raw = correction.Text, ""
 		}
-		corrections, names = append(corrections, correction), append(names, organize(named, edit, m.left))
+		name := organize(named, edit, m.left)
+		name.Model = model
+		corrections, names = append(corrections, correction), append(names, name)
 	}
 	if len(names) == 0 {
 		return 0

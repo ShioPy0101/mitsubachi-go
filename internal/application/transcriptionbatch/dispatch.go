@@ -153,7 +153,7 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 	}
 	outcome := "completed"
 	for i, job := range jobs {
-		metrics := Metrics{GatewayRequestID: transcript.GatewayRequestID}
+		metrics := Metrics{GatewayRequestID: transcript.GatewayRequestID, Model: transcript.Model}
 		if len(jobs) > 1 {
 			metrics.DispatchID, metrics.DispatchSize = dispatch.ID, len(jobs)
 		}

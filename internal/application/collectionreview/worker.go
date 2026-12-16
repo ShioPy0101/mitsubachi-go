@@ -15,6 +15,10 @@ import (
 
 var ErrApplyRejected = errors.New("collection application rejected")
 
+// ErrSourceChanged marks a plan made for materials that have changed since:
+// the result is stale, not wrong, and is not applied.
+var ErrSourceChanged = errors.New("collection materials changed after the review")
+
 // ErrSourceUnavailable marks an input that could not be read because the
 // application was unreachable or failed, not because the request was refused.
 // Reading it again later can succeed.
@@ -62,14 +66,18 @@ type Edit struct {
 	Summary   *string  `json:"summary,omitempty"`
 	Formatted *string  `json:"formatted,omitempty"`
 	ID        int64    `json:"id"`
-	Text      *string  `json:"text"`
-	Title     *string  `json:"title"`
-	Changes   []Change `json:"changes"`
+	// Model is the model whose answer named and summarized the item; empty
+	// for an item that kept its name and text.
+	Model   string   `json:"model,omitempty"`
+	Text    *string  `json:"text"`
+	Title   *string  `json:"title"`
+	Changes []Change `json:"changes"`
 }
 
 type Result struct {
 	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
 	RequestID     string                       `json:"request_id,omitempty"`
+	Model         string                       `json:"model,omitempty"`
 	DestinationID *int64                       `json:"destination_id,omitempty"`
 	Folder        *string                      `json:"folder_title"`
 	Items         []Edit                       `json:"items"`
@@ -155,6 +163,7 @@ type Usage struct {
 type DocumentsResult struct {
 	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
 	RequestID     string                       `json:"request_id,omitempty"`
+	Model         string                       `json:"model,omitempty"`
 	Documents     []DocumentResult             `json:"documents"`
 	Usage         *Usage                       `json:"usage,omitempty"`
 }
@@ -169,6 +178,7 @@ type DocumentProvider interface {
 type StageRecord struct {
 	Stage     string
 	RequestID string
+	Model     string
 	Saved     int
 	// Documents is how many recordings shared the request (0 for a review's
 	// own request). Only the primary review carries the request's count and
@@ -290,6 +300,9 @@ func (w Worker) run(ctx context.Context, job *Job) error {
 
 func (w Worker) apply(ctx context.Context, job *Job) error {
 	if err := w.Files.ApplyCollection(ctx, *job); err != nil {
+		if errors.Is(err, ErrSourceChanged) {
+			return w.fail(ctx, job, "review_stale", err)
+		}
 		if errors.Is(err, ErrApplyRejected) {
 			return w.fail(ctx, job, "review_apply_rejected", err)
 		}
@@ -387,6 +400,9 @@ func normalize(input Input, result Result, reviewID int64) Result {
 		}
 		corrected := correct(item, edit.Changes, left)
 		corrected.Title = title
+		if ok {
+			corrected.Model = result.Model
+		}
 		items = append(items, corrected)
 	}
 	result.Items = items

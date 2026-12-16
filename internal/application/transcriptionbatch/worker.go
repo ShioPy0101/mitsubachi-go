@@ -57,6 +57,8 @@ type Word struct {
 
 type Metrics struct {
 	GatewayRequestID string `json:"gateway_request_id,omitempty"`
+	// Model is the model the Gateway sent the audio to.
+	Model string `json:"model,omitempty"`
 	// DispatchID names the provider request that carried this batch together
 	// with DispatchSize batches. Usage and request counts sit on one of them.
 	DispatchID           string `json:"dispatch_id,omitempty"`
@@ -374,6 +376,7 @@ func gatewayFailure(err error, attempt int) Failure {
 	fail.ProviderStatus = provider
 	fail.ProviderRPCStatus = rejection.Failure.ProviderRPCStatus
 	fail.GatewayRequestID = rejection.Failure.RequestID
+	fail.Model = rejection.Failure.Model
 	if fromGemini {
 		fail.RequestCount = 1
 	}

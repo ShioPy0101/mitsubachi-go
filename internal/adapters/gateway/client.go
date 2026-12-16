@@ -106,6 +106,7 @@ func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.In
 	if !requestIDPattern.MatchString(result.RequestID) {
 		result.RequestID = ""
 	}
+	result.Model = audioanalysis.CleanModel(result.Model)
 	return result, err
 }
 
@@ -121,6 +122,7 @@ func (c *Client) ReviewDocuments(ctx context.Context, stage string, documents []
 	if !requestIDPattern.MatchString(result.RequestID) {
 		result.RequestID = ""
 	}
+	result.Model = audioanalysis.CleanModel(result.Model)
 	return result, err
 }
 
@@ -148,6 +150,7 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 	if requestIDPattern.MatchString(result.RequestID) {
 		result.GatewayRequestID = result.RequestID
 	}
+	result.Transcript.Model = audioanalysis.CleanModel(result.Transcript.Model)
 	if err != nil {
 		return result.Transcript, err
 	}
@@ -247,6 +250,7 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 			FailureSource     string                       `json:"failure_source"`
 			FailureCode       string                       `json:"failure_code"`
 			FailureClass      string                       `json:"failure_class"`
+			Model             string                       `json:"model"`
 			ProviderStatus    int                          `json:"provider_status"`
 			ProviderRPCStatus string                       `json:"provider_rpc_status"`
 			MaximumAudioMS    int64                        `json:"maximum_audio_ms"`
@@ -272,6 +276,7 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 		}
 		rejected := false
 		if decoded {
+			failure.Model = audioanalysis.CleanModel(wire.Model)
 			failure.ProviderPosts = wire.ProviderPosts
 			if requestIDPattern.MatchString(wire.RequestID) {
 				failure.RequestID = wire.RequestID

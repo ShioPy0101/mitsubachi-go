@@ -2,6 +2,7 @@ package audioanalysis
 
 import (
 	"errors"
+	"regexp"
 	"time"
 )
 
@@ -87,15 +88,28 @@ const (
 	ClassProviderQuota    = "provider_quota"    // the provider's quota is used up
 	ClassNetwork          = "network"           // no answer arrived
 	ClassProviderContract = "provider_contract" // HTTP 200 that cannot be read as the API defines
-	ClassProviderRefused  = "provider_refused"  // the provider declined the content
+	ClassProviderRejected = "provider_rejected" // the provider explicitly declined the content
 	ClassRejected         = "rejected"          // Mitsubachi declined a readable answer
 	ClassApplyFailed      = "apply_failed"      // the result could not be applied
-	ClassStale            = "stale"             // the work made no progress
+	ClassStale            = "stale"             // the source changed: the result no longer fits it
+	ClassStalled          = "stalled"           // nothing moved for too long without a reason to wait
+	ClassTimeout          = "timeout"           // a running attempt outlived its lease
+	ClassPrerequisite     = "prerequisite"      // an earlier step (transcription, summary) failed
 	ClassInternal         = "internal"          // Mitsubachi itself
 )
 
 var gatewayClasses = map[string]bool{ClassProviderError: true, ClassProviderQuota: true, ClassNetwork: true,
-	ClassProviderContract: true, ClassProviderRefused: true, ClassInternal: true}
+	ClassProviderContract: true, ClassProviderRejected: true, ClassInternal: true}
+
+var modelPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,99}$`)
+
+// CleanModel keeps a model name the Gateway reported, or nothing.
+func CleanModel(model string) string {
+	if modelPattern.MatchString(model) {
+		return model
+	}
+	return ""
+}
 
 // ValidGatewayClass reports a class the Gateway may report.
 func ValidGatewayClass(class string) bool { return gatewayClasses[class] }
@@ -113,7 +127,7 @@ func ClassOf(failure Failure) string {
 		failure.Code == "provider_limit" || failure.ProviderStatus == 429:
 		return ClassProviderQuota
 	case failure.Code == "provider_safety_block":
-		return ClassProviderRefused
+		return ClassProviderRejected
 	case failure.Code == "provider_timeout" || failure.Code == "provider_unreachable" || failure.Code == "transport_error":
 		return ClassNetwork
 	case failure.Source == "gemini" || failure.Source == "workers_ai":

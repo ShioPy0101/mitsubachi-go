@@ -386,3 +386,27 @@ func TestAQuotaWaitOfASharedRequestDefersEveryReview(t *testing.T) {
 		t.Fatal("the shared request was not sent once")
 	}
 }
+
+func TestTheModelThatAnsweredIsKeptOnEachItemAndItsRecord(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		result, err := answer(stage, documents)
+		result.Model = "gemini-3.5-flash-lite"
+		return result, err
+	}
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
+		t.Fatal(err)
+	}
+	for id := int64(1); id <= 3; id++ {
+		for _, item := range stub.progress[id].Organization.Items {
+			if item.Model != "gemini-3.5-flash-lite" {
+				t.Fatalf("review %d item %d: model %q", id, item.ID, item.Model)
+			}
+		}
+		for _, record := range stub.records[id] {
+			if record.Model != "gemini-3.5-flash-lite" {
+				t.Fatalf("review %d: record without the model: %+v", id, record)
+			}
+		}
+	}
+}
