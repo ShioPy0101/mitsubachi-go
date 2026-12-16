@@ -16,9 +16,8 @@ import (
 )
 
 const (
-	chunkMS            = 55000
-	maxMP3Bytes        = 2 << 20
-	maxTranscriptRunes = 12000
+	chunkMS     = 55000
+	maxMP3Bytes = 2 << 20
 )
 
 type Job struct {
@@ -293,9 +292,6 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		}
 	}
 	result.Transcription = strings.Join(texts, "\n")
-	if len([]rune(result.Transcription)) > maxTranscriptRunes {
-		return result, errors.New("transcript exceeds the maximum supported length")
-	}
 	return result, nil
 }
 
