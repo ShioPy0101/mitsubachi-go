@@ -107,7 +107,7 @@ func (s *reviewStub) Checkpoint(_ context.Context, _ Job, input Input, result Re
 	return errors.Join(inputErr, planErr)
 }
 
-func (s *reviewStub) SaveProgress(_ context.Context, _ Job, input Input, progress Progress, _, _ string, _ int) error {
+func (s *reviewStub) SaveProgress(_ context.Context, _ Job, input Input, progress Progress, _ StageRecord) error {
 	var err error
 	s.job.Progress, err = json.Marshal(progress)
 	s.job.Input, _ = json.Marshal(input)

@@ -304,7 +304,15 @@ func (s Store) RenewLease(ctx context.Context, job collectionreview.Job) error {
 	return err
 }
 
-func (s Store) SaveProgress(ctx context.Context, job collectionreview.Job, input collectionreview.Input, progress collectionreview.Progress, stage, requestID string, count int) error {
+func (s Store) SaveProgress(ctx context.Context, job collectionreview.Job, input collectionreview.Input, progress collectionreview.Progress, record collectionreview.StageRecord) error {
+	var inputTokens, outputTokens *int64
+	if record.Usage != nil {
+		inputTokens, outputTokens = &record.Usage.InputTokens, &record.Usage.OutputTokens
+	}
+	requests := 0
+	if record.Primary {
+		requests = 1
+	}
 	changed, err := s.Exec(ctx, `
 		WITH saved AS (
 		    UPDATE ai_audio_collection_reviews
@@ -315,10 +323,13 @@ func (s Store) SaveProgress(ctx context.Context, job collectionreview.Job, input
 		INSERT INTO ai_audit_events (organization_id, actor_user_id, audio_job_id, event, operation, details, created_at)
 		SELECT job.organization_id, membership.user_id, job.id, 'stage_saved', 'collection_review',
 		    jsonb_strip_nulls(jsonb_build_object('stage', $5::text, 'gateway_request_id', NULLIF($6::text, ''),
-		        'saved_count', $7::integer, 'source_id', job.source_id)), now()
+		        'saved_count', $7::integer, 'source_id', job.source_id, 'submission_id', job.submission_id,
+		        'aggregate_size', NULLIF($8::integer, 0), 'request_count', $9::integer,
+		        'input_tokens', $10::bigint, 'output_tokens', $11::bigint)), now()
 		FROM saved JOIN ai_audio_jobs AS job ON job.id=saved.audio_job_id
 		LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
-	`, job.ID, job.Token, input, progress, stage, requestID, count)
+	`, job.ID, job.Token, input, progress, record.Stage, record.RequestID, record.Saved,
+		record.Documents, requests, inputTokens, outputTokens)
 	if err == nil && changed.RowsAffected() != 1 {
 		return errors.New("collection review lease expired")
 	}

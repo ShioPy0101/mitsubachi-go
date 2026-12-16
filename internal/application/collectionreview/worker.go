@@ -75,6 +75,7 @@ type Result struct {
 	Folder        *string                      `json:"folder_title"`
 	Items         []Edit                       `json:"items"`
 	Context       *GroupContext                `json:"context,omitempty"`
+	Usage         *Usage                       `json:"usage,omitempty"`
 }
 
 type GroupContext struct {
@@ -103,7 +104,7 @@ type Store interface {
 	ClaimCompanions(context.Context, Job, int) ([]Job, error)
 	RenewLease(context.Context, Job) error
 	Checkpoint(context.Context, Job, Input, Result) error
-	SaveProgress(context.Context, Job, Input, Progress, string, string, int) error
+	SaveProgress(context.Context, Job, Input, Progress, StageRecord) error
 	RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error
 	Finish(context.Context, Job, string, error) error
 }
@@ -117,26 +118,105 @@ type Provider interface {
 	ReviewCollection(context.Context, Input) (Result, error)
 }
 
-// SyntaxDocument is one source recording in a shared syntax request.
-type SyntaxDocument struct {
-	Source string `json:"source_filename"`
-	Folder string `json:"folder_name"`
-	Items  []Item `json:"items"`
+// Document is one source recording in a shared request. Its id is the
+// review's job id; its folder, destinations and hint are its own.
+type Document struct {
+	ID           int64         `json:"document_id,omitempty"`
+	Source       string        `json:"source_filename"`
+	Folder       string        `json:"folder_name"`
+	FolderHint   *string       `json:"folder_hint,omitempty"`
+	Destinations []Destination `json:"destinations,omitempty"`
+	Items        []Item        `json:"items"`
 }
 
-// DocumentProvider corrects the syntax of several independent recordings in
-// one request. Each document is reviewed on its own.
+// DocumentResult is one document's part of a shared organization or full
+// response.
+type DocumentResult struct {
+	ID            int64   `json:"document_id"`
+	Folder        *string `json:"folder_title"`
+	DestinationID *int64  `json:"destination_id"`
+	Items         []Edit  `json:"items"`
+}
+
+// Usage is what the provider reported for one request.
+type Usage struct {
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+}
+
+// DocumentsResult answers a shared request: Items for the syntax stage,
+// Documents for organization and full.
+type DocumentsResult struct {
+	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
+	RequestID     string                       `json:"request_id,omitempty"`
+	Items         []Edit                       `json:"items"`
+	Documents     []DocumentResult             `json:"documents"`
+	Usage         *Usage                       `json:"usage,omitempty"`
+}
+
+// DocumentProvider reviews several independent recordings in one request.
 type DocumentProvider interface {
-	ReviewSyntaxDocuments(context.Context, []SyntaxDocument) (Result, error)
+	ReviewDocuments(ctx context.Context, stage string, documents []Document) (DocumentsResult, error)
+}
+
+// Aggregation is how reviews of one member share provider requests.
+type Aggregation string
+
+const (
+	// AggregateNone sends each review on its own requests.
+	AggregateNone Aggregation = "file"
+	// AggregateSyntax shares only the syntax stage.
+	AggregateSyntax Aggregation = "syntax"
+	// AggregateStaged shares the syntax stage, then the organization stage.
+	AggregateStaged Aggregation = "staged"
+	// AggregateFull corrects and organizes in one shared request; what it
+	// leaves undone goes through the staged rounds.
+	AggregateFull Aggregation = "full"
+)
+
+// rounds lists the shared stages of a mode, in order.
+func (a Aggregation) rounds() []string {
+	switch a {
+	case AggregateSyntax:
+		return []string{"syntax"}
+	case AggregateStaged:
+		return []string{"syntax", "organization"}
+	case AggregateFull:
+		return []string{"full", "syntax", "organization"}
+	}
+	return nil
+}
+
+// ParseAggregation reads a mode name; unknown names mean AggregateNone.
+func ParseAggregation(name string) Aggregation {
+	switch mode := Aggregation(name); mode {
+	case AggregateSyntax, AggregateStaged, AggregateFull:
+		return mode
+	}
+	return AggregateNone
+}
+
+// StageRecord describes the request whose results a progress save holds.
+type StageRecord struct {
+	Stage     string
+	RequestID string
+	Saved     int
+	// Documents is how many recordings shared the request (0 for a review's
+	// own request). Only the primary review carries the request's count and
+	// tokens, so a shared request is counted once.
+	Documents int
+	Primary   bool
+	Usage     *Usage
 }
 
 type Worker struct {
 	Store Store
 	Files Files
 	AI    Provider
-	// SyntaxDocuments is how many reviews of one member may share a syntax
-	// request (1 keeps each review on its own requests).
-	SyntaxDocuments int
+	// Aggregation and Documents decide how reviews of one member share
+	// requests, and at most how many recordings one request holds.
+	Aggregation Aggregation
+	Documents   int
 }
 
 func (w Worker) RunOne(ctx context.Context) (bool, error) {
@@ -145,8 +225,10 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	jobs := []*Job{job}
-	if _, ok := w.AI.(DocumentProvider); ok && w.SyntaxDocuments > 1 && job.TwoStage && len(job.Plan) == 0 && len(job.Progress) == 0 {
-		more, err := w.Store.ClaimCompanions(ctx, *job, w.SyntaxDocuments-1)
+	_, shares := w.AI.(DocumentProvider)
+	shares = shares && w.Aggregation != AggregateNone && job.TwoStage && len(job.Plan) == 0
+	if shares && w.Documents > 1 && len(job.Progress) == 0 {
+		more, err := w.Store.ClaimCompanions(ctx, *job, w.Documents-1)
 		if err != nil {
 			slog.Warn("collection review companions could not be claimed", "audio_job_id", job.ID)
 		}
@@ -154,11 +236,12 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 			jobs = append(jobs, &more[i])
 		}
 	}
-	if len(jobs) == 1 {
+	// One recording gains nothing from sharing only its syntax request.
+	if !shares || (len(jobs) == 1 && w.Aggregation == AggregateSyntax) {
 		return true, w.run(ctx, job)
 	}
-	if waitErr := w.syntaxTogether(ctx, jobs); waitErr != nil {
-		// The shared request waits for a quota: every review waits with it.
+	if waitErr := w.together(ctx, jobs); waitErr != nil {
+		// A shared request waits for a quota: every review waits with it.
 		var errs []error
 		for _, job := range jobs {
 			finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -167,7 +250,9 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		}
 		return true, errors.Join(errs...)
 	}
-	// Naming stays one request per review; the reviews run side by side.
+	// Each review finishes on its own: what the shared requests saved is
+	// skipped, anything missing is requested for that review alone, and the
+	// result is applied. The reviews run side by side.
 	errs := make([]error, len(jobs))
 	var wg sync.WaitGroup
 	for i, job := range jobs {

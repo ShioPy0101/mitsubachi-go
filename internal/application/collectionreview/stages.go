@@ -164,7 +164,8 @@ func (w Worker) reviewBatch(ctx context.Context, job Job, original, request Inpu
 				}
 				progress.Organization.Items = append(progress.Organization.Items, accepted...)
 			}
-			if err := w.Store.SaveProgress(ctx, job, original, *progress, request.Stage, result.RequestID, len(accepted)); err != nil {
+			record := StageRecord{Stage: request.Stage, RequestID: result.RequestID, Saved: len(accepted), Primary: true, Usage: result.Usage}
+			if err := w.Store.SaveProgress(ctx, job, original, *progress, record); err != nil {
 				return err
 			}
 		}

@@ -52,7 +52,7 @@ func TestCollectionQueue(t *testing.T) {
 	}
 	execute(`
 		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint,
-			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb);
+			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb, submission_id uuid);
 		CREATE TABLE organization_memberships(id bigint PRIMARY KEY, user_id bigint);
 		CREATE TABLE ai_audit_events(organization_id bigint, actor_user_id bigint, audio_job_id bigint,
 			event text, operation text, details jsonb, created_at timestamptz);
@@ -259,7 +259,9 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("queued group summaries did not become eligible: %+v %v", job, err)
 	}
 	progress := collectionreview.Progress{Syntax: []collectionreview.Edit{{ID: 11}, {ID: 12}}}
-	if err := store.SaveProgress(ctx, *job, collectionreview.Input{Snapshot: "test"}, progress, "syntax", "", 2); err != nil {
+	record := collectionreview.StageRecord{Stage: "syntax", RequestID: "", Saved: 2, Documents: 3, Primary: true,
+		Usage: &collectionreview.Usage{InputTokens: 120, OutputTokens: 40}}
+	if err := store.SaveProgress(ctx, *job, collectionreview.Input{Snapshot: "test"}, progress, record); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Finish(ctx, *job, "review_provider_failed", nil); err != nil {
@@ -270,7 +272,8 @@ func TestCollectionQueue(t *testing.T) {
 	if err != nil || job == nil || !job.TwoStage || len(job.Progress) == 0 || len(job.Plan) != 0 {
 		t.Fatalf("syntax progress not available after retry: %+v %v", job, err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='stage_saved' AND details->>'stage'='syntax'`).Scan(&count); err != nil || count != 1 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='stage_saved' AND details->>'stage'='syntax'
+		AND details->>'aggregate_size'='3' AND details->>'request_count'='1' AND details->>'input_tokens'='120' AND details->>'output_tokens'='40'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("saved stage audit missing: %d %v", count, err)
 	}
 
@@ -404,7 +407,7 @@ func TestClaimCompanionsTakesOnlyReadyReviewsOfTheSameMember(t *testing.T) {
 	}
 	execute(`
 		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint,
-			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb);
+			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb, submission_id uuid);
 		CREATE TABLE organization_memberships(id bigint PRIMARY KEY, user_id bigint);
 		CREATE TABLE ai_audit_events(organization_id bigint, actor_user_id bigint, audio_job_id bigint,
 			event text, operation text, details jsonb, created_at timestamptz);
