@@ -242,3 +242,33 @@ func TestDispatchReportsAnAllocationWaitWithoutStoppingOtherOrganizations(t *tes
 		t.Fatalf("permitted batch must run and the scheduler must not stop: finished=%v gate=%v", queue.finished, r.quotaUntil)
 	}
 }
+
+type untimedGateway struct{}
+
+// It answers with timed words and one word without timing spread over the
+// padding between the two materials.
+func (untimedGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
+	return Transcript{Words: []Word{
+		{StartMS: parts[0].StartMS + 10, EndMS: parts[0].StartMS + 200, Text: "一"},
+		{StartMS: parts[1].EndMS - 100, EndMS: parts[2].StartMS + 100, Text: "どちら", Estimated: true},
+	}, Metrics: Metrics{RequestCount: 1}}, nil
+}
+
+func TestDispatchSendsAgainOnlyTheBatchesWhoseTextCannotBePlacedSafely(t *testing.T) {
+	queue := &fakeQueue{groups: [][]Job{groupOf()}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: untimedGateway{}}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	// The word may belong to the last part of batch 1 or to batch 2: both are
+	// sent again; nothing is put in a file it may not belong to.
+	if len(queue.finished) != 0 || len(queue.failures) != 2 {
+		t.Fatalf("finished=%v failures=%+v", queue.finished, queue.failures)
+	}
+	for id, failure := range queue.failures {
+		if failure.Reason != "ambiguous_transcription" || !failure.Retryable || failure.RetryAt == nil ||
+			failure.Class != audioanalysis.ClassRejected {
+			t.Fatalf("batch %d: %+v", id, failure)
+		}
+	}
+}

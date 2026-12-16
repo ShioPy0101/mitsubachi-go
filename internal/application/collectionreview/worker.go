@@ -4,11 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 )
@@ -278,6 +278,7 @@ func (w Worker) run(ctx context.Context, job *Job) error {
 	if result, err = w.reviewAndAudit(ctx, *job, input); err != nil {
 		return w.fail(ctx, job, "review_provider_failed", err)
 	}
+	result = normalize(input, result, job.ID)
 	if err := Validate(input, result); err != nil {
 		return w.fail(ctx, job, "review_invalid", err)
 	}
@@ -334,6 +335,76 @@ func (w Worker) reviewAndAudit(ctx context.Context, job Job, input Input) (Resul
 	return result, errors.Join(err, w.Store.RecordProviderPosts(audit, job, input.Stage, posts))
 }
 
+// normalize keeps what a single-request review returned, in the input's
+// order: the first result of each item, its applicable changes, cleaned
+// names, a destination only among the candidates and context points that
+// name items of the review. An item without a result keeps its text and name.
+func normalize(input Input, result Result, reviewID int64) Result {
+	left := Left{}
+	folder, cleaned := cleanName(result.Folder)
+	if cleaned {
+		left.add("folder_cleaned", 1)
+	}
+	result.Folder = folder
+	if result.DestinationID != nil && !(&member{input: input}).allows(*result.DestinationID) {
+		left.add("destination_not_a_candidate", 1)
+		result.DestinationID = nil
+	}
+	known := make(map[int64]bool, len(input.Items))
+	for _, item := range input.Items {
+		known[item.ID] = true
+	}
+	if result.Context != nil {
+		for _, points := range []*[]ContextPoint{&result.Context.Observations, &result.Context.Hypotheses} {
+			kept := (*points)[:0]
+			for _, point := range *points {
+				ids := point.ItemIDs[:0]
+				for _, id := range point.ItemIDs {
+					if known[id] {
+						ids = append(ids, id)
+					}
+				}
+				if strings.TrimSpace(point.Description) == "" || len(ids) == 0 {
+					left.add("context_point_without_evidence", 1)
+					continue
+				}
+				point.ItemIDs = ids
+				kept = append(kept, point)
+			}
+			*points = kept
+		}
+	}
+	edits := editsByID(result.Items)
+	items := make([]Edit, 0, len(input.Items))
+	for _, item := range input.Items {
+		edit, ok := edits[item.ID]
+		if !ok {
+			left.add("item_not_returned", 1)
+		}
+		title, cleaned := cleanName(edit.Title)
+		if cleaned {
+			left.add("title_cleaned", 1)
+		}
+		corrected := correct(item, edit.Changes, left)
+		corrected.Title = title
+		items = append(items, corrected)
+	}
+	result.Items = items
+	if len(left) > 0 {
+		args := []any{"collection_review_id", reviewID}
+		for reason, count := range left {
+			args = append(args, reason, count)
+		}
+		slog.Info("collection review values left out", args...)
+	}
+	return result
+}
+
+// Validate checks a plan before it is saved or applied: Mitsubachi's own
+// guard that every item is there once, in order, with names a file can hold
+// and text that differs from the transcript only by its declared changes.
+// Results are normalized before this, so a provider's answer does not fail
+// here; a stored plan that does is refused.
 func Validate(input Input, result Result) error {
 	if len(input.Items) == 0 || len(input.Items) != len(result.Items) || !validName(result.Folder) {
 		return errors.New("invalid collection result")
@@ -360,13 +431,7 @@ func Validate(input Input, result Result) error {
 	}
 	if result.Context != nil {
 		for _, points := range [][]ContextPoint{result.Context.Observations, result.Context.Hypotheses} {
-			if len(points) > 20 {
-				return errors.New("too many context points")
-			}
 			for _, point := range points {
-				if strings.TrimSpace(point.Description) == "" || len(point.ItemIDs) == 0 {
-					return errors.New("context point has no evidence")
-				}
 				for _, id := range point.ItemIDs {
 					if _, ok := expected[id]; !ok {
 						return errors.New("context references an unrelated item")
@@ -377,15 +442,14 @@ func Validate(input Input, result Result) error {
 	}
 	for index, edit := range result.Items {
 		transcript, exists := expected[edit.ID]
-		if !exists || edit.ID != input.Items[index].ID || !validName(edit.Title) || len(edit.Changes) > 50 {
+		if !exists || edit.ID != input.Items[index].ID || !validName(edit.Title) {
 			return errors.New("invalid collection edit")
 		}
 		if edit.Text == nil {
 			if len(edit.Changes) != 0 {
 				return errors.New("missing text for a collection correction")
 			}
-		} else if strings.TrimSpace(*edit.Text) == "" || utf8.RuneCountInString(*edit.Text) > 18_000 ||
-			!matchesTextEdits(transcript, *edit.Text, edit.Changes) {
+		} else if !matchesTextEdits(transcript, *edit.Text, edit.Changes) {
 			return errors.New("collection text contains an undeclared correction")
 		}
 		delete(expected, edit.ID)
@@ -397,8 +461,7 @@ func Validate(input Input, result Result) error {
 // later occurrences of the same phrase that the review decided to leave alone.
 func matchesTextEdits(original, revised string, changes []Change) bool {
 	for _, change := range changes {
-		if change.Before == "" || change.After == "" || change.Before == change.After ||
-			strings.TrimSpace(change.Reason) == "" || utf8.RuneCountInString(change.Reason) > 300 {
+		if change.Before == "" || change.Before == change.After {
 			return false
 		}
 		prefix := 0
@@ -427,7 +490,7 @@ func validName(name *string) bool {
 		return true
 	}
 	return *name == strings.TrimSpace(*name) && *name != "." && *name != ".." &&
-		len(*name) > 0 && len(*name) <= 180 &&
+		len(*name) > 0 && len(*name) <= maxNameBytes &&
 		strings.IndexFunc(*name, func(value rune) bool {
 			return unicode.IsControl(value) || unicode.Is(unicode.Cf, value) || strings.ContainsRune(`<>:"/\|?*`, value)
 		}) < 0

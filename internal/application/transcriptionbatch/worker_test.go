@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 )
 
-func TestDistributeUsesOffsetsAndNeverAssignsPadding(t *testing.T) {
+func TestDistributeUsesOffsetsAndNeverAssignsPaddingButKeepsWordsInQuietParts(t *testing.T) {
 	parts := []Part{
 		{SegmentID: 7, StartMS: 0, EndMS: 1000, SourceStartMS: 500, SourceEndMS: 1500},
 		{SegmentID: 3, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
@@ -23,15 +24,17 @@ func TestDistributeUsesOffsetsAndNeverAssignsPadding(t *testing.T) {
 		{StartMS: 1210, EndMS: 1420, Text: "品川"},
 		{StartMS: 2300, EndMS: 2400, Text: "幻聴"},
 	}
-	got, err := distribute(parts, activity, words, 2700)
+	got, ambiguous, err := distribute(parts, activity, words, 2700)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The local energy check found part 3 quiet, but the provider heard words
+	// there: what the provider answered is kept.
 	if got[0].SegmentID != 7 || got[0].Text != "東京" || got[0].SourceStartMS != 500 ||
 		!reflect.DeepEqual(got[0].Timestamps, []audioanalysis.SpeechSegment{{Start: .75, End: 1, Text: "東京"}}) ||
 		got[1].Text != "品川" || got[1].Timestamps[0].Start != 0 ||
-		!got[2].Silence || got[2].Text != "" {
-		t.Fatalf("unexpected mapping: %+v", got)
+		got[2].Silence || got[2].Text != "幻聴" || !reflect.DeepEqual(ambiguous, []bool{false, false, false}) {
+		t.Fatalf("unexpected mapping: %+v %v", got, ambiguous)
 	}
 }
 
@@ -58,7 +61,7 @@ func TestDistributeStoresAudiblePartsWithoutWordsAsEmptyResults(t *testing.T) {
 		"speech only at the start": {{StartMS: 80, EndMS: 600, Text: "まもなく"}},
 		"no words at all":          {},
 	} {
-		got, err := distribute(parts, activity, words, 32_276)
+		got, _, err := distribute(parts, activity, words, 32_276)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -74,17 +77,43 @@ func TestDistributeStoresAudiblePartsWithoutWordsAsEmptyResults(t *testing.T) {
 	}
 }
 
-func TestDistributeRejectsStructurallyInvalidWords(t *testing.T) {
+func TestDistributeNormalizesTimingInsteadOfFailing(t *testing.T) {
 	parts := []Part{{SegmentID: 1, EndMS: 10_000}}
-	for _, words := range [][]Word{
-		{{StartMS: 100, EndMS: 10_300, Text: "範囲外"}},
-		{{StartMS: 500, EndMS: 600, Text: "後"}, {StartMS: 100, EndMS: 200, Text: "前"}},
-		{{StartMS: 300, EndMS: 300, Text: "長さ0"}},
-		{{StartMS: 100, EndMS: 200, Text: " "}},
+	for name, words := range map[string][]Word{
+		"past the end": {{StartMS: 100, EndMS: 10_300, Text: "範囲外"}},
+		"backwards":    {{StartMS: 500, EndMS: 600, Text: "後"}, {StartMS: 100, EndMS: 200, Text: "前"}},
+		"zero length":  {{StartMS: 300, EndMS: 300, Text: "長さ0"}},
+		"only a blank": {{StartMS: 100, EndMS: 200, Text: " "}, {StartMS: 200, EndMS: 300, Text: "残る"}},
+		"long":         {{StartMS: 0, EndMS: 9_000, Text: strings.Repeat("長", 100_000)}},
 	} {
-		if _, err := distribute(parts, []Activity{{Audible: true, LastMS: 9500}}, words, 10_000); err == nil {
-			t.Fatalf("accepted invalid word timing: %+v", words)
+		got, ambiguous, err := distribute(parts, []Activity{{Audible: true, LastMS: 9500}}, words, 10_000)
+		if err != nil || ambiguous[0] || got[0].Silence || got[0].Text == "" {
+			t.Fatalf("%s: %v %v %+v", name, err, ambiguous, got)
 		}
+		for _, span := range got[0].Timestamps {
+			if span.Start < 0 || span.End < span.Start || span.End > 10 {
+				t.Fatalf("%s: timing not normalized: %+v", name, got[0].Timestamps)
+			}
+		}
+	}
+}
+
+func TestDistributeReportsOnlyThePartsTextWithoutTimingMayBelongTo(t *testing.T) {
+	parts := []Part{
+		{SegmentID: 1, StartMS: 0, EndMS: 1000},
+		{SegmentID: 2, StartMS: 1250, EndMS: 2000},
+		{SegmentID: 3, StartMS: 2250, EndMS: 3000},
+	}
+	activity := []Activity{{Audible: true}, {Audible: true}, {Audible: true}}
+	got, ambiguous, err := distribute(parts, activity, []Word{
+		{StartMS: 100, EndMS: 400, Text: "一"},
+		// Estimated within part 1 only: placed there.
+		{StartMS: 400, EndMS: 900, Text: "推定", Estimated: true},
+		// Estimated over the gap between parts 2 and 3: either may own it.
+		{StartMS: 1500, EndMS: 2600, Text: "不明", Estimated: true},
+	}, 3000)
+	if err != nil || got[0].Text != "一推定" || !reflect.DeepEqual(ambiguous, []bool{false, true, true}) {
+		t.Fatalf("unexpected: %v %v %+v", err, ambiguous, got)
 	}
 }
 

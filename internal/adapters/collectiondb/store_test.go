@@ -312,6 +312,30 @@ func TestCollectionQueue(t *testing.T) {
 		}
 	}
 	assertSettled(4, "released")
+	var prerequisite string
+	if err := pool.QueryRow(ctx, `SELECT error_code FROM ai_audio_collection_reviews WHERE audio_job_id=4`).Scan(&prerequisite); err != nil ||
+		prerequisite != "review_prerequisite_failed" {
+		t.Fatalf("a failed transcription is a prerequisite failure: %s %v", prerequisite, err)
+	}
+
+	// Work that stopped moving without any failure is stale, not a provider
+	// or prerequisite failure.
+	execute(`
+		INSERT INTO ai_audio_jobs VALUES (5,'completed',5,7,17,39,'{"collection_pipeline":"two_stage"}');
+		INSERT INTO ai_audio_segments VALUES (51,5);
+		INSERT INTO ai_audio_analyses(ai_audio_segment_id,transcription_state,transcription,summary_state,updated_at)
+			VALUES (51,'running',NULL,'idle',now() - interval '1 hour');
+		SELECT enqueue_ai_audio_collection_review(5);
+		UPDATE ai_audio_collection_reviews SET updated_at=now() - interval '1 hour' WHERE audio_job_id=5;
+	`)
+	if _, err := claim(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	var stale string
+	if err := pool.QueryRow(ctx, `SELECT error_code FROM ai_audio_collection_reviews WHERE audio_job_id=5`).Scan(&stale); err != nil ||
+		stale != "review_stale" {
+		t.Fatalf("expected review_stale: %s %v", stale, err)
+	}
 
 	execute(`INSERT INTO ai_audio_analysis_usages(ai_audio_analysis_id,operation,state) VALUES (11,'summary','reserved')`)
 	job.MayHaveInferred = true

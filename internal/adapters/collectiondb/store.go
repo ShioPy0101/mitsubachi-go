@@ -147,7 +147,7 @@ func (s Store) upkeep(ctx context.Context) error {
 			SET state='failed', error_code='review_timeout', lease_token=NULL, lease_expires_at=NULL, updated_at=now()
 			WHERE state IN ('running','applying') AND lease_expires_at <= now()
 			RETURNING audio_job_id, error_code, 'failed' AS audit_event, 'unknown' AS usage_state,
-			          '{"failure_source":"mitsubachi","failure_code":"review_timeout"}'::jsonb AS metadata
+			          '{"failure_source":"mitsubachi","failure_code":"review_timeout","failure_class":"internal"}'::jsonb AS metadata
 		)
 	`+settleFailedReviews+auditFailedReviews); err != nil {
 		return err
@@ -163,17 +163,18 @@ func (s Store) upkeep(ctx context.Context) error {
 	}
 	if _, err := s.Exec(ctx, `
 		WITH candidates AS (
-			SELECT review.audio_job_id
+			SELECT review.audio_job_id, NOT prerequisite.failed AS stale
 			FROM ai_audio_collection_reviews AS review
 			JOIN ai_audio_jobs AS job ON job.id=review.audio_job_id
-			WHERE review.state='waiting' AND job.processing_options->>'collection_pipeline'='two_stage'
-			  AND (
-			    EXISTS (
+			CROSS JOIN LATERAL (SELECT EXISTS (
 			      SELECT 1 FROM ai_audio_segments AS segment
 			      JOIN ai_audio_analyses AS analysis ON analysis.ai_audio_segment_id=segment.id
 			      WHERE segment.ai_audio_job_id=job.id
 			        AND (analysis.transcription_state='failed' OR analysis.summary_state='failed')
-			    )
+			    ) AS failed) AS prerequisite
+			WHERE review.state='waiting' AND job.processing_options->>'collection_pipeline'='two_stage'
+			  AND (
+			    prerequisite.failed
 			    OR (
 			      review.updated_at < now() - interval '30 minutes'
 			      AND NOT EXISTS (SELECT 1 FROM ai_browser_audio_runs WHERE audio_job_id=job.id
@@ -189,12 +190,18 @@ func (s Store) upkeep(ctx context.Context) error {
 			ORDER BY review.audio_job_id FOR UPDATE OF review SKIP LOCKED LIMIT 50
 		), failed AS (
 			UPDATE ai_audio_collection_reviews AS review
-			SET state='failed', error_code='review_prerequisite_failed', next_attempt_at=NULL, updated_at=now()
+			-- A transcription or summary that failed stops the review
+			-- (review_prerequisite_failed); work that stopped moving for 30
+			-- minutes without any failure is stale (review_stale). Neither
+			-- is a provider failure.
+			SET state='failed', error_code=CASE WHEN candidates.stale THEN 'review_stale' ELSE 'review_prerequisite_failed' END,
+			    next_attempt_at=NULL, updated_at=now()
 			FROM candidates WHERE review.audio_job_id=candidates.audio_job_id
 			RETURNING review.audio_job_id, review.error_code, 'failed' AS audit_event,
 				CASE WHEN review.retry_count > 0 OR review.stage_progress IS NOT NULL OR review.result IS NOT NULL
 				     THEN 'unknown' ELSE 'released' END AS usage_state,
-				'{"failure_source":"mitsubachi","failure_code":"review_prerequisite_failed"}'::jsonb AS metadata
+				jsonb_build_object('failure_source', 'mitsubachi', 'failure_code', review.error_code,
+				  'failure_class', CASE WHEN candidates.stale THEN 'stale' ELSE 'prerequisite' END) AS metadata
 		)
 	`+settleFailedReviews+auditFailedReviews); err != nil {
 		return err
@@ -426,13 +433,26 @@ func (s Store) Checkpoint(ctx context.Context, job collectionreview.Job, input c
 	return err
 }
 
+// reviewClass is who stopped a review that ended without a provider answer
+// to blame: Mitsubachi's own work, or a result that could not be applied.
+func reviewClass(code string) string {
+	switch code {
+	case "review_apply_rejected", "review_apply_failed":
+		return audioanalysis.ClassApplyFailed
+	case "review_invalid":
+		return audioanalysis.ClassRejected
+	}
+	return audioanalysis.ClassInternal
+}
+
 func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string, cause error) error {
 	if code != "" {
-		failure := audioanalysis.Failure{Source: "mitsubachi", Code: code}
+		failure := audioanalysis.Failure{Source: "mitsubachi", Code: code, Class: reviewClass(code)}
 		var upstream *audioanalysis.GatewayError
 		if errors.As(cause, &upstream) {
 			failure = upstream.Failure
 			failure.ProviderPosts = nil
+			failure.Class = audioanalysis.ClassOf(failure)
 		}
 		// A provider failure, or an input the application could not serve,
 		// can leave the review queued: a quota wait until

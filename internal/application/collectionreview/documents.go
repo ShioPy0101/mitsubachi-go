@@ -35,10 +35,6 @@ func (j Job) size() (items, bytes int) {
 	return j.Segments, j.TextBytes + j.Segments*itemOverhead
 }
 
-// maxRounds bounds the requests of one dispatch: a long recording sent in
-// parts, plus one more for what a request left out.
-const maxRounds = 12
-
 // member is one review taking part in a dispatch.
 type member struct {
 	job      *Job
@@ -46,6 +42,11 @@ type member struct {
 	progress Progress
 	loaded   bool
 	dropped  bool
+	// failure is the last request for this review that got no answer from
+	// the provider (its own failure, a broken answer, a cut-off output).
+	// An answer clears it.
+	failure error
+	left    Left
 }
 
 // together corrects and organizes the reviews of one member in shared
@@ -53,12 +54,14 @@ type member struct {
 // a review is checked against that review's own items, folder and
 // destinations, and saved as its own progress. A recording too long for one
 // request is sent in parts; what a request leaves out is sent again, shared
-// with the others. Only a quota wait is returned, for every review to wait.
+// with the others; requests go on while they bring results, and stop after a
+// round that brought nothing twice. Only a quota wait is returned, for every
+// review to wait.
 func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
 	provider := w.AI.(DocumentProvider)
 	members := make([]*member, 0, len(jobs))
 	for _, job := range jobs {
-		m := &member{job: job}
+		m := &member{job: job, left: Left{}}
 		members = append(members, m)
 		input, err := w.Files.CollectionInput(ctx, *job)
 		if err != nil || len(input.Items) == 0 {
@@ -74,7 +77,7 @@ func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
 		}
 	}
 	retried := false
-	for round := 0; round < maxRounds; round++ {
+	for {
 		packs := pack(members, requestCapacity)
 		if len(packs) == 0 {
 			break
@@ -88,12 +91,14 @@ func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
 			progressed = progressed || saved
 		}
 		if !progressed {
-			// Nothing came back valid: one more try, then each review
-			// reports what is missing.
+			// Nothing came back: one more try, then each review keeps what
+			// it has (or reports the provider's failure).
 			if retried {
 				break
 			}
 			retried = true
+		} else {
+			retried = false
 		}
 	}
 	return members, nil
@@ -228,9 +233,12 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 	}
 	if err != nil {
 		slog.Info("collection review request failed", "document_count", len(live.documents),
-			"elapsed_ms", time.Since(started).Milliseconds())
+			"failure_class", failureClassOf(err), "elapsed_ms", time.Since(started).Milliseconds())
 		if _, wait := audioanalysis.QuotaWait(err, time.Now()); wait {
 			return false, err
+		}
+		for _, m := range live.members {
+			m.failure = err
 		}
 		if errors.As(err, &denial) && denial.Failure.Code == "provider_output_truncated" {
 			return w.split(ctx, provider, live)
@@ -240,10 +248,13 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 	returned := documentsByID(result.Documents)
 	saved, unsaved := 0, 0
 	for i, m := range live.members {
+		m.failure = nil
 		document, ok := returned[m.job.ID]
 		accepted := 0
 		if ok {
 			accepted = m.accept(live.documents[i], document)
+		} else {
+			m.left.add("document_not_returned", 1)
 		}
 		if accepted == 0 {
 			unsaved++
@@ -297,55 +308,37 @@ func (w Worker) split(ctx context.Context, provider DocumentProvider, p packed) 
 	return saved, nil
 }
 
-// documentsByID keeps each returned document id once; a repeated id is
-// dropped entirely, since neither copy can be trusted.
+// documentsByID keeps the first document returned for each id: a repeated
+// one does not replace it.
 func documentsByID(documents []DocumentResult) map[int64]DocumentResult {
 	result := make(map[int64]DocumentResult, len(documents))
-	seen := make(map[int64]bool, len(documents))
 	for _, document := range documents {
-		if seen[document.ID] {
-			delete(result, document.ID)
-			continue
+		if _, seen := result[document.ID]; !seen {
+			result[document.ID] = document
 		}
-		seen[document.ID] = true
-		result[document.ID] = document
 	}
 	return result
 }
 
-// accept keeps the items of the member's own document whose corrections
-// and names are both valid, and reports how many it kept.
+// accept keeps everything the provider returned for the member's own items
+// and reports how many items it kept. A change that cannot be applied, a
+// folder that disagrees with the one already fixed, or a destination that
+// is not a candidate is left out on its own; the rest of the item is kept.
 func (m *member) accept(sent Document, returned DocumentResult) int {
-	if len(m.progress.Organization.Items) == 0 {
-		// The folder and destination come with the first names saved.
-		if !validName(returned.Folder) || (returned.DestinationID != nil && !m.allows(*returned.DestinationID)) {
-			return 0
-		}
-	} else if sent.FolderHint != nil && returned.Folder != nil && *returned.Folder != *sent.FolderHint {
-		return 0
-	}
 	edits := editsByID(returned.Items)
 	var corrections, names []Edit
 	for _, item := range sent.Items {
 		edit, ok := edits[item.ID]
 		if !ok {
+			m.left.add("item_not_returned", 1)
 			continue
 		}
-		correction := Edit{ID: item.ID, Changes: edit.Changes}
-		if !validateStageEdit("syntax", item, &correction) {
-			continue
-		}
+		correction := correct(item, edit.Changes, m.left)
 		named := item
 		if correction.Text != nil {
 			named.Corrected, named.Raw = correction.Text, ""
 		}
-		name := edit
-		name.Changes = nil
-		if !validateStageEdit("organization", named, &name) {
-			// A correction is only kept with its names.
-			continue
-		}
-		corrections, names = append(corrections, correction), append(names, name)
+		corrections, names = append(corrections, correction), append(names, organize(named, edit, m.left))
 	}
 	if len(names) == 0 {
 		return 0
@@ -363,8 +356,20 @@ func (m *member) accept(sent Document, returned DocumentResult) int {
 	}
 	m.progress.Syntax = append(kept, corrections...)
 	if len(m.progress.Organization.Items) == 0 {
-		m.progress.Organization.Folder = returned.Folder
-		m.progress.Organization.DestinationID = returned.DestinationID
+		// The folder and destination come with the first names saved.
+		folder, cleaned := cleanName(returned.Folder)
+		if cleaned {
+			m.left.add("folder_cleaned", 1)
+		}
+		m.progress.Organization.Folder = folder
+		if returned.DestinationID != nil && m.allows(*returned.DestinationID) {
+			m.progress.Organization.DestinationID = returned.DestinationID
+		} else if returned.DestinationID != nil {
+			m.left.add("destination_not_a_candidate", 1)
+		}
+	} else if sent.FolderHint != nil && returned.Folder != nil && *returned.Folder != *sent.FolderHint {
+		// The folder was fixed by the names saved first; the names are kept.
+		m.left.add("folder_differs", 1)
 	}
 	m.progress.Organization.Items = append(m.progress.Organization.Items, names...)
 	return len(names)
@@ -379,22 +384,43 @@ func (m *member) allows(destination int64) bool {
 	return false
 }
 
-// errIncomplete marks a review whose items did not all come back valid.
-var errIncomplete = errors.New("some materials have no valid correction result")
-
-// result assembles the member's final plan once every item is named.
+// result assembles the member's final plan. An item the provider never
+// returned a result for keeps its name and text, with the transcript as its
+// summary. Only when the provider's last answer for the review was a failure
+// (not an answer) is that failure returned instead.
 func (m *member) result() (Result, error) {
 	names := editsByID(m.progress.Organization.Items)
 	corrections := editsByID(m.progress.Syntax)
 	final := m.progress.Organization
 	final.Items = make([]Edit, 0, len(m.input.Items))
+	missing := 0
 	for _, item := range m.input.Items {
 		edit, ok := names[item.ID]
 		if !ok {
-			return Result{}, errIncomplete
+			missing++
+			edit = organize(item, Edit{ID: item.ID}, Left{})
 		}
 		edit.Text, edit.Changes = corrections[item.ID].Text, corrections[item.ID].Changes
 		final.Items = append(final.Items, edit)
 	}
+	if missing > 0 && m.failure != nil {
+		return Result{}, m.failure
+	}
+	m.left.add("item_kept_unchanged", missing)
+	if len(m.left) > 0 {
+		args := []any{"collection_review_id", m.job.ID}
+		for reason, count := range m.left {
+			args = append(args, reason, count)
+		}
+		slog.Info("collection review values left out", args...)
+	}
 	return final, nil
+}
+
+func failureClassOf(err error) string {
+	var rejection *audioanalysis.GatewayError
+	if errors.As(err, &rejection) {
+		return audioanalysis.ClassOf(rejection.Failure)
+	}
+	return audioanalysis.ClassInternal
 }
