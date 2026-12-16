@@ -58,6 +58,8 @@ type group struct {
 	jobs  []Job
 	since time.Time
 	alone bool
+	// full is set when the next review would not have fitted the request.
+	full bool
 }
 
 type finished struct {
@@ -194,7 +196,9 @@ func (s Scheduler) hold(groups map[string]*group, job Job, now time.Time) {
 	if since.Before(g.since) {
 		g.since = since
 	}
-	g.jobs = append(g.jobs, job)
+	// Oldest first: a request takes the longest waiting reviews.
+	at := sort.Search(len(g.jobs), func(i int) bool { return job.ReadyAt.Before(g.jobs[i].ReadyAt) })
+	g.jobs = append(g.jobs[:at], append([]Job{job}, g.jobs[at:]...)...)
 }
 
 // next takes the ready group whose oldest review has waited longest out of
@@ -207,7 +211,7 @@ func (s Scheduler) next(groups map[string]*group, now, gate time.Time) *group {
 			// Only work that needs no provider request runs during a quota wait.
 			continue
 		}
-		if g.alone || len(g.jobs) >= s.capacity() || !now.Before(g.since.Add(s.Window)) {
+		if g.alone || s.fits(g.jobs) < len(g.jobs) || len(g.jobs) >= s.capacity() || !now.Before(g.since.Add(s.Window)) {
 			ready = append(ready, g)
 		}
 	}
@@ -222,13 +226,31 @@ func (s Scheduler) next(groups map[string]*group, now, gate time.Time) *group {
 	})
 	g := ready[0]
 	delete(groups, g.key)
-	if len(g.jobs) > s.capacity() {
+	if taken := s.fits(g.jobs); taken < len(g.jobs) {
 		// The rest stay for the next request. Their wait still counts from
 		// the group's oldest review, so it is not extended.
-		groups[g.key] = &group{key: g.key, owner: g.owner, jobs: g.jobs[s.capacity():], since: g.since}
-		g = &group{key: g.key, owner: g.owner, jobs: g.jobs[:s.capacity()], since: g.since}
+		groups[g.key] = &group{key: g.key, owner: g.owner, jobs: g.jobs[taken:], since: g.since}
+		g = &group{key: g.key, owner: g.owner, jobs: g.jobs[:taken], since: g.since, full: true}
 	}
 	return g
+}
+
+// fits returns how many of the group's reviews, oldest first, one request
+// holds: it closes when the next would exceed the documents, segments or
+// bytes of a request. A review larger than a request on its own is sent
+// alone, in parts.
+func (s Scheduler) fits(jobs []Job) int {
+	limit := requestCapacity
+	limit.Documents = s.capacity()
+	items, bytes := 0, 0
+	for i, job := range jobs {
+		jobItems, jobBytes := job.size()
+		if i == limit.Documents || (i > 0 && (items+jobItems > limit.Items || bytes+jobBytes > limit.Bytes)) {
+			return i
+		}
+		items, bytes = items+jobItems, bytes+jobBytes
+	}
+	return len(jobs)
 }
 
 // reason says why a group was sent, for the log.
@@ -236,7 +258,7 @@ func (s Scheduler) reason(g *group, now time.Time) string {
 	switch {
 	case g.alone:
 		return "alone"
-	case len(g.jobs) >= s.capacity():
+	case g.full || len(g.jobs) >= s.capacity():
 		return "capacity"
 	case !now.Before(g.since.Add(s.Window)):
 		return "window"

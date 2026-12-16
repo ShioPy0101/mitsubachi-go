@@ -445,7 +445,8 @@ func TestLeaseReviewsTakesReadyReviewsOfEveryUploadUpToEachOwnersShare(t *testin
 			t.Fatalf("lease without token or readiness: %+v", job)
 		}
 	}
-	if job, ok := owners[1]; !ok || job.OrganizationID != 7 || job.MembershipID != 17 || job.SubmissionID != "00000000-0000-0000-0000-000000000001" {
+	if job, ok := owners[1]; !ok || job.OrganizationID != 7 || job.MembershipID != 17 || job.SubmissionID != "00000000-0000-0000-0000-000000000001" ||
+		job.Segments != 1 || job.TextBytes != len("一") {
 		t.Fatalf("owner of review 1: %+v", owners)
 	}
 	if _, ok := owners[3]; !ok {

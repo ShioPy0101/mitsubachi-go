@@ -96,6 +96,9 @@ type Job struct {
 	MembershipID   int64
 	SubmissionID   string
 	ReadyAt        time.Time
+	// Segments and TextBytes size the review's request.
+	Segments  int
+	TextBytes int
 	Progress       json.RawMessage
 	ID             int64
 	Token          string

@@ -194,3 +194,23 @@ func TestALongQuotaWaitPutsTheReviewsBackInTheQueue(t *testing.T) {
 		t.Fatalf("expected the review to wait in the queue: %v %+v", stub.finished, rec.snapshot())
 	}
 }
+
+func TestARequestClosesWhenTheNextReviewWouldExceedItsSegmentsOrBytes(t *testing.T) {
+	s := Scheduler{Documents: 5}
+	job := func(segments, bytes int) Job { return Job{Segments: segments, TextBytes: bytes} }
+	for _, c := range []struct {
+		name string
+		jobs []Job
+		want int
+	}{
+		{"documents", []Job{job(1, 10), job(1, 10), job(1, 10), job(1, 10), job(1, 10), job(1, 10)}, 5},
+		{"segments", []Job{job(60, 100), job(30, 100), job(20, 100)}, 2},
+		{"bytes", []Job{job(5, 30_000), job(5, 30_000)}, 1},
+		{"a review larger than a request goes alone", []Job{job(150, 100_000), job(1, 10)}, 1},
+		{"all fit", []Job{job(10, 1000), job(10, 1000)}, 2},
+	} {
+		if got := s.fits(c.jobs); got != c.want {
+			t.Errorf("%s: took %d, want %d", c.name, got, c.want)
+		}
+	}
+}
