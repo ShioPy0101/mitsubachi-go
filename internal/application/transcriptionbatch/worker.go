@@ -32,6 +32,7 @@ type Job struct {
 	ID             int64  `json:"id"`
 	JobID          int64  `json:"job_id"`
 	OrganizationID int64  `json:"organization_id"`
+	MembershipID   int64  `json:"membership_id"`
 	DurationMS     int64  `json:"duration_ms"`
 	Token          string `json:"lease_token"`
 	Attempt        int    `json:"attempt"`
@@ -53,7 +54,11 @@ type Word struct {
 }
 
 type Metrics struct {
-	GatewayRequestID     string `json:"gateway_request_id,omitempty"`
+	GatewayRequestID string `json:"gateway_request_id,omitempty"`
+	// DispatchID names the provider request that carried this batch together
+	// with DispatchSize batches. Usage and request counts sit on one of them.
+	DispatchID           string `json:"dispatch_id,omitempty"`
+	DispatchSize         int    `json:"dispatch_size,omitempty"`
 	EstimatedInputTokens *int   `json:"estimated_input_tokens,omitempty"`
 	InputTokens          *int   `json:"input_tokens,omitempty"`
 	OutputTokens         *int   `json:"output_tokens,omitempty"`
@@ -96,11 +101,45 @@ type Failure struct {
 	Metrics
 }
 
+// Dispatch is a group of batches sent in one provider request. The
+// Scheduler only groups batches of one organization member, and each keeps
+// its own lease and outcome.
+type Dispatch struct {
+	ID      string
+	Batches []Job
+}
+
+// Lease asks Ruby for ready batches. Ruby only locks and returns them;
+// grouping, order and timing are decided here.
+type Lease struct {
+	Limit    int    `json:"limit"`
+	PerOwner int    `json:"per_owner"`
+	Order    string `json:"order"`
+}
+
+// Permit is Ruby's answer for one batch: permitted; unavailable when the
+// lease or source is gone; rejected when the organization's allocation
+// refuses it. Ruby has already finished an unavailable or rejected batch,
+// so nothing is reported for it.
+type Permit struct {
+	ID     int64  `json:"id"`
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// Report is the outcome of one batch: completed with a Result, failed with
+// a Failure, or released unused (it goes back without using an attempt).
+type Report struct {
+	ID      int64  `json:"id"`
+	Token   string `json:"lease_token"`
+	Outcome string `json:"outcome"`
+	Payload any    `json:"payload,omitempty"`
+}
+
 type Queue interface {
-	ClaimBatch(context.Context) (*Job, error)
-	PermitBatch(context.Context, Job) error
-	CompleteBatch(context.Context, Job, Result) error
-	FailBatch(context.Context, Job, Failure) error
+	LeaseBatches(context.Context, Lease) ([]Job, error)
+	PermitBatches(context.Context, []Job) ([]Permit, error)
+	ReportBatches(context.Context, []Report) error
 }
 
 type Media interface {
@@ -123,46 +162,90 @@ type Worker struct {
 	Gateway Gateway
 }
 
-func (w Worker) RunOne(ctx context.Context) (bool, error) {
-	if w.Gateway == nil {
-		return false, nil
+// errFinished marks a batch Ruby already finished or took back while
+// permitting it. There is nothing left to report for it.
+var errFinished = errors.New("transcription batch is no longer leased")
+
+// reports collects the outcomes of one dispatch, which are saved in one call.
+type reports struct {
+	started    time.Time
+	list       []Report
+	quotaUntil time.Time
+}
+
+// add records the outcome of one batch. Ruby owns the next execution time.
+func (r *reports) add(job Job, result Result, failure Failure, runErr error) {
+	if errors.Is(runErr, errFinished) {
+		return
 	}
-	claim, stop := context.WithTimeout(ctx, 5*time.Second)
-	job, err := w.Queue.ClaimBatch(claim)
-	stop()
-	if job == nil || err != nil {
-		return false, err
-	}
-	started := time.Now()
-	work, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	result, failure, runErr := w.process(work, *job)
 	if runErr == nil {
-		result.ElapsedMS = time.Since(started).Milliseconds()
-		save, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		err := w.Queue.CompleteBatch(save, *job, result)
-		cancelSave()
-		if err != nil {
-			// A transport timeout does not tell us whether the database
-			// committed. Retrying the same completion does not rerun inference.
-			retry, stopRetry := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer stopRetry()
-			return true, w.Queue.CompleteBatch(retry, *job, result)
-		}
-		return true, nil
+		result.ElapsedMS = time.Since(r.started).Milliseconds()
+		r.list = append(r.list, Report{ID: job.ID, Token: job.Token, Outcome: "completed", Payload: result})
+		return
 	}
 	failure = schedule(failure, job.Attempt)
-	failure.ElapsedMS = time.Since(started).Milliseconds()
-	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelFinish()
-	if err := w.Queue.FailBatch(finish, *job, failure); err != nil {
-		return true, errors.Join(runErr, err)
+	failure.ElapsedMS = time.Since(r.started).Milliseconds()
+	if failure.Quota && failure.RetryAt != nil && failure.RetryAt.After(r.quotaUntil) {
+		r.quotaUntil = *failure.RetryAt
 	}
+	r.list = append(r.list, Report{ID: job.ID, Token: job.Token, Outcome: "failed", Payload: failure})
 	slog.Info("audio batch deferred or failed", "organization_id", job.OrganizationID,
 		"audio_job_id", job.JobID, "batch_id", job.ID, "provider", "gemini_transcribe",
-		"reason", failure.Reason, "quota_wait", failure.Quota, "retry_scheduled", failure.RetryAt != nil)
-	// The database owns the next execution time. Yield the worker to other jobs.
-	return true, nil
+		"dispatch_id", failure.DispatchID, "reason", failure.Reason, "quota_wait", failure.Quota,
+		"retry_scheduled", failure.RetryAt != nil)
+}
+
+// save stores every outcome of a dispatch in one call. A transport timeout
+// does not tell whether Ruby committed; saving the same outcomes again does
+// not rerun inference, and a lease already finished is simply skipped.
+func (w Worker) save(ctx context.Context, r *reports) error {
+	if len(r.list) == 0 {
+		return nil
+	}
+	var err error
+	for range 2 {
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		err = w.Queue.ReportBatches(save, r.list)
+		cancel()
+		if err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// runAlone sends one batch in its own provider request.
+func (w Worker) runAlone(ctx context.Context, job Job, r *reports) {
+	work, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	result, failure, runErr := w.process(work, job)
+	r.add(job, result, failure, runErr)
+}
+
+// permit asks Ruby whether the batches may still be sent. It returns the
+// permitted ones; the others were finished by Ruby. When Ruby cannot be
+// asked, every batch gets the same retryable failure.
+func (w Worker) permit(ctx context.Context, jobs []Job, r *reports) []Job {
+	answers, err := w.Queue.PermitBatches(ctx, jobs)
+	if err == nil && len(answers) != len(jobs) {
+		err = errors.New("permit answers do not match the batches")
+	}
+	if err != nil {
+		for _, job := range jobs {
+			r.add(job, Result{}, permitFailure(err, job.Attempt), err)
+		}
+		return nil
+	}
+	permitted := jobs[:0:0]
+	for i, job := range jobs {
+		if answers[i].ID == job.ID && answers[i].Status == "permitted" {
+			permitted = append(permitted, job)
+			continue
+		}
+		slog.Info("audio batch not permitted", "organization_id", job.OrganizationID, "audio_job_id", job.JobID,
+			"batch_id", job.ID, "status", answers[i].Status, "reason", answers[i].Reason)
+	}
+	return permitted
 }
 
 func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
@@ -182,8 +265,15 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 		// interrupted worker (shutdown or timeout) is worth another attempt.
 		return Result{}, Failure{Reason: "prepare_failed", Retryable: ctx.Err() != nil, RetryAt: backoff(job.Attempt)}, err
 	}
-	if err := w.Queue.PermitBatch(ctx, job); err != nil {
+	answers, err := w.Queue.PermitBatches(ctx, []Job{job})
+	if err == nil && (len(answers) != 1 || answers[0].ID != job.ID) {
+		err = errors.New("permit answer does not match the batch")
+	}
+	if err != nil {
 		return Result{}, permitFailure(err, job.Attempt), err
+	}
+	if answers[0].Status != "permitted" {
+		return Result{}, Failure{}, errFinished
 	}
 	var transcript Transcript
 	hasAudio := false
@@ -267,20 +357,10 @@ func gatewayFailure(err error, attempt int) Failure {
 	return fail
 }
 
-// permitFailure classifies a rejected usage reservation from Ruby.
-func permitFailure(err error, attempt int) Failure {
-	fail := Failure{Reason: "analysis_permit_failed", Retryable: true, RetryAt: backoff(attempt)}
-	var limited interface{ QuotaExceeded() bool }
-	var gone interface{ Permanent() bool }
-	switch {
-	case errors.As(err, &limited) && limited.QuotaExceeded():
-		next := time.Now().UTC().Add(time.Minute)
-		fail.Quota, fail.RetryAt = true, &next
-	case errors.As(err, &gone) && gone.Permanent():
-		// The job was withdrawn, its sources changed, or AI is no longer allowed.
-		fail.Retryable = false
-	}
-	return fail
+// permitFailure covers a permit Ruby could not answer. Refusals are
+// answered per batch and finished by Ruby, so this is always transient.
+func permitFailure(_ error, attempt int) Failure {
+	return Failure{Reason: "analysis_permit_failed", Retryable: true, RetryAt: backoff(attempt)}
 }
 
 func backoff(attempt int) *time.Time {

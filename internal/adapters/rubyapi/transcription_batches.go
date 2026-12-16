@@ -4,53 +4,64 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
-	"strconv"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/transcriptionbatch"
 )
 
 const transcriptionBatches = "http://ruby/internal/ai/v1/transcription_batches/"
 
-func (c *Client) ClaimBatch(ctx context.Context) (*transcriptionbatch.Job, error) {
-	response, err := c.postJob(ctx, transcriptionBatches+"claim", "", nil, "", 0)
-	if err != nil {
-		return nil, err
+// LeaseBatches leases up to lease.Limit ready batches in one call.
+func (c *Client) LeaseBatches(ctx context.Context, lease transcriptionbatch.Lease) ([]transcriptionbatch.Job, error) {
+	var jobs []transcriptionbatch.Job
+	return jobs, c.bulk(ctx, "lease", lease, &jobs, 8<<20)
+}
+
+// PermitBatches asks Ruby, once for all batches, whether they may be sent.
+func (c *Client) PermitBatches(ctx context.Context, jobs []transcriptionbatch.Job) ([]transcriptionbatch.Permit, error) {
+	type lease struct {
+		ID    int64  `json:"id"`
+		Token string `json:"lease_token"`
 	}
-	defer response.Body.Close()
-	var body struct {
-		Data *transcriptionbatch.Job `json:"data"`
+	leases := make([]lease, len(jobs))
+	for i, job := range jobs {
+		leases[i] = lease{job.ID, job.Token}
 	}
-	err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&body)
-	return body.Data, err
+	var answers []transcriptionbatch.Permit
+	return answers, c.bulk(ctx, "permit", map[string]any{"batches": leases}, &answers, 1<<20)
 }
 
-func (c *Client) PermitBatch(ctx context.Context, job transcriptionbatch.Job) error {
-	return c.batchAction(ctx, job, "permit", nil)
-}
-
-func (c *Client) CompleteBatch(ctx context.Context, job transcriptionbatch.Job, result transcriptionbatch.Result) error {
-	return c.batchAction(ctx, job, "complete", result)
-}
-
-func (c *Client) FailBatch(ctx context.Context, job transcriptionbatch.Job, failure transcriptionbatch.Failure) error {
-	return c.batchAction(ctx, job, "fail", failure)
-}
-
-func (c *Client) batchAction(ctx context.Context, job transcriptionbatch.Job, action string, payload any) error {
-	var body io.Reader
-	var length int64
-	if payload != nil {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return err
+// ReportBatches saves the outcomes of several batches in one call. Each
+// outcome commits on its own; one whose lease is gone is skipped by Ruby.
+func (c *Client) ReportBatches(ctx context.Context, reports []transcriptionbatch.Report) error {
+	var answers []struct {
+		ID     int64  `json:"id"`
+		Status string `json:"status"`
+	}
+	if err := c.bulk(ctx, "report", map[string]any{"reports": reports}, &answers, 1<<20); err != nil {
+		return err
+	}
+	for _, answer := range answers {
+		if answer.Status == "invalid" {
+			return errors.New("ruby rejected a transcription batch result")
 		}
-		body, length = bytes.NewReader(data), int64(len(data))
 	}
-	endpoint := transcriptionBatches + strconv.FormatInt(job.ID, 10) + "/" + action
-	response, err := c.postJob(ctx, endpoint, job.Token, body, "application/json", length)
+	return nil
+}
+
+func (c *Client) bulk(ctx context.Context, action string, payload, into any, limit int64) error {
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	return response.Body.Close()
+	response, err := c.postJob(ctx, transcriptionBatches+action, "", bytes.NewReader(data), "application/json", int64(len(data)))
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	body := struct {
+		Data any `json:"data"`
+	}{Data: into}
+	return json.NewDecoder(io.LimitReader(response.Body, limit)).Decode(&body)
 }

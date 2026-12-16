@@ -82,20 +82,10 @@ func TestTransientFailuresStopBeingScheduledAtTheAttemptLimit(t *testing.T) {
 	}
 }
 
-type permitError struct{ quota, permanent bool }
-
-func (e permitError) Error() string       { return "permit" }
-func (e permitError) QuotaExceeded() bool { return e.quota }
-func (e permitError) Permanent() bool     { return e.permanent }
-
-func TestPermitFailureClassification(t *testing.T) {
-	if got := schedule(permitFailure(permitError{quota: true}, 1), 1); !got.Quota || got.RetryAt == nil {
-		t.Fatalf("usage limit should wait: %+v", got)
-	}
-	if got := schedule(permitFailure(permitError{permanent: true}, 1), 1); got.Retryable || got.RetryAt != nil {
-		t.Fatalf("withdrawn job should stop: %+v", got)
-	}
-	if got := schedule(permitFailure(errors.New("connection reset"), 1), 1); !got.Retryable || got.RetryAt == nil {
+// Refusals come back per batch and Ruby finishes those batches itself.
+// Only a permit Ruby could not answer is reported, as a transient failure.
+func TestPermitFailureIsTransient(t *testing.T) {
+	if got := schedule(permitFailure(errors.New("connection reset"), 1), 1); !got.Retryable || got.RetryAt == nil || got.Quota {
 		t.Fatalf("transport failure should retry: %+v", got)
 	}
 }
