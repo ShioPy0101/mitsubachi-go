@@ -179,6 +179,46 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("quota waits were not audited: %d %v", waits, err)
 	}
 
+	// A wait for the organization's own allocation is marked, and Rails can
+	// ask for it to be tried now when the limits are relaxed. A provider quota
+	// wait keeps its recovery time.
+	wake := func(organization int64) int {
+		t.Helper()
+		var woken int
+		if err := pool.QueryRow(ctx, `SELECT wake_ai_audio_collection_allocation_waits(ARRAY[$1]::bigint[])`, organization).Scan(&woken); err != nil {
+			t.Fatal(err)
+		}
+		return woken
+	}
+	job, err = claim(ctx, store)
+	if err != nil || job == nil || job.ID != 1 {
+		t.Fatalf("could not claim collection before the allocation wait: %+v %v", job, err)
+	}
+	allocation := &audioanalysis.AllocationWait{RetryAt: time.Now().Add(time.Hour)}
+	if err := store.Finish(ctx, *job, "review_source_unavailable", allocation); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := claim(ctx, store); err != nil || next != nil {
+		t.Fatalf("claimed before the allocation recovered: %+v %v", next, err)
+	}
+	if woken := wake(8); woken != 0 {
+		t.Fatalf("woke a review of another organization: %d", woken)
+	}
+	if woken := wake(7); woken != 1 {
+		t.Fatalf("allocation wait was not woken: %d", woken)
+	}
+	job, err = claim(ctx, store)
+	if err != nil || job == nil || job.ID != 1 {
+		t.Fatalf("a woken review was not claimed: %+v %v", job, err)
+	}
+	if err := store.Finish(ctx, *job, "review_provider_failed", quota); err != nil {
+		t.Fatal(err)
+	}
+	if woken := wake(7); woken != 0 {
+		t.Fatalf("a provider quota wait was woken: %d", woken)
+	}
+	execute(`UPDATE ai_audio_collection_reviews SET next_attempt_at=now()-interval '1 second' WHERE audio_job_id=1`)
+
 	// A person cancels a quota wait: the review stops as cancelled, is not
 	// claimed, and starts again when retried.
 	job, err = claim(ctx, store)
