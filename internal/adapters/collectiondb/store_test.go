@@ -466,6 +466,17 @@ func TestLeaseReviewsTakesReadyReviewsOfEveryUploadUpToEachOwnersShare(t *testin
 	if again, err := store.LeaseReviews(ctx, 10, 5); err != nil || len(again) != 1 || again[0].ID != 2 {
 		t.Fatalf("a released review must be leased again: %+v %v", again, err)
 	}
+	if err := store.RecordDispatch(ctx, []collectionreview.Job{owners[1], owners[3]},
+		collectionreview.Decision{ID: "d1", Reason: "window", Waited: 5 * time.Second, Segments: 2, Bytes: 246}); err != nil {
+		t.Fatal(err)
+	}
+	var recorded int
+	var reason string
+	if err := pool.QueryRow(ctx, `SELECT count(*), min(details->>'reason') FROM ai_audit_events
+		WHERE event='dispatched' AND details->>'decision_id'='d1' AND (details->>'waited_ms')::int=5000`).Scan(&recorded, &reason); err != nil ||
+		recorded != 2 || reason != "window" {
+		t.Fatalf("dispatch not recorded per review: %d %s %v", recorded, reason, err)
+	}
 	lost, err := store.RenewLeases(ctx, []collectionreview.Job{owners[1], {ID: 3, Token: "stale"}})
 	if err != nil || len(lost) != 1 || lost[0] != 3 {
 		t.Fatalf("renewal must report the lost lease only: %v %v", lost, err)
