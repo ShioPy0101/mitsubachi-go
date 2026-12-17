@@ -3,18 +3,26 @@ package audiojobs
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
+// SplitOptions is the job's snapshot of the audio processing settings and
+// Ruby's current bounds on the source. Ruby decides the values; the worker
+// keeps its own safety bounds and uses the smaller.
 type SplitOptions struct {
 	BitrateKbps          int     `json:"bitrate_kbps"`
 	MinimumSilenceMS     int     `json:"minimum_silence_ms"`
 	NoiseDB              float64 `json:"noise_db"`
 	PaddingMS            int     `json:"padding_ms"`
 	BrowserTranscription bool    `json:"browser_transcription"`
+	MaximumDurationMS    int64   `json:"maximum_duration_ms"`
+	MaximumSegments      int     `json:"maximum_segments"`
+	MaximumSegmentMS     int64   `json:"maximum_segment_ms"`
 }
 
 type Job struct {
@@ -24,14 +32,47 @@ type Job struct {
 	Token          string
 	BrowserVAD     *audio.BrowserVAD
 	SplitOptions   *SplitOptions
+	// Published is how many segments an earlier attempt already published,
+	// and where the last one ended. A Ruby that takes segments only in one
+	// completion does not send it.
+	Published *Published
+}
+
+type Published struct {
+	Segments int
+	UntilMS  int64
 }
 
 type Queue interface {
 	Claim(ctx context.Context) (*Job, error)
 	Generating(ctx context.Context, job Job) error
-	Complete(ctx context.Context, job Job, segments []audiosplit.Segment) error
+	// Append publishes a part of the segments. offset is the number already
+	// published. Ruby extends the lease on each part.
+	Append(ctx context.Context, job Job, offset int, segments []audiosplit.Segment) error
+	// Complete publishes the last part and ends the split. A nil offset sends
+	// every segment at once, for a Ruby that takes no parts.
+	Complete(ctx context.Context, job Job, offset *int, segments []audiosplit.Segment) error
 	Fail(ctx context.Context, job Job) error
 }
+
+// The worker's own bounds. Ruby's bounds are smaller; these hold even if a
+// job carries larger ones.
+const (
+	safetyDuration = 12 * time.Hour
+	safetySegments = 2000
+)
+
+// A part is the internal unit of work for a long recording: it bounds the
+// staged files, the request to Ruby (Rack takes at most 128 multipart parts
+// and Ruby at most 128 MB a request) and the time one step takes. Parts never
+// move the material boundaries, which the plan fixes for the whole source.
+const (
+	partSegments = 50
+	partBytes    = 48 << 20
+	// Detection must end within Ruby's 15-minute lease from the claim.
+	detectTimeout = 12 * time.Minute
+	partTimeout   = 10 * time.Minute
+)
 
 type Worker struct {
 	Queue    Queue
@@ -58,29 +99,132 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	return true, errors.Join(runErr, w.Queue.Fail(failCtx, *job))
 }
 
+// settings applies the job's options to the worker's defaults. The defaults
+// only serve jobs from a Ruby that sends no options or no bounds.
+func (w Worker) settings(job Job) audiosplit.Settings {
+	settings := w.Settings
+	options := job.SplitOptions
+	if options == nil {
+		return settings
+	}
+	settings.BitrateKbps = options.BitrateKbps
+	settings.MinimumSilence = time.Duration(options.MinimumSilenceMS) * time.Millisecond
+	settings.NoiseDB = options.NoiseDB
+	settings.Padding = time.Duration(options.PaddingMS) * time.Millisecond
+	if options.MaximumDurationMS > 0 {
+		settings.MaximumDuration = min(time.Duration(options.MaximumDurationMS)*time.Millisecond, safetyDuration)
+	}
+	if options.MaximumSegments > 0 {
+		settings.MaximumSegments = min(options.MaximumSegments, safetySegments)
+	}
+	if options.MaximumSegmentMS > 0 {
+		settings.MaximumSegmentDuration = time.Duration(options.MaximumSegmentMS) * time.Millisecond
+	} else if options.BrowserTranscription {
+		settings.MaximumSegmentDuration = 299 * time.Second
+	}
+	return settings
+}
+
 func (w Worker) process(ctx context.Context, job Job) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
 	dir, cleanup, err := w.Stage()
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	settings := w.Settings
-	if options := job.SplitOptions; options != nil {
-		settings.BitrateKbps = options.BitrateKbps
-		settings.MinimumSilence = time.Duration(options.MinimumSilenceMS) * time.Millisecond
-		settings.NoiseDB = options.NoiseDB
-		settings.Padding = time.Duration(options.PaddingMS) * time.Millisecond
-		if options.BrowserTranscription {
-			settings.MaximumSegmentDuration = 299 * time.Second
-		}
-	}
-	splitter := w.Splitter
-	splitter.BeforeEncode = func(ctx context.Context) error { return w.Queue.Generating(ctx, job) }
-	result, err := splitter.Split(ctx, job.SourcePath, dir, settings, job.BrowserVAD)
+	settings := w.settings(job)
+	detectCtx, cancel := context.WithTimeout(ctx, detectTimeout)
+	plan, err := w.Splitter.Plan(detectCtx, job.SourcePath, settings, job.BrowserVAD)
+	cancel()
 	if err != nil {
 		return err
 	}
-	return w.Queue.Complete(ctx, job, result.Segments)
+	if len(plan.Intervals) > 0 {
+		if err := w.Queue.Generating(ctx, job); err != nil {
+			return err
+		}
+	}
+	if job.Published == nil {
+		return w.completeAtOnce(ctx, job, dir, plan, settings.BitrateKbps)
+	}
+	offset, err := resume(plan.Intervals, *job.Published)
+	if err != nil {
+		return err
+	}
+	remaining := plan.Intervals[offset:]
+	parts := partition(remaining, settings.BitrateKbps)
+	if len(parts) == 0 {
+		return w.Queue.Complete(ctx, job, &offset, nil)
+	}
+	for i, part := range parts {
+		if err := w.sendPart(ctx, job, dir, part, offset, settings.BitrateKbps, i == len(parts)-1); err != nil {
+			return err
+		}
+		offset += len(part)
+	}
+	return nil
+}
+
+func (w Worker) sendPart(ctx context.Context, job Job, dir string, part []audio.Interval, offset, bitrateKbps int, last bool) error {
+	ctx, cancel := context.WithTimeout(ctx, partTimeout)
+	defer cancel()
+	segments, err := w.Splitter.Encode(ctx, job.SourcePath, dir, part, offset, bitrateKbps)
+	// Staged files of a part are removed once it is sent (or failed), so the
+	// disk holds at most one part.
+	defer func() {
+		for _, segment := range segments {
+			_ = os.Remove(segment.Path)
+		}
+	}()
+	if err != nil {
+		return err
+	}
+	if last {
+		return w.Queue.Complete(ctx, job, &offset, segments)
+	}
+	return w.Queue.Append(ctx, job, offset, segments)
+}
+
+func (w Worker) completeAtOnce(ctx context.Context, job Job, dir string, plan audiosplit.Plan, bitrateKbps int) error {
+	ctx, cancel := context.WithTimeout(ctx, partTimeout)
+	defer cancel()
+	segments, err := w.Splitter.Encode(ctx, job.SourcePath, dir, plan.Intervals, 0, bitrateKbps)
+	if err != nil {
+		return err
+	}
+	return w.Queue.Complete(ctx, job, nil, segments)
+}
+
+// resume returns how many planned intervals an earlier attempt published. The
+// plan of the same source and settings is the same, so the published ones
+// must be its first intervals; otherwise the split cannot go on.
+func resume(intervals []audio.Interval, published Published) (int, error) {
+	n := published.Segments
+	if n < 0 || n > len(intervals) {
+		return 0, fmt.Errorf("published segments do not match the plan")
+	}
+	if n > 0 && intervals[n-1].End.Milliseconds() != published.UntilMS {
+		return 0, fmt.Errorf("published segments do not match the plan")
+	}
+	return n, nil
+}
+
+// partition groups intervals in order into parts of at most partSegments
+// segments and about partBytes of MP3 at the given bitrate.
+func partition(intervals []audio.Interval, bitrateKbps int) [][]audio.Interval {
+	var parts [][]audio.Interval
+	var current []audio.Interval
+	var bytes int64
+	for _, interval := range intervals {
+		size := int64(interval.End-interval.Start) * int64(bitrateKbps) * 1000 / 8 / int64(time.Second)
+		if len(current) > 0 && (len(current) == partSegments || bytes+size > partBytes) {
+			parts = append(parts, current)
+			current, bytes = nil, 0
+		}
+		current = append(current, interval)
+		bytes += size
+	}
+	if len(current) > 0 {
+		parts = append(parts, current)
+	}
+	return parts
 }

@@ -44,7 +44,7 @@ func TestMediaToolsProcessAudio(t *testing.T) {
 	segments := split.Segments
 	if len(segments) != 1 || (segments[0].Interval.Start-time.Second).Abs() > 5*time.Millisecond ||
 		(segments[0].Interval.End-2*time.Second).Abs() > 5*time.Millisecond ||
-		segments[0].Path != filepath.Join(dir, "segment_001.mp3") {
+		segments[0].Path != filepath.Join(dir, "segment_0001.mp3") {
 		t.Fatalf("unexpected speech intervals: %v", segments)
 	}
 	result, err := tools.Probe(ctx, segments[0].Path)

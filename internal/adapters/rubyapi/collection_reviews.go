@@ -25,7 +25,7 @@ func (c *Client) CollectionInput(ctx context.Context, job collectionreview.Job) 
 		return reply.Data, err
 	}
 	defer response.Body.Close()
-	err = json.NewDecoder(io.LimitReader(response.Body, 5<<20)).Decode(&reply)
+	err = json.NewDecoder(io.LimitReader(response.Body, 16<<20)).Decode(&reply)
 	return reply.Data, err
 }
 

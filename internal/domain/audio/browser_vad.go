@@ -16,13 +16,17 @@ type BrowserVAD struct {
 	Segments      [][]int64 `json:"segments"`
 }
 
-func (v BrowserVAD) Intervals(duration time.Duration, limit int) ([]Interval, error) {
+// Intervals checks the browser's result against the probed source. maximum
+// and limit are the job's bounds on the length and the segment count; Ruby
+// sends them, and the worker never allows more than its own safety bounds.
+func (v BrowserVAD) Intervals(duration, maximum time.Duration, limit int) ([]Interval, error) {
 	const tolerance = 150 * time.Millisecond
-	const maxDurationMS = (2 * time.Hour) / time.Millisecond
+	if maximum <= 0 || limit <= 0 {
+		return nil, fmt.Errorf("browser VAD bounds are not set")
+	}
 	if v.SchemaVersion != 1 || v.Method != "browser" || v.Model != "silero-vad-legacy" ||
-		v.DurationMS <= 0 || v.DurationMS > int64(maxDurationMS) || v.Segments == nil ||
-		len(v.Segments) != v.SegmentCount || len(v.Segments) > 100 ||
-		(limit > 0 && len(v.Segments) > limit) ||
+		v.DurationMS <= 0 || v.DurationMS > maximum.Milliseconds() || v.Segments == nil ||
+		len(v.Segments) != v.SegmentCount || len(v.Segments) > limit ||
 		(duration-time.Duration(v.DurationMS)*time.Millisecond).Abs() > tolerance {
 		return nil, fmt.Errorf("browser VAD metadata does not match probed audio")
 	}
