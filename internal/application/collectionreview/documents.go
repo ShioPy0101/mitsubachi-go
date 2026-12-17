@@ -26,6 +26,15 @@ type Capacity struct {
 // output limit (65,536 tokens, about 3 bytes each).
 var requestCapacity = Capacity{Documents: 20, Items: 100, Bytes: 48 << 10}
 
+// itemOverhead estimates the bytes an item adds beyond its text: its id,
+// position, times and field names.
+const itemOverhead = 120
+
+// size estimates what a review adds to a request.
+func (j Job) size() (items, bytes int) {
+	return j.Segments, j.TextBytes + j.Segments*itemOverhead
+}
+
 // maxRounds bounds the requests of one dispatch: a long recording sent in
 // parts, plus one more for what a request left out.
 const maxRounds = 12

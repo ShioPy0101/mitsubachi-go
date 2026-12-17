@@ -257,12 +257,20 @@ func (s Store) LeaseReviews(ctx context.Context, limit, perOwner int) ([]collect
 		SET state=CASE WHEN review.result IS NULL THEN 'running' ELSE 'applying' END,
 		    lease_token=token.value, lease_expires_at=now() + interval '10 minutes', updated_at=now(),
 		    next_attempt_at=NULL, error_code=NULL
-		FROM numbered JOIN unnest($3::text[]) WITH ORDINALITY AS token(value, position) USING (position),
+		FROM numbered JOIN unnest($3::text[]) WITH ORDINALITY AS token(value, position) USING (position)
+		     CROSS JOIN LATERAL (
+		       -- Size of the review's request, for the pool to fill requests by.
+		       SELECT count(*)::int AS segments, coalesce(sum(octet_length(analysis.transcription)), 0)::int AS bytes
+		       FROM ai_audio_segments AS segment
+		       LEFT JOIN ai_audio_analyses AS analysis ON analysis.ai_audio_segment_id=segment.id
+		       WHERE segment.ai_audio_job_id=numbered.audio_job_id
+		     ) AS size,
 		     ai_audio_jobs AS job
 		WHERE review.audio_job_id=numbered.audio_job_id AND job.id=review.audio_job_id
 		RETURNING review.audio_job_id, review.lease_token, review.input, review.result,
 		          coalesce(job.processing_options->>'collection_pipeline'='two_stage', false), review.stage_progress,
-		          job.organization_id, job.organization_membership_id, coalesce(job.submission_id::text, ''), numbered.ready_at
+		          job.organization_id, job.organization_membership_id, coalesce(job.submission_id::text, ''), numbered.ready_at,
+		          size.segments, size.bytes
 	`, limit, max(perOwner, 1), tokens)
 	if err != nil {
 		return nil, err
@@ -272,7 +280,7 @@ func (s Store) LeaseReviews(ctx context.Context, limit, perOwner int) ([]collect
 	for rows.Next() {
 		var job collectionreview.Job
 		if err := rows.Scan(&job.ID, &job.Token, &job.Input, &job.Plan, &job.TwoStage, &job.Progress,
-			&job.OrganizationID, &job.MembershipID, &job.SubmissionID, &job.ReadyAt); err != nil {
+			&job.OrganizationID, &job.MembershipID, &job.SubmissionID, &job.ReadyAt, &job.Segments, &job.TextBytes); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
