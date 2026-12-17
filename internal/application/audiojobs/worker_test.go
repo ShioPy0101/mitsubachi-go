@@ -1,0 +1,188 @@
+package audiojobs
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
+)
+
+// speechMedia reports a recording with count speech intervals of a second,
+// each followed by two seconds of silence.
+type speechMedia struct{ count int }
+
+func (m speechMedia) Probe(context.Context, string) (audio.Metadata, error) {
+	return audio.Metadata{Codec: "mp3", Duration: time.Duration(m.count*3) * time.Second}, nil
+}
+
+func (m speechMedia) DetectSilence(context.Context, string, time.Duration, float64, time.Duration) ([]audio.Interval, error) {
+	silence := make([]audio.Interval, m.count)
+	for i := range silence {
+		start := time.Duration(i*3+1) * time.Second
+		silence[i] = audio.Interval{Start: start, End: start + 2*time.Second}
+	}
+	return silence, nil
+}
+
+func (speechMedia) EncodeMP3(_ context.Context, _, destination string, _ audio.Interval, _ int) error {
+	return os.WriteFile(destination, []byte("mp3"), 0o600)
+}
+
+type sent struct {
+	action string
+	offset *int
+	count  int
+	first  time.Duration
+}
+
+type recordingQueue struct {
+	sent       []sent
+	generating int
+	staged     []string
+}
+
+func (q *recordingQueue) Claim(context.Context) (*Job, error) { return nil, nil }
+func (q *recordingQueue) Generating(context.Context, Job) error {
+	q.generating++
+	return nil
+}
+func (q *recordingQueue) record(action string, offset *int, segments []audiosplit.Segment) {
+	entry := sent{action: action, offset: offset, count: len(segments)}
+	if len(segments) > 0 {
+		entry.first = segments[0].Interval.Start
+	}
+	for _, segment := range segments {
+		q.staged = append(q.staged, segment.Path)
+	}
+	q.sent = append(q.sent, entry)
+}
+func (q *recordingQueue) Append(_ context.Context, _ Job, offset int, segments []audiosplit.Segment) error {
+	q.record("append", &offset, segments)
+	return nil
+}
+func (q *recordingQueue) Complete(_ context.Context, _ Job, offset *int, segments []audiosplit.Segment) error {
+	q.record("complete", offset, segments)
+	return nil
+}
+func (q *recordingQueue) Fail(context.Context, Job) error { return nil }
+
+func newWorker(t *testing.T, queue *recordingQueue, count int) Worker {
+	dir := t.TempDir()
+	return Worker{
+		Queue:    queue,
+		Splitter: audiosplit.Splitter{Media: speechMedia{count: count}},
+		Settings: audiosplit.Settings{NoiseDB: -35, MinimumSilence: 500 * time.Millisecond, BitrateKbps: 96,
+			MaximumDuration: 2 * time.Hour, MaximumSegments: 100},
+		Stage: func() (string, func(), error) { return dir, func() {}, nil },
+	}
+}
+
+func options() *SplitOptions {
+	return &SplitOptions{BitrateKbps: 96, MinimumSilenceMS: 500, NoiseDB: -35,
+		MaximumDurationMS: (6 * time.Hour).Milliseconds(), MaximumSegments: 1000}
+}
+
+func TestALongRecordingIsSentInPartsWithoutMovingBoundaries(t *testing.T) {
+	queue := &recordingQueue{}
+	worker := newWorker(t, queue, 120)
+	job := Job{SourcePath: "/source.mp3", SplitOptions: options(), Published: &Published{}}
+	if err := worker.process(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	want := []sent{{"append", nil, 50, 0}, {"append", nil, 50, 150 * time.Second}, {"complete", nil, 20, 300 * time.Second}}
+	if len(queue.sent) != len(want) || queue.generating != 1 {
+		t.Fatalf("sent %+v, generating %d", queue.sent, queue.generating)
+	}
+	for i, part := range want {
+		got := queue.sent[i]
+		if got.action != part.action || got.offset == nil || *got.offset != i*50 || got.count != part.count || got.first != part.first {
+			t.Fatalf("part %d: %+v", i, got)
+		}
+	}
+	for _, path := range queue.staged {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("staged file %s was kept after its part was sent", filepath.Base(path))
+		}
+	}
+	if filepath.Base(queue.staged[119]) != "segment_0120.mp3" {
+		t.Fatalf("staged names follow the material positions, got %s", filepath.Base(queue.staged[119]))
+	}
+}
+
+func TestAResumedSplitSkipsThePublishedSegments(t *testing.T) {
+	queue := &recordingQueue{}
+	worker := newWorker(t, queue, 120)
+	// The 60th interval ends at 178 seconds (3 seconds apart, a second long).
+	job := Job{SourcePath: "/source.mp3", SplitOptions: options(), Published: &Published{Segments: 60, UntilMS: 178_000}}
+	if err := worker.process(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	if len(queue.sent) != 2 || *queue.sent[0].offset != 60 || queue.sent[0].count != 50 || queue.sent[0].first != 180*time.Second ||
+		queue.sent[1].action != "complete" || *queue.sent[1].offset != 110 || queue.sent[1].count != 10 {
+		t.Fatalf("sent %+v", queue.sent)
+	}
+
+	queue = &recordingQueue{}
+	worker = newWorker(t, queue, 120)
+	job.Published = &Published{Segments: 60, UntilMS: 179_000}
+	if err := worker.process(t.Context(), job); err == nil || len(queue.sent) != 0 {
+		t.Fatalf("a published part that is not the plan's must stop the split, sent %+v", queue.sent)
+	}
+
+	queue = &recordingQueue{}
+	worker = newWorker(t, queue, 120)
+	job.Published = &Published{Segments: 120, UntilMS: 358_000}
+	if err := worker.process(t.Context(), job); err != nil || len(queue.sent) != 1 || queue.sent[0].count != 0 || *queue.sent[0].offset != 120 {
+		t.Fatalf("a split that published everything only completes, sent %+v, error %v", queue.sent, err)
+	}
+}
+
+func TestARubyWithoutPartsGetsEverySegmentAtOnce(t *testing.T) {
+	queue := &recordingQueue{}
+	worker := newWorker(t, queue, 80)
+	if err := worker.process(t.Context(), Job{SourcePath: "/source.mp3", SplitOptions: &SplitOptions{BitrateKbps: 96, MinimumSilenceMS: 500, NoiseDB: -35}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(queue.sent) != 1 || queue.sent[0].action != "complete" || queue.sent[0].offset != nil || queue.sent[0].count != 80 {
+		t.Fatalf("sent %+v", queue.sent)
+	}
+}
+
+func TestRubyBoundsApplyWithinTheWorkerSafetyBounds(t *testing.T) {
+	worker := newWorker(t, &recordingQueue{}, 1)
+	settings := worker.settings(Job{SplitOptions: options()})
+	if settings.MaximumDuration != 6*time.Hour || settings.MaximumSegments != 1000 || settings.MaximumSegmentDuration != 0 {
+		t.Fatalf("Ruby's bounds were not applied: %+v", settings)
+	}
+	large := options()
+	large.MaximumDurationMS, large.MaximumSegments, large.MaximumSegmentMS = (48 * time.Hour).Milliseconds(), 100_000, 299_000
+	settings = worker.settings(Job{SplitOptions: large})
+	if settings.MaximumDuration != safetyDuration || settings.MaximumSegments != safetySegments || settings.MaximumSegmentDuration != 299*time.Second {
+		t.Fatalf("the worker's safety bounds must hold: %+v", settings)
+	}
+	settings = worker.settings(Job{SplitOptions: &SplitOptions{BitrateKbps: 96, BrowserTranscription: true}})
+	if settings.MaximumDuration != 2*time.Hour || settings.MaximumSegments != 100 || settings.MaximumSegmentDuration != 299*time.Second {
+		t.Fatalf("an older Ruby keeps the worker defaults: %+v", settings)
+	}
+}
+
+func TestPartsAreBoundedBySizeAsWellAsCount(t *testing.T) {
+	long := make([]audio.Interval, 40)
+	for i := range long {
+		start := time.Duration(i) * 300 * time.Second
+		long[i] = audio.Interval{Start: start, End: start + 299*time.Second}
+	}
+	parts := partition(long, 96)
+	// 299 seconds at 96 kbps is about 3.6 MB: 14 fit in 48 MiB.
+	if len(parts) != 3 || len(parts[0]) != 14 || len(parts[1]) != 14 || len(parts[2]) != 12 {
+		sizes := make([]int, len(parts))
+		for i, part := range parts {
+			sizes[i] = len(part)
+		}
+		t.Fatalf("part sizes %v", sizes)
+	}
+}

@@ -76,7 +76,54 @@ func TestCompleteStreamsOnlyTheGeneratedSegments(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 	})}}
 	segments := []audiosplit.Segment{{Path: path, Interval: audio.Interval{Start: 100 * time.Millisecond, End: 500 * time.Millisecond}}}
-	if err := client.Complete(t.Context(), audiojobs.Job{ID: 12, Token: "lease"}, segments); err != nil {
+	if err := client.Complete(t.Context(), audiojobs.Job{ID: 12, Token: "lease"}, nil, segments); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaimReadsWhereAnEarlierSplitStopped(t *testing.T) {
+	reply := func(body string) *Client {
+		return &Client{http: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}}
+	}
+	job, err := reply(`{"data":{"id":7,"lease_token":"t","split_options":{"maximum_segments":1000},"published_segments":60,"published_until_ms":178000}}`).Claim(t.Context())
+	if err != nil || job.Published == nil || *job.Published != (audiojobs.Published{Segments: 60, UntilMS: 178_000}) || job.SplitOptions.MaximumSegments != 1000 {
+		t.Fatalf("job %+v, error %v", job, err)
+	}
+	job, err = reply(`{"data":{"id":7,"lease_token":"t"}}`).Claim(t.Context())
+	if err != nil || job.Published != nil {
+		t.Fatalf("an older Ruby takes no parts: %+v, error %v", job, err)
+	}
+}
+
+func TestAppendSendsTheOffsetBeforeThePart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "segment_0051.mp3")
+	if err := os.WriteFile(path, []byte("generated mp3"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{http: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/internal/ai/v1/audio_jobs/12/segments" || req.Header.Get("X-AI-Lease") != "lease" {
+			t.Fatalf("invalid part request: %s", req.URL)
+		}
+		reader, err := req.MultipartReader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []struct{ field, value string }{{"offset", "50"}, {"intervals", "[[1000,2000]]"}, {"files[]", "generated mp3"}} {
+			part, err := reader.NextPart()
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, _ := io.ReadAll(part)
+			if part.FormName() != want.field || string(value) != want.value {
+				t.Fatalf("part %q: %q", part.FormName(), value)
+			}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}}
+	segments := []audiosplit.Segment{{Path: path, Interval: audio.Interval{Start: time.Second, End: 2 * time.Second}}}
+	if err := client.Append(t.Context(), audiojobs.Job{ID: 12, Token: "lease"}, 50, segments); err != nil {
 		t.Fatal(err)
 	}
 }

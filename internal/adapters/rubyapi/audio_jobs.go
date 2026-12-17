@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
@@ -28,21 +29,30 @@ func (c *Client) Claim(ctx context.Context) (*audiojobs.Job, error) {
 	defer resp.Body.Close()
 	var reply struct {
 		Data *struct {
-			ID             int64                   `json:"id"`
-			OrganizationID int64                   `json:"organization_id"`
-			SourcePath     string                  `json:"source_path"`
-			Token          string                  `json:"lease_token"`
-			BrowserVAD     *audio.BrowserVAD       `json:"browser_vad"`
-			SplitOptions   *audiojobs.SplitOptions `json:"split_options"`
+			ID                int64                   `json:"id"`
+			OrganizationID    int64                   `json:"organization_id"`
+			SourcePath        string                  `json:"source_path"`
+			Token             string                  `json:"lease_token"`
+			BrowserVAD        *audio.BrowserVAD       `json:"browser_vad"`
+			SplitOptions      *audiojobs.SplitOptions `json:"split_options"`
+			PublishedSegments *int                    `json:"published_segments"`
+			PublishedUntilMS  int64                   `json:"published_until_ms"`
 		}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&reply); err != nil {
+	// The browser's speech detection of a long recording carries up to a
+	// thousand intervals.
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&reply); err != nil {
 		return nil, fmt.Errorf("read job lease: %w", err)
 	}
-	if reply.Data == nil {
+	data := reply.Data
+	if data == nil {
 		return nil, nil
 	}
-	job := audiojobs.Job(*reply.Data)
+	job := audiojobs.Job{ID: data.ID, OrganizationID: data.OrganizationID, SourcePath: data.SourcePath,
+		Token: data.Token, BrowserVAD: data.BrowserVAD, SplitOptions: data.SplitOptions}
+	if data.PublishedSegments != nil {
+		job.Published = &audiojobs.Published{Segments: *data.PublishedSegments, UntilMS: data.PublishedUntilMS}
+	}
 	return &job, nil
 }
 
@@ -62,7 +72,16 @@ func (c *Client) Fail(ctx context.Context, job audiojobs.Job) error {
 	return err
 }
 
-func (c *Client) Complete(ctx context.Context, job audiojobs.Job, segments []audiosplit.Segment) error {
+func (c *Client) Append(ctx context.Context, job audiojobs.Job, offset int, segments []audiosplit.Segment) error {
+	return c.postSegments(ctx, fmt.Sprintf("%s%d/segments", audioJobs, job.ID), job, &offset, segments)
+}
+
+func (c *Client) Complete(ctx context.Context, job audiojobs.Job, offset *int, segments []audiosplit.Segment) error {
+	return c.postSegments(ctx, fmt.Sprintf("%s%d/complete", audioJobs, job.ID), job, offset, segments)
+}
+
+// postSegments streams the staged files without reading them into memory.
+func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job, offset *int, segments []audiosplit.Segment) error {
 	var buffer bytes.Buffer
 	form := multipart.NewWriter(&buffer)
 	ranges := make([][2]int64, len(segments))
@@ -72,6 +91,11 @@ func (c *Client) Complete(ctx context.Context, job audiojobs.Job, segments []aud
 	raw, err := json.Marshal(ranges)
 	if err != nil {
 		return err
+	}
+	if offset != nil {
+		if err := form.WriteField("offset", strconv.Itoa(*offset)); err != nil {
+			return err
+		}
 	}
 	if err := form.WriteField("intervals", string(raw)); err != nil {
 		return err
@@ -104,8 +128,7 @@ func (c *Client) Complete(ctx context.Context, job audiojobs.Job, segments []aud
 		return err
 	}
 	flush()
-	resp, err := c.postJob(ctx, fmt.Sprintf("%s%d/complete", audioJobs, job.ID), job.Token,
-		io.MultiReader(readers...), form.FormDataContentType(), length)
+	resp, err := c.postJob(ctx, url, job.Token, io.MultiReader(readers...), form.FormDataContentType(), length)
 	if err == nil {
 		_ = resp.Body.Close()
 	}

@@ -61,6 +61,8 @@ func main() {
 		analysis.Gateway = client
 		review.AI = client
 	}
+	// Ruby sends the processing values and the bounds with each job. These
+	// defaults only serve jobs from a Ruby that sends none.
 	worker := audiojobs.Worker{
 		Queue:    registry,
 		Splitter: audiosplit.Splitter{Media: media},
