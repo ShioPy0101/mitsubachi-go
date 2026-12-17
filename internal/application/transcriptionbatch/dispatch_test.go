@@ -222,3 +222,23 @@ func TestCombineKeepsEveryBatchInsideTheProviderLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestDispatchReportsAnAllocationWaitWithoutStoppingOtherOrganizations(t *testing.T) {
+	queue := &fakeQueue{groups: [][]Job{groupOf()}, permits: map[int64]string{2: "deferred"}}
+	retryAt := time.Now().Add(5 * time.Hour).UTC().Truncate(time.Second)
+	queue.retryAt = &retryAt
+	gateway := &recordingGateway{}
+	w := Worker{Queue: queue, Media: &selectiveMedia{}, Gateway: gateway}
+	r := &reports{started: time.Now()}
+	w.send(context.Background(), Dispatch{ID: "d", Batches: groupOf()}, r)
+	if err := w.save(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	got := queue.failures[2]
+	if !got.Quota || got.Reason != "analysis_limit" || got.RetryAt == nil || !got.RetryAt.Equal(retryAt) {
+		t.Fatalf("allocation wait not reported as a wait: %+v", got)
+	}
+	if !reflect.DeepEqual(queue.finished, []int64{1}) || !r.quotaUntil.IsZero() {
+		t.Fatalf("permitted batch must run and the scheduler must not stop: finished=%v gate=%v", queue.finished, r.quotaUntil)
+	}
+}

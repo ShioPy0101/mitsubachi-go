@@ -125,6 +125,15 @@ type Permit struct {
 	ID     int64  `json:"id"`
 	Status string `json:"status"`
 	Reason string `json:"reason,omitempty"`
+	// RetryAt comes with status deferred: the organization's allocation
+	// recovers then. The batch is reported as a wait, keeping its attempt.
+	RetryAt *time.Time `json:"retry_at,omitempty"`
+}
+
+// allocationWait is the report for a batch deferred by the allocation.
+func allocationWait(retryAt time.Time) Failure {
+	at := retryAt.UTC()
+	return Failure{Reason: "analysis_limit", Source: "mitsubachi", Quota: true, Retryable: true, RetryAt: &at}
 }
 
 // Report is the outcome of one batch: completed with a Result, failed with
@@ -166,6 +175,9 @@ type Worker struct {
 // permitting it. There is nothing left to report for it.
 var errFinished = errors.New("transcription batch is no longer leased")
 
+// errAllocation marks a batch waiting for its organization's allocation.
+var errAllocation = errors.New("organization AI allocation used up")
+
 // reports collects the outcomes of one dispatch, which are saved in one call.
 type reports struct {
 	started    time.Time
@@ -185,7 +197,9 @@ func (r *reports) add(job Job, result Result, failure Failure, runErr error) {
 	}
 	failure = schedule(failure, job.Attempt)
 	failure.ElapsedMS = time.Since(r.started).Milliseconds()
-	if failure.Quota && failure.RetryAt != nil && failure.RetryAt.After(r.quotaUntil) {
+	// Only a provider quota stops the scheduler; an organization's allocation
+	// concerns that organization alone.
+	if failure.Quota && failure.Reason != "analysis_limit" && failure.RetryAt != nil && failure.RetryAt.After(r.quotaUntil) {
 		r.quotaUntil = *failure.RetryAt
 	}
 	r.list = append(r.list, Report{ID: job.ID, Token: job.Token, Outcome: "failed", Payload: failure})
@@ -242,6 +256,10 @@ func (w Worker) permit(ctx context.Context, jobs []Job, r *reports) []Job {
 			permitted = append(permitted, job)
 			continue
 		}
+		if answers[i].ID == job.ID && answers[i].Status == "deferred" && answers[i].RetryAt != nil {
+			r.add(job, Result{}, allocationWait(*answers[i].RetryAt), errAllocation)
+			continue
+		}
 		slog.Info("audio batch not permitted", "organization_id", job.OrganizationID, "audio_job_id", job.JobID,
 			"batch_id", job.ID, "status", answers[i].Status, "reason", answers[i].Reason)
 	}
@@ -271,6 +289,9 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	}
 	if err != nil {
 		return Result{}, permitFailure(err, job.Attempt), err
+	}
+	if answers[0].Status == "deferred" && answers[0].RetryAt != nil {
+		return Result{}, allocationWait(*answers[0].RetryAt), errAllocation
 	}
 	if answers[0].Status != "permitted" {
 		return Result{}, Failure{}, errFinished

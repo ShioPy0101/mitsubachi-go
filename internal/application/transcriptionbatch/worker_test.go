@@ -100,6 +100,7 @@ type fakeQueue struct {
 	failures   map[int64]Failure
 	permits    map[int64]string
 	permitErr  error
+	retryAt    *time.Time
 	leaseCalls int
 	leases     []Lease
 }
@@ -131,6 +132,9 @@ func (q *fakeQueue) PermitBatches(_ context.Context, jobs []Job) ([]Permit, erro
 			status = "permitted"
 		}
 		answers[i] = Permit{ID: job.ID, Status: status}
+		if status == "deferred" {
+			answers[i].RetryAt = q.retryAt
+		}
 	}
 	return answers, nil
 }
