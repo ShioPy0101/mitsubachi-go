@@ -72,11 +72,11 @@ func TestWorkerRetriesStoredPlanWithoutCallingProviderAgain(t *testing.T) {
 	output := Result{Items: []Edit{{ID: 41}}}
 	store := &reviewStub{job: Job{ID: 1}, input: input, result: output, failApply: true}
 	worker := Worker{Store: store, Files: store, AI: store}
-	if _, err := worker.RunOne(context.Background()); err == nil || store.code != "review_apply_failed" {
+	if _, err := worker.Dispatch(context.Background(), []*Job{{ID: store.job.ID, Plan: store.job.Plan, Input: store.job.Input}}); err == nil || store.code != "review_apply_failed" {
 		t.Fatalf("expected application error, got %v (%s)", err, store.code)
 	}
 	store.failApply = false
-	if _, err := worker.RunOne(context.Background()); err != nil {
+	if _, err := worker.Dispatch(context.Background(), []*Job{{ID: store.job.ID, Plan: store.job.Plan, Input: store.job.Input}}); err != nil {
 		t.Fatal(err)
 	}
 	if store.requests != 1 || store.applies != 2 || store.code != "" {
@@ -94,11 +94,7 @@ type reviewStub struct {
 	code      string
 }
 
-func (s *reviewStub) Claim(context.Context) (*Job, error) { return &s.job, nil }
-
 func (s *reviewStub) RenewLease(context.Context, Job) error { return nil }
-
-func (s *reviewStub) ClaimCompanions(context.Context, Job, int) ([]Job, error) { return nil, nil }
 
 func (s *reviewStub) Checkpoint(_ context.Context, _ Job, input Input, result Result) error {
 	var inputErr, planErr error

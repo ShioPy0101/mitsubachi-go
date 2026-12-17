@@ -41,15 +41,20 @@ func (s *groupStub) requestsOf(stage string) []sharedRequest {
 	return requests
 }
 
-func (s *groupStub) Claim(context.Context) (*Job, error) {
-	return &Job{ID: 1, Token: "a", TwoStage: true}, nil
-}
-func (s *groupStub) ClaimCompanions(_ context.Context, lead Job, limit int) ([]Job, error) {
-	if lead.ID != 1 || limit < len(s.companion) {
-		return nil, nil
+// runGroup dispatches the stub's reviews together, as the pool hands them
+// over, and lets them wait in the queue on a quota wait.
+func runGroup(ctx context.Context, w Worker, s *groupStub) (bool, error) {
+	jobs := []*Job{{ID: 1, Token: "a", TwoStage: true}}
+	for i := range s.companion {
+		jobs = append(jobs, &s.companion[i])
 	}
-	return s.companion, nil
+	wait, err := w.Dispatch(ctx, jobs)
+	if wait != nil {
+		return true, w.Defer(ctx, jobs, wait)
+	}
+	return true, err
 }
+
 func (s *groupStub) RenewLease(_ context.Context, job Job) error {
 	if s.expired[job.ID] {
 		return errors.New("lease expired")
@@ -140,7 +145,7 @@ func worker(stub *groupStub) Worker {
 func TestOneRequestCorrectsAndOrganizesTheMembersRecordingsAndKeepsTheCorrections(t *testing.T) {
 	stub := newGroupStub()
 	stub.reply = answer
-	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.shared) != 1 || stub.shared[0].stage != "full" || len(stub.shared[0].documents) != 3 || len(stub.requests) != 0 {
@@ -202,7 +207,7 @@ func TestInvalidOrForeignResultsAreSentAgainOnlyForThoseReviews(t *testing.T) {
 		}
 		return result, nil
 	}
-	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.shared) != 2 || len(stub.shared[1].documents) != 2 || stub.shared[1].documents[0].ID != 1 {
@@ -225,7 +230,7 @@ func TestAReviewThatNeverComesBackValidFailsAlone(t *testing.T) {
 		}
 		return result, nil
 	}
-	if _, err := worker(stub).RunOne(t.Context()); err == nil {
+	if _, err := runGroup(t.Context(), worker(stub), stub); err == nil {
 		t.Fatal("expected review 3 to fail")
 	}
 	if stub.finished[3] != "review_provider_failed" || stub.finished[1] != "" || stub.finished[2] != "" {
@@ -244,7 +249,7 @@ func TestAShortUtteranceStandsInForItsOwnSummary(t *testing.T) {
 		}
 		return result, nil
 	}
-	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
 	names := stub.progress[2].Organization.Items
@@ -270,7 +275,7 @@ func TestALongRecordingIsSentInPartsThatFollowTheFirstFolder(t *testing.T) {
 		}
 		return result, nil
 	}
-	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
 	var parts []Document
@@ -294,7 +299,7 @@ func TestAnInterruptedReviewDoesNotStopTheOthers(t *testing.T) {
 	stub := newGroupStub()
 	stub.reply = answer
 	stub.expired[2] = true
-	if _, err := worker(stub).RunOne(t.Context()); err == nil {
+	if _, err := runGroup(t.Context(), worker(stub), stub); err == nil {
 		t.Log("review 2 reports its lost lease on its own run")
 	}
 	for _, request := range stub.shared {
@@ -317,7 +322,7 @@ func TestATruncatedSharedRequestIsSplit(t *testing.T) {
 		}
 		return answer(stage, documents)
 	}
-	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
 	singles := 0
@@ -337,7 +342,7 @@ func TestAQuotaWaitOfASharedRequestDefersEveryReview(t *testing.T) {
 		return DocumentsResult{}, &audioanalysis.GatewayError{RetryAt: time.Now().Add(time.Minute), RejectedBeforeInference: true,
 			Failure: audioanalysis.Failure{GatewayStatus: 429, Code: "quota_rpm"}}
 	}
-	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.requests) != 0 || len(stub.finished) != 3 || stub.finished[2] != "review_provider_failed" {
