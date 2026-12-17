@@ -31,6 +31,9 @@ var collectionReviewCompatibilitySchema string
 //go:embed migrations/0005_provider_quota_status.sql
 var providerQuotaStatusSchema string
 
+//go:embed migrations/0006_cancel_quota_wait.sql
+var cancelQuotaWaitSchema string
+
 type Store struct {
 	*pgxpool.Pool
 }
@@ -58,7 +61,7 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema, collectionReviewCompatibilitySchema, providerQuotaStatusSchema} {
+		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema, collectionReviewCompatibilitySchema, providerQuotaStatusSchema, cancelQuotaWaitSchema} {
 			version := index + 1
 			var applied bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
