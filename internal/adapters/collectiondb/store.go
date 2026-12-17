@@ -225,9 +225,12 @@ func (s Store) upkeep(ctx context.Context) error {
 	`+settleFailedReviews+auditFailedReviews); err != nil {
 		return err
 	}
+	// A summary queued after its review failed (a person retried the segment)
+	// was never sent by that review: release its reservation. Summaries that
+	// were queued when the review failed were settled with that failure.
 	if _, err := s.Exec(ctx, `
 		WITH failed AS (
-			SELECT review.audio_job_id, 'failed' AS audit_event, 'unknown' AS usage_state
+			SELECT review.audio_job_id, 'failed' AS audit_event, 'released' AS usage_state
 			FROM ai_audio_collection_reviews AS review
 			JOIN ai_audio_jobs AS job ON job.id=review.audio_job_id
 			WHERE review.state='failed' AND job.processing_options->>'collection_pipeline'='two_stage'

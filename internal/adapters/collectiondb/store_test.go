@@ -461,6 +461,23 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("provider POST audit missing: %q %q %v", stage, body, err)
 	}
 
+	// A summary queued after its review already failed (a person retried the
+	// segment) is never sent by that review: its reservation is released, so
+	// it does not use up the segment's attempts.
+	execute(`
+		INSERT INTO ai_audio_jobs VALUES (8,'completed',8,7,17,48,'{"collection_pipeline":"two_stage"}');
+		INSERT INTO ai_audio_segments VALUES (81,8);
+		INSERT INTO ai_audio_analyses(ai_audio_segment_id,transcription_state,transcription,summary_state)
+			VALUES (81,'succeeded','fixture','queued');
+		INSERT INTO ai_audio_analysis_usages(ai_audio_analysis_id,operation,state) VALUES (81,'summary','reserved');
+		SELECT enqueue_ai_audio_collection_review(8);
+		UPDATE ai_audio_collection_reviews SET state='failed', error_code='review_prerequisite_failed' WHERE audio_job_id=8;
+	`)
+	if _, err := claim(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	assertSettled(8, "released")
+
 	var empty string
 	if err := pool.QueryRow(ctx, `SELECT state FROM ai_audio_collection_reviews WHERE audio_job_id=3`).Scan(&empty); err != nil || empty != "skipped" {
 		t.Fatalf("empty collection was not skipped: %s %v", empty, err)
