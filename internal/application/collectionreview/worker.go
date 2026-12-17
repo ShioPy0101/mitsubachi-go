@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -73,6 +75,7 @@ type Result struct {
 	Folder        *string                      `json:"folder_title"`
 	Items         []Edit                       `json:"items"`
 	Context       *GroupContext                `json:"context,omitempty"`
+	Usage         *Usage                       `json:"usage,omitempty"`
 }
 
 type GroupContext struct {
@@ -98,9 +101,10 @@ type Job struct {
 
 type Store interface {
 	Claim(context.Context) (*Job, error)
+	ClaimCompanions(context.Context, Job, int) ([]Job, error)
 	RenewLease(context.Context, Job) error
 	Checkpoint(context.Context, Job, Input, Result) error
-	SaveProgress(context.Context, Job, Input, Progress, string, string, int) error
+	SaveProgress(context.Context, Job, Input, Progress, StageRecord) error
 	RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error
 	Finish(context.Context, Job, string, error) error
 }
@@ -114,6 +118,59 @@ type Provider interface {
 	ReviewCollection(context.Context, Input) (Result, error)
 }
 
+// Document is one source recording in a shared request. Its id is the
+// review's job id; its folder, destinations and hint are its own.
+type Document struct {
+	ID           int64         `json:"document_id,omitempty"`
+	Source       string        `json:"source_filename"`
+	Folder       string        `json:"folder_name"`
+	FolderHint   *string       `json:"folder_hint,omitempty"`
+	Destinations []Destination `json:"destinations,omitempty"`
+	GroupContext []string      `json:"group_context,omitempty"`
+	Items        []Item        `json:"items"`
+}
+
+// DocumentResult is one document's part of an integrated response.
+type DocumentResult struct {
+	ID            int64   `json:"document_id"`
+	Folder        *string `json:"folder_title"`
+	DestinationID *int64  `json:"destination_id"`
+	Items         []Edit  `json:"items"`
+}
+
+// Usage is what the provider reported for one request.
+type Usage struct {
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+}
+
+// DocumentsResult answers an integrated request.
+type DocumentsResult struct {
+	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
+	RequestID     string                       `json:"request_id,omitempty"`
+	Documents     []DocumentResult             `json:"documents"`
+	Usage         *Usage                       `json:"usage,omitempty"`
+}
+
+// DocumentProvider corrects and organizes several independent recordings of
+// one member in one request.
+type DocumentProvider interface {
+	ReviewDocuments(ctx context.Context, stage string, documents []Document) (DocumentsResult, error)
+}
+
+// StageRecord describes the request whose results a progress save holds.
+type StageRecord struct {
+	Stage     string
+	RequestID string
+	Saved     int
+	// Documents is how many recordings shared the request (0 for a review's
+	// own request). Only the primary review carries the request's count and
+	// tokens, so a shared request is counted once.
+	Documents int
+	Primary   bool
+	Usage     *Usage
+}
+
 type Worker struct {
 	Store Store
 	Files Files
@@ -125,49 +182,134 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	if err != nil || job == nil {
 		return false, err
 	}
+	jobs := []*Job{job}
+	if w.integrated(*job) && len(job.Progress) == 0 {
+		more, err := w.Store.ClaimCompanions(ctx, *job, requestCapacity.Documents-1)
+		if err != nil {
+			slog.Warn("collection review companions could not be claimed", "audio_job_id", job.ID)
+		}
+		for i := range more {
+			jobs = append(jobs, &more[i])
+		}
+	}
+	wait, err := w.Dispatch(ctx, jobs)
+	if wait != nil {
+		return true, w.Defer(ctx, jobs, wait)
+	}
+	return true, err
+}
+
+// integrated reports whether a review is corrected and organized in
+// integrated requests, which several reviews of one member can share.
+func (w Worker) integrated(job Job) bool {
+	_, documents := w.AI.(DocumentProvider)
+	return documents && job.TwoStage && len(job.Plan) == 0
+}
+
+// Dispatch runs leased reviews of one member to the end. When a request
+// has to wait for a quota, nothing is finished and the wait is returned:
+// the caller holds the reviews or lets them wait in the queue.
+func (w Worker) Dispatch(ctx context.Context, jobs []*Job) (wait error, err error) {
+	if len(jobs) == 1 && !w.integrated(*jobs[0]) {
+		return nil, w.run(ctx, jobs[0])
+	}
+	members, wait := w.together(ctx, jobs)
+	if wait != nil {
+		return wait, nil
+	}
+	// Each review is checked, saved and applied on its own, side by side.
+	errs := make([]error, len(members))
+	var wg sync.WaitGroup
+	for i, m := range members {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = w.complete(ctx, m)
+		}()
+	}
+	wg.Wait()
+	return nil, errors.Join(errs...)
+}
+
+// Defer lets reviews wait in the queue until a quota recovers.
+func (w Worker) Defer(ctx context.Context, jobs []*Job, wait error) error {
+	var errs []error
+	for _, job := range jobs {
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		errs = append(errs, w.Store.Finish(finish, *job, "review_provider_failed", wait))
+		cancel()
+	}
+	return errors.Join(errs...)
+}
+
+func (w Worker) fail(ctx context.Context, job *Job, code string, cause error) error {
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
+}
+
+// complete checks, saves and applies the plan of an integrated review.
+func (w Worker) complete(ctx context.Context, m *member) error {
+	if !m.loaded {
+		_, err := w.Files.CollectionInput(ctx, *m.job)
+		if err == nil {
+			err = errors.New("collection input has no materials")
+		}
+		return w.fail(ctx, m.job, "review_source_unavailable", err)
+	}
+	result, err := m.result()
+	if err != nil {
+		return w.fail(ctx, m.job, "review_provider_failed", err)
+	}
+	if err := Validate(m.input, result); err != nil {
+		return w.fail(ctx, m.job, "review_invalid", err)
+	}
+	if err := w.Store.Checkpoint(ctx, *m.job, m.input, result); err != nil {
+		return w.fail(ctx, m.job, "review_checkpoint_failed", err)
+	}
+	return w.apply(ctx, m.job)
+}
+
+// run reviews one claimed job that is not integrated: a stored plan to
+// apply, or a review of the older single-request kind.
+func (w Worker) run(ctx context.Context, job *Job) error {
 	tracked := &trackedProvider{provider: w.AI, store: w.Store, job: job}
 	w.AI = tracked
-	fail := func(code string, cause error) (bool, error) {
-		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		return true, errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
-	}
 	var input Input
 	var result Result
 	if len(job.Plan) > 0 {
 		if err := errors.Join(json.Unmarshal(job.Input, &input), json.Unmarshal(job.Plan, &result)); err != nil {
-			return fail("review_apply_rejected", err)
+			return w.fail(ctx, job, "review_apply_rejected", err)
 		}
 		if err := Validate(input, result); err != nil {
-			return fail("review_apply_rejected", err)
+			return w.fail(ctx, job, "review_apply_rejected", err)
 		}
-	} else {
-		input, err = w.Files.CollectionInput(ctx, *job)
-		if err != nil {
-			return fail("review_source_unavailable", err)
-		}
-		if job.TwoStage {
-			result, err = w.runStages(ctx, *job, input)
-		} else {
-			result, err = w.reviewAndAudit(ctx, *job, input)
-		}
-		if err != nil {
-			return fail("review_provider_failed", err)
-		}
-		if err := Validate(input, result); err != nil {
-			return fail("review_invalid", err)
-		}
-		if err := w.Store.Checkpoint(ctx, *job, input, result); err != nil {
-			return fail("review_checkpoint_failed", err)
-		}
+		return w.apply(ctx, job)
 	}
+	input, err := w.Files.CollectionInput(ctx, *job)
+	if err != nil {
+		return w.fail(ctx, job, "review_source_unavailable", err)
+	}
+	if result, err = w.reviewAndAudit(ctx, *job, input); err != nil {
+		return w.fail(ctx, job, "review_provider_failed", err)
+	}
+	if err := Validate(input, result); err != nil {
+		return w.fail(ctx, job, "review_invalid", err)
+	}
+	if err := w.Store.Checkpoint(ctx, *job, input, result); err != nil {
+		return w.fail(ctx, job, "review_checkpoint_failed", err)
+	}
+	return w.apply(ctx, job)
+}
+
+func (w Worker) apply(ctx context.Context, job *Job) error {
 	if err := w.Files.ApplyCollection(ctx, *job); err != nil {
 		if errors.Is(err, ErrApplyRejected) {
-			return fail("review_apply_rejected", err)
+			return w.fail(ctx, job, "review_apply_rejected", err)
 		}
-		return fail("review_apply_failed", err)
+		return w.fail(ctx, job, "review_apply_failed", err)
 	}
-	return true, w.Store.Finish(ctx, *job, "", nil)
+	return w.Store.Finish(ctx, *job, "", nil)
 }
 
 type trackedProvider struct {

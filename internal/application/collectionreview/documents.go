@@ -1,0 +1,391 @@
+package collectionreview
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+)
+
+// integratedStage is the stage name of a request that corrects and
+// organizes in one go.
+const integratedStage = "full"
+
+// Capacity bounds one request.
+type Capacity struct {
+	Documents int
+	Items     int
+	Bytes     int
+}
+
+// requestCapacity bounds one integrated request. The response repeats the
+// formatted text, so the input is kept to about a third of the model's
+// output limit (65,536 tokens, about 3 bytes each).
+var requestCapacity = Capacity{Documents: 20, Items: 100, Bytes: 48 << 10}
+
+// maxRounds bounds the requests of one dispatch: a long recording sent in
+// parts, plus one more for what a request left out.
+const maxRounds = 12
+
+// member is one review taking part in a dispatch.
+type member struct {
+	job      *Job
+	input    Input
+	progress Progress
+	loaded   bool
+	dropped  bool
+}
+
+// together corrects and organizes the reviews of one member in shared
+// requests, each recording as its own document. What a request returns for
+// a review is checked against that review's own items, folder and
+// destinations, and saved as its own progress. A recording too long for one
+// request is sent in parts; what a request leaves out is sent again, shared
+// with the others. Only a quota wait is returned, for every review to wait.
+func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
+	provider := w.AI.(DocumentProvider)
+	members := make([]*member, 0, len(jobs))
+	for _, job := range jobs {
+		m := &member{job: job}
+		members = append(members, m)
+		input, err := w.Files.CollectionInput(ctx, *job)
+		if err != nil || len(input.Items) == 0 {
+			// Its own finish reads the input again and reports the outcome.
+			continue
+		}
+		m.input, m.loaded = input, true
+		if len(job.Progress) > 0 {
+			var previous Input
+			if json.Unmarshal(job.Input, &previous) == nil && previous.Snapshot == input.Snapshot {
+				_ = json.Unmarshal(job.Progress, &m.progress)
+			}
+		}
+	}
+	retried := false
+	for round := 0; round < maxRounds; round++ {
+		packs := pack(members, requestCapacity)
+		if len(packs) == 0 {
+			break
+		}
+		progressed := false
+		for _, p := range packs {
+			saved, err := w.share(ctx, provider, p)
+			if err != nil {
+				return members, err
+			}
+			progressed = progressed || saved
+		}
+		if !progressed {
+			// Nothing came back valid: one more try, then each review
+			// reports what is missing.
+			if retried {
+				break
+			}
+			retried = true
+		}
+	}
+	return members, nil
+}
+
+// pending returns the items of a member still to be named, ready to send.
+func (m *member) pending() []Item {
+	if !m.loaded || m.dropped {
+		return nil
+	}
+	named := editsByID(m.progress.Organization.Items)
+	var items []Item
+	for _, item := range m.input.Items {
+		if _, done := named[item.ID]; done {
+			continue
+		}
+		work := item
+		work.Formatted, work.ProposedFilename, work.Entities = nil, nil, nil
+		items = append(items, work)
+	}
+	return items
+}
+
+// document is a member's part of a request.
+func (m *member) document(items []Item, partial bool) Document {
+	document := Document{ID: m.job.ID, Source: m.input.Source, Folder: m.input.Folder,
+		Destinations: m.input.Destinations, Items: items}
+	if len(m.progress.Organization.Items) > 0 {
+		// Names already saved fixed the folder: the rest must follow it.
+		document.FolderHint = m.progress.Organization.Folder
+		if document.FolderHint == nil {
+			document.FolderHint = &m.input.Folder
+		}
+	}
+	if partial || document.FolderHint != nil {
+		// A part of a recording keeps sight of the whole through excerpts.
+		document.GroupContext = excerpts(m.input.Items, editsByID(m.progress.Syntax))
+	}
+	return document
+}
+
+type packed struct {
+	members   []*member
+	documents []Document
+}
+
+func itemsSize(items []Item) int {
+	size := 0
+	for _, item := range items {
+		encoded, _ := json.Marshal(item)
+		size += len(encoded)
+	}
+	return size
+}
+
+// pack groups the members with work into requests, in order. A recording
+// that does not fit a request on its own is sent in parts, one per round:
+// its first part decides the folder that the later parts follow.
+func pack(members []*member, limit Capacity) []packed {
+	var packs []packed
+	var current packed
+	size, count := 0, 0
+	flush := func() {
+		if len(current.members) > 0 {
+			packs = append(packs, current)
+		}
+		current, size, count = packed{}, 0, 0
+	}
+	for _, m := range members {
+		items := m.pending()
+		if len(items) == 0 {
+			continue
+		}
+		bytes := itemsSize(items)
+		if bytes > limit.Bytes || len(items) > limit.Items {
+			var part []Item
+			partSize := 0
+			for _, item := range items {
+				itemSize := itemsSize([]Item{item})
+				if len(part) > 0 && (partSize+itemSize > limit.Bytes || len(part) == limit.Items) {
+					break
+				}
+				part, partSize = append(part, item), partSize+itemSize
+			}
+			packs = append(packs, packed{members: []*member{m}, documents: []Document{m.document(part, true)}})
+			continue
+		}
+		if len(current.members) == limit.Documents || size+bytes > limit.Bytes || count+len(items) > limit.Items {
+			flush()
+		}
+		current.members = append(current.members, m)
+		current.documents = append(current.documents, m.document(items, false))
+		size, count = size+bytes, count+len(items)
+	}
+	flush()
+	return packs
+}
+
+// share sends one request and saves each member's valid results. It reports
+// whether anything was saved.
+func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) (bool, error) {
+	var live packed
+	for i, m := range p.members {
+		if err := w.Store.RenewLease(ctx, *m.job); err != nil {
+			// Interrupted or expired: the others go on without it.
+			m.dropped = true
+			continue
+		}
+		live.members = append(live.members, m)
+		live.documents = append(live.documents, p.documents[i])
+	}
+	if len(live.members) == 0 {
+		return false, nil
+	}
+	started := time.Now()
+	result, err := provider.ReviewDocuments(ctx, integratedStage, live.documents)
+	var denial *audioanalysis.GatewayError
+	if err == nil || !errors.As(err, &denial) || !denial.RejectedBeforeInference {
+		for _, m := range live.members {
+			m.job.MayHaveInferred = true
+		}
+	}
+	posts := result.ProviderPosts
+	if errors.As(err, &denial) {
+		posts = denial.Failure.ProviderPosts
+	}
+	if len(posts) > 0 {
+		audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		// The request is recorded once, on the first review that shared it.
+		_ = w.Store.RecordProviderPosts(audit, *live.members[0].job, integratedStage, posts)
+		cancel()
+	}
+	if err != nil {
+		slog.Info("collection review request failed", "document_count", len(live.documents),
+			"elapsed_ms", time.Since(started).Milliseconds())
+		if _, wait := audioanalysis.QuotaWait(err, time.Now()); wait {
+			return false, err
+		}
+		if errors.As(err, &denial) && denial.Failure.Code == "provider_output_truncated" {
+			return w.split(ctx, provider, live)
+		}
+		return false, nil
+	}
+	returned := documentsByID(result.Documents)
+	saved, unsaved := 0, 0
+	for i, m := range live.members {
+		document, ok := returned[m.job.ID]
+		accepted := 0
+		if ok {
+			accepted = m.accept(live.documents[i], document)
+		}
+		if accepted == 0 {
+			unsaved++
+			continue
+		}
+		record := StageRecord{Stage: integratedStage, RequestID: result.RequestID, Saved: accepted,
+			Documents: len(live.members), Primary: saved == 0}
+		if record.Primary {
+			record.Usage = result.Usage
+		}
+		if err := w.Store.SaveProgress(ctx, *m.job, m.input, m.progress, record); err != nil {
+			m.dropped = true
+			unsaved++
+			continue
+		}
+		m.job.Progress, _ = json.Marshal(m.progress)
+		m.job.Input, _ = json.Marshal(m.input)
+		saved++
+	}
+	slog.Info("collection review request finished", "document_count", len(live.documents),
+		"saved_documents", saved, "unsaved_documents", unsaved, "elapsed_ms", time.Since(started).Milliseconds())
+	return saved > 0, nil
+}
+
+// split sends a request whose response was cut off again in halves: by
+// recording, or a lone recording by its items.
+func (w Worker) split(ctx context.Context, provider DocumentProvider, p packed) (bool, error) {
+	var halves []packed
+	if len(p.members) > 1 {
+		middle := len(p.members) / 2
+		halves = []packed{
+			{members: p.members[:middle], documents: p.documents[:middle]},
+			{members: p.members[middle:], documents: p.documents[middle:]},
+		}
+	} else if items := p.documents[0].Items; len(items) > 1 {
+		m := p.members[0]
+		middle := len(items) / 2
+		// The second half is sent in a later round, after the first fixed the folder.
+		halves = []packed{{members: p.members, documents: []Document{m.document(items[:middle], true)}}}
+	} else {
+		return false, nil
+	}
+	saved := false
+	for _, half := range halves {
+		ok, err := w.share(ctx, provider, half)
+		if err != nil {
+			return saved, err
+		}
+		saved = saved || ok
+	}
+	return saved, nil
+}
+
+// documentsByID keeps each returned document id once; a repeated id is
+// dropped entirely, since neither copy can be trusted.
+func documentsByID(documents []DocumentResult) map[int64]DocumentResult {
+	result := make(map[int64]DocumentResult, len(documents))
+	seen := make(map[int64]bool, len(documents))
+	for _, document := range documents {
+		if seen[document.ID] {
+			delete(result, document.ID)
+			continue
+		}
+		seen[document.ID] = true
+		result[document.ID] = document
+	}
+	return result
+}
+
+// accept keeps the items of the member's own document whose corrections
+// and names are both valid, and reports how many it kept.
+func (m *member) accept(sent Document, returned DocumentResult) int {
+	if len(m.progress.Organization.Items) == 0 {
+		// The folder and destination come with the first names saved.
+		if !validName(returned.Folder) || (returned.DestinationID != nil && !m.allows(*returned.DestinationID)) {
+			return 0
+		}
+	} else if sent.FolderHint != nil && returned.Folder != nil && *returned.Folder != *sent.FolderHint {
+		return 0
+	}
+	edits := editsByID(returned.Items)
+	var corrections, names []Edit
+	for _, item := range sent.Items {
+		edit, ok := edits[item.ID]
+		if !ok {
+			continue
+		}
+		correction := Edit{ID: item.ID, Changes: edit.Changes}
+		if !validateStageEdit("syntax", item, &correction) {
+			continue
+		}
+		named := item
+		if correction.Text != nil {
+			named.Corrected, named.Raw = correction.Text, ""
+		}
+		name := edit
+		name.Changes = nil
+		if !validateStageEdit("organization", named, &name) {
+			// A correction is only kept with its names.
+			continue
+		}
+		corrections, names = append(corrections, correction), append(names, name)
+	}
+	if len(names) == 0 {
+		return 0
+	}
+	// A correction saved earlier for the same item is replaced.
+	replaced := map[int64]bool{}
+	for _, correction := range corrections {
+		replaced[correction.ID] = true
+	}
+	kept := m.progress.Syntax[:0:0]
+	for _, correction := range m.progress.Syntax {
+		if !replaced[correction.ID] {
+			kept = append(kept, correction)
+		}
+	}
+	m.progress.Syntax = append(kept, corrections...)
+	if len(m.progress.Organization.Items) == 0 {
+		m.progress.Organization.Folder = returned.Folder
+		m.progress.Organization.DestinationID = returned.DestinationID
+	}
+	m.progress.Organization.Items = append(m.progress.Organization.Items, names...)
+	return len(names)
+}
+
+func (m *member) allows(destination int64) bool {
+	for _, candidate := range m.input.Destinations {
+		if candidate.ID == destination {
+			return true
+		}
+	}
+	return false
+}
+
+// errIncomplete marks a review whose items did not all come back valid.
+var errIncomplete = errors.New("some materials have no valid correction result")
+
+// result assembles the member's final plan once every item is named.
+func (m *member) result() (Result, error) {
+	names := editsByID(m.progress.Organization.Items)
+	corrections := editsByID(m.progress.Syntax)
+	final := m.progress.Organization
+	final.Items = make([]Edit, 0, len(m.input.Items))
+	for _, item := range m.input.Items {
+		edit, ok := names[item.ID]
+		if !ok {
+			return Result{}, errIncomplete
+		}
+		edit.Text, edit.Changes = corrections[item.ID].Text, corrections[item.ID].Changes
+		final.Items = append(final.Items, edit)
+	}
+	return final, nil
+}

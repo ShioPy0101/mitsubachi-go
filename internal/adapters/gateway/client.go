@@ -109,6 +109,21 @@ func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.In
 	return result, err
 }
 
+// ReviewDocuments sends one stage of several recordings of one member as
+// independent documents in one request.
+func (c *Client) ReviewDocuments(ctx context.Context, stage string, documents []collectionreview.Document) (collectionreview.DocumentsResult, error) {
+	var result collectionreview.DocumentsResult
+	body, err := json.Marshal(map[string]any{"stage": stage, "documents": documents})
+	if err != nil {
+		return result, err
+	}
+	err = c.request(ctx, collectionPath, "application/json", body, &result)
+	if !requestIDPattern.MatchString(result.RequestID) {
+		result.RequestID = ""
+	}
+	return result, err
+}
+
 func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []transcriptionbatch.Part, activity []transcriptionbatch.Activity) (transcriptionbatch.Transcript, error) {
 	var result struct {
 		transcriptionbatch.Transcript

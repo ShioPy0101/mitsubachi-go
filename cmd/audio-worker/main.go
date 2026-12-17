@@ -50,6 +50,9 @@ func main() {
 		FFprobe: mediaTool("MEDIA_FFPROBE_PATH", "ffprobe"),
 	}
 	analysis := audioanalysis.Worker{Queue: registry, Media: media}
+	// Reviews of one member may share their syntax request, one document per
+	// recording. Off (1) until it is compared with separate requests on real
+	// recordings; naming always stays one request per review.
 	review := collectionreview.Worker{Files: registry}
 	var inferenceGateway *gateway.Client
 	if origin := os.Getenv("MITSUBACHI_AI_GATEWAY_URL"); origin != "" {

@@ -1,0 +1,350 @@
+package collectionreview
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+)
+
+// groupStub serves several reviews of one member and records every request.
+type groupStub struct {
+	mu        sync.Mutex
+	inputs    map[int64]Input
+	companion []Job
+	finished  map[int64]string
+	records   map[int64][]StageRecord
+	progress  map[int64]Progress
+	shared    []sharedRequest
+	requests  []Input
+	reply     func(stage string, documents []Document) (DocumentsResult, error)
+	expired   map[int64]bool
+}
+
+type sharedRequest struct {
+	stage     string
+	documents []Document
+}
+
+func (s *groupStub) requestsOf(stage string) []sharedRequest {
+	var requests []sharedRequest
+	for _, request := range s.shared {
+		if request.stage == stage {
+			requests = append(requests, request)
+		}
+	}
+	return requests
+}
+
+func (s *groupStub) Claim(context.Context) (*Job, error) {
+	return &Job{ID: 1, Token: "a", TwoStage: true}, nil
+}
+func (s *groupStub) ClaimCompanions(_ context.Context, lead Job, limit int) ([]Job, error) {
+	if lead.ID != 1 || limit < len(s.companion) {
+		return nil, nil
+	}
+	return s.companion, nil
+}
+func (s *groupStub) RenewLease(_ context.Context, job Job) error {
+	if s.expired[job.ID] {
+		return errors.New("lease expired")
+	}
+	return nil
+}
+func (s *groupStub) Checkpoint(context.Context, Job, Input, Result) error { return nil }
+func (s *groupStub) SaveProgress(_ context.Context, job Job, _ Input, progress Progress, record StageRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records[job.ID] = append(s.records[job.ID], record)
+	s.progress[job.ID] = progress
+	return nil
+}
+func (s *groupStub) RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error {
+	return nil
+}
+func (s *groupStub) Finish(_ context.Context, job Job, code string, _ error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.finished[job.ID] = code
+	return nil
+}
+func (s *groupStub) CollectionInput(_ context.Context, job Job) (Input, error) {
+	return s.inputs[job.ID], nil
+}
+func (s *groupStub) ApplyCollection(context.Context, Job) error { return nil }
+func (s *groupStub) ReviewCollection(_ context.Context, input Input) (Result, error) {
+	s.mu.Lock()
+	s.requests = append(s.requests, input)
+	s.mu.Unlock()
+	result := Result{}
+	for _, item := range input.Items {
+		edit := Edit{ID: item.ID}
+		if input.Stage == "organization" {
+			edit.Summary, edit.Formatted = ptr("要約"), ptr("本文")
+		}
+		result.Items = append(result.Items, edit)
+	}
+	return result, nil
+}
+func (s *groupStub) ReviewDocuments(_ context.Context, stage string, documents []Document) (DocumentsResult, error) {
+	s.mu.Lock()
+	s.shared = append(s.shared, sharedRequest{stage, documents})
+	s.mu.Unlock()
+	return s.reply(stage, documents)
+}
+
+func ptr(value string) *string { return &value }
+
+func newGroupStub() *groupStub {
+	return &groupStub{
+		inputs: map[int64]Input{
+			1: {Snapshot: "1", Source: "a.wav", Folder: "a", Items: []Item{{ID: 11, Position: 1, EndMS: 1, Raw: "新徳です"}}},
+			2: {Snapshot: "2", Source: "b.wav", Folder: "b", Destinations: []Destination{{ID: 5, Path: "/x"}},
+				Items: []Item{{ID: 21, Position: 1, EndMS: 1, Raw: "二"}, {ID: 22, Position: 2, StartMS: 1, EndMS: 2, Raw: "三"}}},
+			3: {Snapshot: "3", Source: "c.wav", Folder: "c", Items: []Item{{ID: 31, Position: 1, EndMS: 1, Raw: "四"}}},
+		},
+		companion: []Job{{ID: 2, Token: "b", TwoStage: true}, {ID: 3, Token: "c", TwoStage: true}},
+		finished:  map[int64]string{},
+		records:   map[int64][]StageRecord{},
+		progress:  map[int64]Progress{},
+		expired:   map[int64]bool{},
+	}
+}
+
+// answer corrects and organizes every item of every document correctly.
+func answer(stage string, documents []Document) (DocumentsResult, error) {
+	result := DocumentsResult{RequestID: "r-" + stage, Usage: &Usage{InputTokens: 100, OutputTokens: 50}}
+	for _, document := range documents {
+		returned := DocumentResult{ID: document.ID}
+		for _, item := range document.Items {
+			edit := Edit{ID: item.ID, Title: ptr("題"), Summary: ptr("要約"), Formatted: ptr("本文")}
+			if item.Raw == "新徳です" {
+				edit.Changes = []Change{{Before: "新徳", After: "新得", Reason: "地名"}}
+			}
+			returned.Items = append(returned.Items, edit)
+		}
+		result.Documents = append(result.Documents, returned)
+	}
+	return result, nil
+}
+
+func worker(stub *groupStub) Worker {
+	return Worker{Store: stub, Files: stub, AI: stub}
+}
+
+func TestOneRequestCorrectsAndOrganizesTheMembersRecordingsAndKeepsTheCorrections(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = answer
+	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(stub.shared) != 1 || stub.shared[0].stage != "full" || len(stub.shared[0].documents) != 3 || len(stub.requests) != 0 {
+		t.Fatalf("expected one integrated request for three recordings: %+v own=%d", stub.shared, len(stub.requests))
+	}
+	documents := stub.shared[0].documents
+	if documents[1].ID != 2 || len(documents[1].Destinations) != 1 || documents[0].Destinations != nil || documents[0].GroupContext != nil {
+		t.Fatalf("each document must carry only its own folder and destinations: %+v", documents)
+	}
+	progress := stub.progress[1]
+	if len(progress.Syntax) != 1 || progress.Syntax[0].Text == nil || *progress.Syntax[0].Text != "新得です" ||
+		len(progress.Organization.Items) != 1 {
+		t.Fatalf("the correction must be kept with the names: %+v", progress)
+	}
+	for id := int64(1); id <= 3; id++ {
+		if code, ok := stub.finished[id]; !ok || code != "" {
+			t.Fatalf("review %d did not finish: %v", id, stub.finished)
+		}
+	}
+	// The request is counted once, on the first review.
+	primaries := 0
+	for _, records := range stub.records {
+		for _, record := range records {
+			if record.Documents != 3 || record.Stage != "full" {
+				t.Fatalf("aggregate not recorded: %+v", record)
+			}
+			if record.Primary {
+				primaries++
+				if record.Usage == nil {
+					t.Fatal("tokens missing on the primary record")
+				}
+			} else if record.Usage != nil {
+				t.Fatal("tokens recorded twice")
+			}
+		}
+	}
+	if primaries != 1 {
+		t.Fatalf("expected one primary record, got %d", primaries)
+	}
+}
+
+func TestInvalidOrForeignResultsAreSentAgainOnlyForThoseReviews(t *testing.T) {
+	stub := newGroupStub()
+	calls := 0
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		calls++
+		result, _ := answer(stage, documents)
+		if calls == 1 {
+			for i := range result.Documents {
+				switch result.Documents[i].ID {
+				case 1:
+					// Document 1 answers with an item of document 2.
+					result.Documents[i].Items[0].ID = 21
+				case 2:
+					// Document 2 is answered twice: neither copy is kept.
+					result.Documents = append(result.Documents, result.Documents[i])
+				}
+			}
+		}
+		return result, nil
+	}
+	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(stub.shared) != 2 || len(stub.shared[1].documents) != 2 || stub.shared[1].documents[0].ID != 1 {
+		t.Fatalf("reviews 1 and 2 must be sent again together: %+v", stub.shared)
+	}
+	if len(stub.records[3]) != 1 || stub.finished[1] != "" || stub.finished[2] != "" {
+		t.Fatalf("unexpected outcome: %+v %v", stub.records, stub.finished)
+	}
+}
+
+func TestAReviewThatNeverComesBackValidFailsAlone(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		result, _ := answer(stage, documents)
+		for i := range result.Documents {
+			if result.Documents[i].ID == 3 {
+				result.Documents[i].Items[0].Summary, result.Documents[i].Items[0].Formatted = nil, nil
+				result.Documents[i].Items[0].Title = ptr("../x")
+			}
+		}
+		return result, nil
+	}
+	if _, err := worker(stub).RunOne(t.Context()); err == nil {
+		t.Fatal("expected review 3 to fail")
+	}
+	if stub.finished[3] != "review_provider_failed" || stub.finished[1] != "" || stub.finished[2] != "" {
+		t.Fatalf("only review 3 must fail: %v", stub.finished)
+	}
+}
+
+func TestAShortUtteranceStandsInForItsOwnSummary(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		result, _ := answer(stage, documents)
+		for i := range result.Documents {
+			for j := range result.Documents[i].Items {
+				result.Documents[i].Items[j].Summary, result.Documents[i].Items[j].Formatted = ptr(""), nil
+			}
+		}
+		return result, nil
+	}
+	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	names := stub.progress[2].Organization.Items
+	if len(names) != 2 || names[0].Summary == nil || *names[0].Summary != "二" || *names[1].Formatted != "三" {
+		t.Fatalf("expected the transcript as summary and formatted text: %+v", names)
+	}
+}
+
+func TestALongRecordingIsSentInPartsThatFollowTheFirstFolder(t *testing.T) {
+	stub := newGroupStub()
+	long := Input{Snapshot: "1", Source: "a.wav", Folder: "a"}
+	for i := range 30 {
+		text := string(make([]rune, 0)) + strings.Repeat("あ", 900)
+		long.Items = append(long.Items, Item{ID: int64(100 + i), Position: i + 1, StartMS: int64(i), EndMS: int64(i + 1), Raw: text})
+	}
+	stub.inputs[1] = long
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		result, _ := answer(stage, documents)
+		for i := range result.Documents {
+			if result.Documents[i].ID == 1 {
+				result.Documents[i].Folder = ptr("決めたフォルダ")
+			}
+		}
+		return result, nil
+	}
+	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var parts []Document
+	for _, request := range stub.shared {
+		for _, document := range request.documents {
+			if document.ID == 1 {
+				parts = append(parts, document)
+			}
+		}
+	}
+	if len(parts) < 2 || parts[0].FolderHint != nil || parts[1].FolderHint == nil || *parts[1].FolderHint != "決めたフォルダ" ||
+		len(parts[0].GroupContext) != 30 {
+		t.Fatalf("expected parts with excerpts, the later following the first folder: %d parts", len(parts))
+	}
+	if stub.finished[1] != "" {
+		t.Fatalf("the long recording must finish: %v", stub.finished)
+	}
+}
+
+func TestAnInterruptedReviewDoesNotStopTheOthers(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = answer
+	stub.expired[2] = true
+	if _, err := worker(stub).RunOne(t.Context()); err == nil {
+		t.Log("review 2 reports its lost lease on its own run")
+	}
+	for _, request := range stub.shared {
+		for _, document := range request.documents {
+			if document.ID == 2 {
+				t.Fatalf("an interrupted review was sent: %+v", request)
+			}
+		}
+	}
+	if stub.finished[1] != "" || stub.finished[3] != "" {
+		t.Fatalf("other reviews must finish: %v", stub.finished)
+	}
+}
+
+func TestATruncatedSharedRequestIsSplit(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		if len(documents) > 1 {
+			return DocumentsResult{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Code: "provider_output_truncated"}}
+		}
+		return answer(stage, documents)
+	}
+	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	singles := 0
+	for _, request := range stub.shared {
+		if len(request.documents) == 1 {
+			singles++
+		}
+	}
+	if singles != 3 || len(stub.requests) != 0 {
+		t.Fatalf("expected the request to be split down to each recording: %+v", stub.shared)
+	}
+}
+
+func TestAQuotaWaitOfASharedRequestDefersEveryReview(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = func(string, []Document) (DocumentsResult, error) {
+		return DocumentsResult{}, &audioanalysis.GatewayError{RetryAt: time.Now().Add(time.Minute), RejectedBeforeInference: true,
+			Failure: audioanalysis.Failure{GatewayStatus: 429, Code: "quota_rpm"}}
+	}
+	if _, err := worker(stub).RunOne(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(stub.requests) != 0 || len(stub.finished) != 3 || stub.finished[2] != "review_provider_failed" {
+		t.Fatalf("reviews must wait together: requests=%d finished=%v", len(stub.requests), stub.finished)
+	}
+	encoded, _ := json.Marshal(stub.shared)
+	if len(stub.shared) != 1 || len(encoded) == 0 {
+		t.Fatal("the shared request was not sent once")
+	}
+}
