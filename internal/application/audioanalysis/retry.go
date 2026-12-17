@@ -2,6 +2,7 @@ package audioanalysis
 
 import (
 	"errors"
+	"regexp"
 	"time"
 )
 
@@ -79,13 +80,88 @@ func QuotaWait(err error, now time.Time) (time.Time, bool) {
 	return retryAt.UTC(), true
 }
 
-// Transient reports whether another attempt of the same request may succeed.
+// Who stopped a piece of work. The class is kept apart from the HTTP status
+// of the provider and of the Gateway, from the failure code, from whether the
+// work is tried again and from the final state of the job.
+const (
+	ClassProviderError    = "provider_error"    // the provider failed (5xx, 408)
+	ClassProviderQuota    = "provider_quota"    // the provider's quota is used up
+	ClassNetwork          = "network"           // no answer arrived
+	ClassProviderContract = "provider_contract" // HTTP 200 that cannot be read as the API defines
+	ClassProviderRejected = "provider_rejected" // the provider explicitly declined the content
+	ClassRejected         = "rejected"          // Mitsubachi declined a readable answer
+	ClassApplyFailed      = "apply_failed"      // the result could not be applied
+	ClassStale            = "stale"             // the source changed: the result no longer fits it
+	ClassStalled          = "stalled"           // nothing moved for too long without a reason to wait
+	ClassTimeout          = "timeout"           // a running attempt outlived its lease
+	ClassPrerequisite     = "prerequisite"      // an earlier step (transcription, summary) failed
+	ClassInternal         = "internal"          // Mitsubachi itself
+)
+
+var gatewayClasses = map[string]bool{ClassProviderError: true, ClassProviderQuota: true, ClassNetwork: true,
+	ClassProviderContract: true, ClassProviderRejected: true, ClassInternal: true}
+
+var modelPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,99}$`)
+
+// CleanModel keeps a model name the Gateway reported, or nothing.
+func CleanModel(model string) string {
+	if modelPattern.MatchString(model) {
+		return model
+	}
+	return ""
+}
+
+// ValidGatewayClass reports a class the Gateway may report.
+func ValidGatewayClass(class string) bool { return gatewayClasses[class] }
+
+// ClassOf returns the class of a failure, deriving it for a Gateway that
+// does not report one.
+func ClassOf(failure Failure) string {
+	if failure.Class != "" {
+		return failure.Class
+	}
+	switch {
+	case failure.Code == "connection_failed":
+		return ClassNetwork
+	case failure.Code == "provider_quota_exhausted" || failure.Code == "provider_quota_disabled" ||
+		failure.Code == "provider_limit" || failure.ProviderStatus == 429:
+		return ClassProviderQuota
+	case failure.Code == "provider_safety_block":
+		return ClassProviderRejected
+	case failure.Code == "provider_timeout" || failure.Code == "provider_unreachable" || failure.Code == "transport_error":
+		return ClassNetwork
+	case failure.Source == "gemini" || failure.Source == "workers_ai":
+		switch status := failure.ProviderStatus; {
+		case status == 0 || status == 408 || status >= 500:
+			return ClassProviderError
+		case status >= 200 && status < 300:
+			return ClassProviderContract
+		}
+		return ClassInternal
+	case failure.Source != "mitsubachi" && failure.GatewayStatus == 429:
+		return ClassProviderQuota
+	}
+	return ClassInternal
+}
+
+// Transient reports whether another attempt of the same request may succeed:
+// only when the answer did not arrive, the provider failed or answered
+// something unreadable, or a limit of the provider stopped it for now.
 func Transient(err error) bool {
 	var rejection *GatewayError
 	if !errors.As(err, &rejection) {
 		return true
 	}
 	failure := rejection.Failure
+	if failure.Class != "" {
+		switch failure.Class {
+		case ClassNetwork, ClassProviderError, ClassProviderContract:
+			return true
+		case ClassProviderQuota:
+			return failure.Code != "provider_quota_disabled" && failure.Code != "provider_quota_exhausted"
+		}
+		return false
+	}
 	switch {
 	case failure.Code == "connection_failed":
 		return true

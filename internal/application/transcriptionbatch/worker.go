@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 )
@@ -51,10 +50,15 @@ type Word struct {
 	EndMS    int64  `json:"end_ms"`
 	Text     string `json:"text"`
 	Language string `json:"language,omitempty"`
+	// Estimated marks text the provider gave no usable timing: StartMS..EndMS
+	// is the gap between its timed neighbours, not where it was spoken.
+	Estimated bool `json:"estimated,omitempty"`
 }
 
 type Metrics struct {
 	GatewayRequestID string `json:"gateway_request_id,omitempty"`
+	// Model is the model the Gateway sent the audio to.
+	Model string `json:"model,omitempty"`
 	// DispatchID names the provider request that carried this batch together
 	// with DispatchSize batches. Usage and request counts sit on one of them.
 	DispatchID           string `json:"dispatch_id,omitempty"`
@@ -95,6 +99,7 @@ type Failure struct {
 	RetryAt           *time.Time `json:"retry_at,omitempty"`
 	MaximumAudioMS    int64      `json:"maximum_audio_ms,omitempty"`
 	Source            string     `json:"failure_source,omitempty"`
+	Class             string     `json:"failure_class,omitempty"`
 	GatewayStatus     int        `json:"gateway_status,omitempty"`
 	ProviderStatus    int        `json:"provider_status,omitempty"`
 	ProviderRPCStatus string     `json:"provider_rpc_status,omitempty"`
@@ -281,7 +286,7 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	if err != nil {
 		// Decoding the same stored sources fails the same way again. Only an
 		// interrupted worker (shutdown or timeout) is worth another attempt.
-		return Result{}, Failure{Reason: "prepare_failed", Retryable: ctx.Err() != nil, RetryAt: backoff(job.Attempt)}, err
+		return Result{}, Failure{Reason: "prepare_failed", Class: audioanalysis.ClassInternal, Retryable: ctx.Err() != nil, RetryAt: backoff(job.Attempt)}, err
 	}
 	answers, err := w.Queue.PermitBatches(ctx, []Job{job})
 	if err == nil && (len(answers) != 1 || answers[0].ID != job.ID) {
@@ -307,11 +312,19 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 			return Result{}, gatewayFailure(err, job.Attempt), err
 		}
 	}
-	parts, err := distribute(job.Parts, activity, transcript.Words, job.DurationMS)
-	// Gemini completed this request. Sending the same audio again, whole or
-	// split, does not make a missing or inconsistent timeline reliable.
-	return Result{Parts: parts, Metrics: transcript.Metrics},
-		Failure{Reason: "incomplete_transcription", Metrics: transcript.Metrics}, err
+	parts, ambiguous, err := distribute(job.Parts, activity, transcript.Words, job.DurationMS)
+	if err != nil {
+		return Result{}, Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: transcript.Metrics}, err
+	}
+	for _, unsure := range ambiguous {
+		if unsure {
+			// Text whose timing the provider did not give may belong to either
+			// of two files: rather than risk putting it in the wrong one, the
+			// batch is transcribed again.
+			return Result{}, ambiguousFailure(job.Attempt, transcript.Metrics), errAmbiguous
+		}
+	}
+	return Result{Parts: parts, Metrics: transcript.Metrics}, Failure{}, nil
 }
 
 func validateJob(job Job) error {
@@ -332,13 +345,23 @@ func validateJob(job Job) error {
 	return nil
 }
 
+var errAmbiguous = errors.New("text without timing may belong to more than one file")
+
+// ambiguousFailure is Mitsubachi declining to place text it cannot place
+// safely. The provider answered; the batch is tried again.
+func ambiguousFailure(attempt int, metrics Metrics) Failure {
+	return Failure{Reason: "ambiguous_transcription", Class: audioanalysis.ClassRejected, Retryable: true,
+		RetryAt: backoff(attempt), Metrics: metrics}
+}
+
 // gatewayFailure applies the shared classes (audioanalysis.QuotaWait,
 // Transient) to a batch. Ruby follows the decision and only stores the
 // schedule. A quota wait does not use an attempt; a transient failure retries
-// after a capped exponential backoff, bounded by MaximumAttempts; anything
-// else, including every case in which Gemini answered HTTP 2xx, stops at once.
+// after a capped exponential backoff, bounded by MaximumAttempts: no answer,
+// a provider failure, or an HTTP 2xx answer that could not be read. Anything
+// else stops at once.
 func gatewayFailure(err error, attempt int) Failure {
-	fail := Failure{Reason: "connection_failed", Retryable: true, RetryAt: backoff(attempt)}
+	fail := Failure{Reason: "connection_failed", Class: audioanalysis.ClassNetwork, Retryable: true, RetryAt: backoff(attempt)}
 	var rejection *audioanalysis.GatewayError
 	if !errors.As(err, &rejection) {
 		return fail
@@ -348,10 +371,12 @@ func gatewayFailure(err error, attempt int) Failure {
 	fromGemini := rejection.Failure.Source == "gemini"
 	fail.Reason = rejection.Failure.Code
 	fail.Source = rejection.Failure.Source
+	fail.Class = audioanalysis.ClassOf(rejection.Failure)
 	fail.GatewayStatus = status
 	fail.ProviderStatus = provider
 	fail.ProviderRPCStatus = rejection.Failure.ProviderRPCStatus
 	fail.GatewayRequestID = rejection.Failure.RequestID
+	fail.Model = rejection.Failure.Model
 	if fromGemini {
 		fail.RequestCount = 1
 	}
@@ -365,8 +390,6 @@ func gatewayFailure(err error, attempt int) Failure {
 		// without a size that fits, the batch fails instead of waiting forever.
 		fail.Retryable = false
 		fail.MaximumAudioMS = rejection.MaximumAudioMS
-	case fromGemini && provider >= 200 && provider < 300:
-		fail.Retryable = false
 	default:
 		fail.Retryable = audioanalysis.Transient(err)
 	}
@@ -381,7 +404,7 @@ func gatewayFailure(err error, attempt int) Failure {
 // permitFailure covers a permit Ruby could not answer. Refusals are
 // answered per batch and finished by Ruby, so this is always transient.
 func permitFailure(_ error, attempt int) Failure {
-	return Failure{Reason: "analysis_permit_failed", Retryable: true, RetryAt: backoff(attempt)}
+	return Failure{Reason: "analysis_permit_failed", Class: audioanalysis.ClassInternal, Retryable: true, RetryAt: backoff(attempt)}
 }
 
 func backoff(attempt int) *time.Time {
@@ -399,39 +422,91 @@ func schedule(fail Failure, attempt int) Failure {
 	return fail
 }
 
-func distribute(parts []Part, activity []Activity, words []Word, duration int64) ([]PartResult, error) {
+// distribute gives each word to the file (part) it was spoken in. The
+// Gateway has already corrected the provider's timing; this only places
+// words. A timed word belongs to the part it overlaps most (a zero-length one
+// to the part it falls in). An estimated word is placed only when its gap lies
+// within one part: otherwise the parts it may belong to are reported as
+// ambiguous, and nothing of the provider's text is dropped silently.
+// neighbours are the parts on either side of a time in the padding.
+func neighbours(parts []Part, at int64) []int {
+	var found []int
+	for i, part := range parts {
+		if part.EndMS <= at && (i+1 == len(parts) || parts[i+1].StartMS > at) {
+			found = append(found, i)
+			if i+1 < len(parts) {
+				found = append(found, i+1)
+			}
+		}
+	}
+	if len(found) == 0 && len(parts) > 0 {
+		found = append(found, 0)
+	}
+	return found
+}
+
+func distribute(parts []Part, activity []Activity, words []Word, duration int64) ([]PartResult, []bool, error) {
 	if len(parts) != len(activity) {
-		return nil, errors.New("missing audio activity")
+		return nil, nil, errors.New("missing audio activity")
 	}
 	perPart := make([][]Word, len(parts))
+	ambiguous := make([]bool, len(parts))
 	var previous int64
-	firstPart := 0
+	blank, unowned, quiet := 0, 0, 0
 	for _, word := range words {
-		if word.StartMS < previous || word.EndMS <= word.StartMS || word.EndMS > duration+150 || strings.TrimSpace(word.Text) == "" {
-			return nil, errors.New("invalid word timestamps")
+		if strings.TrimSpace(word.Text) == "" {
+			blank++
+			continue
 		}
+		word.StartMS = min(max(word.StartMS, previous, 0), duration)
+		word.EndMS = min(max(word.EndMS, word.StartMS), duration)
 		previous = word.StartMS
-		for firstPart < len(parts) && parts[firstPart].EndMS <= word.StartMS {
-			firstPart++
-		}
-		owner, overlap := -1, int64(0)
-		for i := firstPart; i < len(parts) && parts[i].StartMS < word.EndMS; i++ {
-			start, end := max(word.StartMS, parts[i].StartMS), min(word.EndMS, parts[i].EndMS)
+		var touched []int
+		owner, overlap := -1, int64(-1)
+		for i, part := range parts {
+			start, end := max(word.StartMS, part.StartMS), min(word.EndMS, part.EndMS)
+			inside := end > start || (word.StartMS == word.EndMS && word.StartMS >= part.StartMS &&
+				(word.StartMS < part.EndMS || (i == len(parts)-1 && word.StartMS == part.EndMS)))
+			if !inside {
+				continue
+			}
+			touched = append(touched, i)
 			// A boundary word belongs to the part with the greatest overlap.
-			// Exact ties stay with the earlier part. Padding has no owner.
+			// Exact ties stay with the earlier part.
 			if end-start > overlap {
 				owner, overlap = i, end-start
 			}
 		}
-		if owner >= 0 && activity[owner].Audible {
-			word.StartMS = max(word.StartMS, parts[owner].StartMS) - parts[owner].StartMS
-			word.EndMS = min(word.EndMS, parts[owner].EndMS) - parts[owner].StartMS
-			perPart[owner] = append(perPart[owner], word)
+		if word.Estimated && len(touched) != 1 {
+			if len(touched) == 0 {
+				// Only padding between parts: either neighbour may own it.
+				touched = neighbours(parts, word.StartMS)
+			}
+			for _, i := range touched {
+				ambiguous[i] = true
+			}
+			continue
 		}
+		if owner < 0 {
+			// Timed text in the padding between parts belongs to no file.
+			unowned++
+			continue
+		}
+		if !activity[owner].Audible {
+			// The local energy check only skips sending all-quiet audio; it
+			// does not overrule words the provider heard.
+			quiet++
+		}
+		word.StartMS = max(word.StartMS, parts[owner].StartMS) - parts[owner].StartMS
+		word.EndMS = min(word.EndMS, parts[owner].EndMS) - parts[owner].StartMS
+		perPart[owner] = append(perPart[owner], word)
+	}
+	if blank > 0 || unowned > 0 || quiet > 0 {
+		slog.Info("transcription words normalized", "blank_words", blank, "padding_words", unowned, "words_in_quiet_parts", quiet)
 	}
 	results := make([]PartResult, len(parts))
 	for i, part := range parts {
-		result := PartResult{SegmentID: part.SegmentID, SourceStartMS: part.SourceStartMS, Silence: !activity[i].Audible}
+		result := PartResult{SegmentID: part.SegmentID, SourceStartMS: part.SourceStartMS}
 		selected := perPart[i]
 		// The Gateway client has checked that the response is structurally
 		// complete. Local activity only measures energy, so an audible part
@@ -449,9 +524,6 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 				}
 			}
 			result.Text = strings.TrimSpace(text.String())
-			if utf8.RuneCountInString(result.Text) > 96_000 {
-				return nil, errors.New("part transcription is too long")
-			}
 			// Store grouped spans using the existing segment timestamp contract.
 			for start := 0; start < len(selected); {
 				end := start + 1
@@ -497,5 +569,5 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 		}
 		results[i] = result
 	}
-	return results, nil
+	return results, ambiguous, nil
 }

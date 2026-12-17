@@ -139,20 +139,21 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 		}
 		return failAll(func(job Job) Failure { return gatewayFailure(err, job.Attempt) }, err)
 	}
-	results, err := distribute(parts, activity, transcript.Words, duration)
+	results, ambiguous, err := distribute(parts, activity, transcript.Words, duration)
 	if err != nil {
-		// Gemini completed the request. As for a single batch, the same audio
-		// is not sent again, whole or split.
 		return failAll(func(Job) Failure {
-			return Failure{Reason: "incomplete_transcription", Metrics: transcript.Metrics}
+			return Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: transcript.Metrics}
 		}, err)
 	}
 	byJob := make([][]PartResult, len(jobs))
+	unsure := make([]bool, len(jobs))
 	for i, result := range results {
 		byJob[owners[i]] = append(byJob[owners[i]], result)
+		unsure[owners[i]] = unsure[owners[i]] || ambiguous[i]
 	}
+	outcome := "completed"
 	for i, job := range jobs {
-		metrics := Metrics{GatewayRequestID: transcript.GatewayRequestID}
+		metrics := Metrics{GatewayRequestID: transcript.GatewayRequestID, Model: transcript.Model}
 		if len(jobs) > 1 {
 			metrics.DispatchID, metrics.DispatchSize = dispatch.ID, len(jobs)
 		}
@@ -162,9 +163,16 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 			metrics.InputTokens, metrics.OutputTokens = transcript.InputTokens, transcript.OutputTokens
 			metrics.RequestCount = transcript.RequestCount
 		}
+		if unsure[i] {
+			// Only the batches whose text cannot be placed safely are sent
+			// again; the others keep what the provider answered.
+			r.add(job, Result{}, ambiguousFailure(job.Attempt, metrics), errAmbiguous)
+			outcome = "partial:ambiguous_transcription"
+			continue
+		}
 		r.add(job, Result{Parts: byJob[i], Metrics: metrics}, Failure{}, nil)
 	}
-	return "completed"
+	return outcome
 }
 
 // combine lays the batches end to end on one timeline. owners maps each

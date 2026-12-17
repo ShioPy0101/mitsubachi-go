@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
@@ -132,4 +133,27 @@ func (s *reviewStub) ApplyCollection(context.Context, Job) error {
 		return errors.New("could not apply the plan")
 	}
 	return nil
+}
+
+func TestNormalizeKeepsASingleRequestReviewInsteadOfRejectingIt(t *testing.T) {
+	input := Input{Items: []Item{{ID: 1, Raw: "あい あい"}, {ID: 2, Raw: "うえお"}}, Destinations: []Destination{{ID: 5}}}
+	unlisted := int64(9)
+	long := strings.Repeat("長", 100)
+	result := normalize(input, Result{
+		Folder: ptr("."), DestinationID: &unlisted,
+		Context: &GroupContext{Observations: []ContextPoint{{Description: "x", ItemIDs: []int64{1, 77}}, {Description: "y", ItemIDs: []int64{77}}}},
+		Items: []Edit{
+			// The first result of item 2 is kept; "あい" is ambiguous, "うえ" applies.
+			{ID: 2, Title: &long, Changes: []Change{{Before: "うえ", After: "上"}}},
+			{ID: 2, Title: ptr("二度目")},
+			{ID: 1, Changes: []Change{{Before: "あい", After: "愛"}}},
+		},
+	}, 1)
+	if err := Validate(input, result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Folder != nil || result.DestinationID != nil || len(result.Context.Observations) != 1 ||
+		result.Items[0].Text != nil || *result.Items[1].Text != "上お" || len(*result.Items[1].Title) != maxNameBytes {
+		t.Fatalf("unexpected: %+v", result)
+	}
 }

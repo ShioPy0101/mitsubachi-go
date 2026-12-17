@@ -34,6 +34,9 @@ func (c *Client) ApplyCollection(ctx context.Context, job collectionreview.Job) 
 	response, err := c.postJob(ctx, path, job.Token, nil, "", 0)
 	if err != nil {
 		var responseError jobHTTPError
+		if errors.As(err, &responseError) && responseError.status == http.StatusGone {
+			return collectionreview.ErrSourceChanged
+		}
 		if errors.As(err, &responseError) && (responseError.status == http.StatusConflict || responseError.status == http.StatusUnprocessableEntity) {
 			return collectionreview.ErrApplyRejected
 		}

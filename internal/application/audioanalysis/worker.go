@@ -16,9 +16,8 @@ import (
 )
 
 const (
-	chunkMS            = 55000
-	maxMP3Bytes        = 2 << 20
-	maxTranscriptRunes = 12000
+	chunkMS     = 55000
+	maxMP3Bytes = 2 << 20
 )
 
 type Job struct {
@@ -73,20 +72,26 @@ type ProviderPost struct {
 }
 
 type Failure struct {
-	LimitScope        string         `json:"limit_scope,omitempty"`
-	LimitPeriod       string         `json:"limit_period,omitempty"`
-	LimitUnit         string         `json:"limit_unit,omitempty"`
-	LimitRequested    int            `json:"limit_requested,omitempty"`
-	LimitMaximum      *int           `json:"limit_maximum,omitempty"`
-	LimitUsed         *int           `json:"limit_used,omitempty"`
-	ProviderPosts     []ProviderPost `json:"provider_posts,omitempty"`
-	Source            string         `json:"failure_source"`
-	Code              string         `json:"failure_code"`
-	ProviderStatus    int            `json:"provider_status,omitempty"`
-	ProviderRPCStatus string         `json:"provider_rpc_status,omitempty"`
-	GatewayStatus     int            `json:"gateway_status,omitempty"`
-	RequestID         string         `json:"gateway_request_id,omitempty"`
-	RetryAfterSeconds int            `json:"retry_after_seconds,omitempty"`
+	LimitScope     string         `json:"limit_scope,omitempty"`
+	LimitPeriod    string         `json:"limit_period,omitempty"`
+	LimitUnit      string         `json:"limit_unit,omitempty"`
+	LimitRequested int            `json:"limit_requested,omitempty"`
+	LimitMaximum   *int           `json:"limit_maximum,omitempty"`
+	LimitUsed      *int           `json:"limit_used,omitempty"`
+	ProviderPosts  []ProviderPost `json:"provider_posts,omitempty"`
+	Source         string         `json:"failure_source"`
+	Code           string         `json:"failure_code"`
+	// Class names who stopped the work (see the Class constants), apart from
+	// the provider's and the Gateway's HTTP status, the code and whether the
+	// work is tried again.
+	Class string `json:"failure_class,omitempty"`
+	// Model is the model a failed provider request was sent to.
+	Model             string `json:"model,omitempty"`
+	ProviderStatus    int    `json:"provider_status,omitempty"`
+	ProviderRPCStatus string `json:"provider_rpc_status,omitempty"`
+	GatewayStatus     int    `json:"gateway_status,omitempty"`
+	RequestID         string `json:"gateway_request_id,omitempty"`
+	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
 	// QuotaWait marks a request that was held because a provider quota was
 	// used up. It is not a failure: the work resumes at RetryAt.
 	QuotaWait bool       `json:"quota_wait,omitempty"`
@@ -289,9 +294,6 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		}
 	}
 	result.Transcription = strings.Join(texts, "\n")
-	if len([]rune(result.Transcription)) > maxTranscriptRunes {
-		return result, errors.New("transcript exceeds the maximum supported length")
-	}
 	return result, nil
 }
 

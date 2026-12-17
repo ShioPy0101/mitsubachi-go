@@ -108,9 +108,7 @@ func TestUndecodableSourcesFailWithoutCallingGemini(t *testing.T) {
 	}
 }
 
-func TestIncompleteTimelineIsNotSentAgain(t *testing.T) {
-	// A structurally broken answer (words out of order) after Gemini completed
-	// the request: sending the same audio again does not repair it.
+func TestTimingFaultsInAnHTTP200AnswerAreCorrectedNotFailed(t *testing.T) {
 	queue := &fakeQueue{jobs: []Job{{ID: 2, DurationMS: 10_000, Attempt: 1, Parts: []Part{{SegmentID: 1, EndMS: 10_000, SourceEndMS: 10_000}}}}}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
 		return Transcript{Words: []Word{{StartMS: 500, EndMS: 600, Text: "後"}, {StartMS: 100, EndMS: 200, Text: "前"}},
@@ -119,9 +117,23 @@ func TestIncompleteTimelineIsNotSentAgain(t *testing.T) {
 	if _, err := w.RunOne(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(queue.failed) != 1 || queue.failed[0].Reason != "incomplete_transcription" ||
-		queue.failed[0].Retryable || queue.failed[0].RetryAt != nil {
-		t.Fatalf("incomplete timeline should end the batch: %+v", queue.failed)
+	if len(queue.failed) != 0 || len(queue.finished) != 1 || queue.result.Parts[0].Text != "後前" {
+		t.Fatalf("the answer should be kept: %+v %+v", queue.failed, queue.result)
+	}
+}
+
+func TestAProviderAnswerThatCannotBeReadIsSentAgain(t *testing.T) {
+	queue := &fakeQueue{jobs: []Job{{ID: 2, DurationMS: 10_000, Attempt: 1, Parts: []Part{{SegmentID: 1, EndMS: 10_000, SourceEndMS: 10_000}}}}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
+		return Transcript{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini",
+			Code: "provider_incomplete_transcription", ProviderStatus: 200, GatewayStatus: 502, Class: audioanalysis.ClassProviderContract}}
+	})}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(queue.failed) != 1 || !queue.failed[0].Retryable || queue.failed[0].RetryAt == nil ||
+		queue.failed[0].Class != audioanalysis.ClassProviderContract {
+		t.Fatalf("an unreadable answer should be tried again: %+v", queue.failed)
 	}
 }
 
@@ -133,7 +145,8 @@ func TestAnUnreadableSuccessfulGatewayResponseIsNotSentAgain(t *testing.T) {
 	if _, err := w.RunOne(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(queue.failed) != 1 || queue.failed[0].Reason != "invalid_response" || queue.failed[0].Retryable {
-		t.Fatalf("a contract violation after HTTP 2xx should end the batch: %+v", queue.failed)
+	if len(queue.failed) != 1 || queue.failed[0].Reason != "invalid_response" || queue.failed[0].Retryable ||
+		queue.failed[0].Class != audioanalysis.ClassInternal {
+		t.Fatalf("a Gateway answer Mitsubachi cannot read should end the batch as its own fault: %+v", queue.failed)
 	}
 }

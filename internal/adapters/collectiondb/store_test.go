@@ -70,7 +70,9 @@ func TestCollectionQueue(t *testing.T) {
 	execute(`
 		ALTER TABLE ai_audio_analyses ADD COLUMN id bigint GENERATED ALWAYS AS (ai_audio_segment_id) STORED,
 			ADD COLUMN error_code text, ADD COLUMN updated_at timestamptz DEFAULT now(),
-			ADD COLUMN lease_expires_at timestamptz;
+			ADD COLUMN lease_expires_at timestamptz, ADD COLUMN available_at timestamptz;
+		CREATE TABLE ai_audio_transcription_batches(ai_audio_job_id bigint, state text, available_at timestamptz,
+			lease_expires_at timestamptz, updated_at timestamptz DEFAULT now());
 		CREATE TABLE ai_audio_analysis_usages(ai_audio_analysis_id bigint, operation text, state text, updated_at timestamptz DEFAULT now());
 	`)
 
@@ -312,6 +314,47 @@ func TestCollectionQueue(t *testing.T) {
 		}
 	}
 	assertSettled(4, "released")
+	var prerequisite string
+	if err := pool.QueryRow(ctx, `SELECT error_code FROM ai_audio_collection_reviews WHERE audio_job_id=4`).Scan(&prerequisite); err != nil ||
+		prerequisite != "review_prerequisite_failed" {
+		t.Fatalf("a failed transcription is a prerequisite failure: %s %v", prerequisite, err)
+	}
+
+	// Work that stopped moving without a reason to wait is stalled: neither a
+	// provider failure, a prerequisite failure nor a stale result. A job whose
+	// batch waits for a quota is waiting, however long.
+	execute(`
+		INSERT INTO ai_audio_jobs VALUES (5,'completed',5,7,17,39,'{"collection_pipeline":"two_stage"}'),
+			(6,'completed',6,7,17,39,'{"collection_pipeline":"two_stage"}');
+		INSERT INTO ai_audio_segments VALUES (51,5),(61,6);
+		INSERT INTO ai_audio_analyses(ai_audio_segment_id,transcription_state,transcription,summary_state,updated_at)
+			VALUES (51,'queued',NULL,'idle',now() - interval '1 hour'),(61,'queued',NULL,'idle',now() - interval '1 hour');
+		INSERT INTO ai_audio_transcription_batches VALUES
+			(5,'queued',now() - interval '1 hour',NULL,now() - interval '1 hour'),
+			(6,'quota_waiting',now() + interval '5 hours',NULL,now() - interval '3 hours');
+		SELECT enqueue_ai_audio_collection_review(5);
+		SELECT enqueue_ai_audio_collection_review(6);
+		UPDATE ai_audio_collection_reviews SET updated_at=now() - interval '1 hour' WHERE audio_job_id IN (5,6);
+	`)
+	if _, err := claim(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	codes := map[int]string{}
+	rows, err := pool.Query(ctx, `SELECT audio_job_id, state || ':' || coalesce(error_code,'') FROM ai_audio_collection_reviews WHERE audio_job_id IN (5,6)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id int
+		var code string
+		if err := rows.Scan(&id, &code); err != nil {
+			t.Fatal(err)
+		}
+		codes[id] = code
+	}
+	if codes[5] != "failed:review_stalled" || codes[6] != "waiting:" {
+		t.Fatalf("stalled and waiting reviews were not told apart: %v", codes)
+	}
 
 	execute(`INSERT INTO ai_audio_analysis_usages(ai_audio_analysis_id,operation,state) VALUES (11,'summary','reserved')`)
 	job.MayHaveInferred = true
@@ -415,7 +458,9 @@ func TestLeaseReviewsTakesReadyReviewsOfEveryUploadUpToEachOwnersShare(t *testin
 		CREATE TABLE ai_audio_analyses(ai_audio_segment_id bigint PRIMARY KEY,
 			transcription_state text, transcription text, summary_state text, summary jsonb,
 			id bigint GENERATED ALWAYS AS (ai_audio_segment_id) STORED, error_code text,
-			updated_at timestamptz DEFAULT now(), lease_expires_at timestamptz);
+			updated_at timestamptz DEFAULT now(), lease_expires_at timestamptz, available_at timestamptz);
+		CREATE TABLE ai_audio_transcription_batches(ai_audio_job_id bigint, state text, available_at timestamptz,
+			lease_expires_at timestamptz, updated_at timestamptz DEFAULT now());
 		CREATE TABLE ai_audio_analysis_usages(ai_audio_analysis_id bigint, operation text, state text, updated_at timestamptz DEFAULT now());
 		INSERT INTO ai_audio_jobs VALUES
 			(1,'completed',1,7,17,31,'{"collection_pipeline":"two_stage"}','00000000-0000-0000-0000-000000000001'),

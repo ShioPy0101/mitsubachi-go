@@ -187,7 +187,7 @@ func TestOneRequestCorrectsAndOrganizesTheMembersRecordingsAndKeepsTheCorrection
 	}
 }
 
-func TestInvalidOrForeignResultsAreSentAgainOnlyForThoseReviews(t *testing.T) {
+func TestForeignItemsAreIgnoredAndTheFirstCopyOfADocumentIsKept(t *testing.T) {
 	stub := newGroupStub()
 	calls := 0
 	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
@@ -197,11 +197,14 @@ func TestInvalidOrForeignResultsAreSentAgainOnlyForThoseReviews(t *testing.T) {
 			for i := range result.Documents {
 				switch result.Documents[i].ID {
 				case 1:
-					// Document 1 answers with an item of document 2.
+					// Document 1 answers with an item of document 2: ignored,
+					// and its own item is asked for again.
 					result.Documents[i].Items[0].ID = 21
 				case 2:
-					// Document 2 is answered twice: neither copy is kept.
-					result.Documents = append(result.Documents, result.Documents[i])
+					// Document 2 is answered twice: the first copy is kept.
+					repeat := result.Documents[i]
+					repeat.Folder = ptr("二度目")
+					result.Documents = append(result.Documents, repeat)
 				}
 			}
 		}
@@ -210,31 +213,61 @@ func TestInvalidOrForeignResultsAreSentAgainOnlyForThoseReviews(t *testing.T) {
 	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
-	if len(stub.shared) != 2 || len(stub.shared[1].documents) != 2 || stub.shared[1].documents[0].ID != 1 {
-		t.Fatalf("reviews 1 and 2 must be sent again together: %+v", stub.shared)
+	if len(stub.shared) != 2 || len(stub.shared[1].documents) != 1 || stub.shared[1].documents[0].ID != 1 {
+		t.Fatalf("only review 1 must be sent again: %+v", stub.shared)
 	}
-	if len(stub.records[3]) != 1 || stub.finished[1] != "" || stub.finished[2] != "" {
-		t.Fatalf("unexpected outcome: %+v %v", stub.records, stub.finished)
+	if folder := stub.progress[2].Organization.Folder; folder != nil && *folder == "二度目" {
+		t.Fatalf("a repeated document replaced the first: %q", *folder)
+	}
+	if stub.finished[1] != "" || stub.finished[2] != "" || stub.finished[3] != "" {
+		t.Fatalf("unexpected outcome: %v", stub.finished)
 	}
 }
 
-func TestAReviewThatNeverComesBackValidFailsAlone(t *testing.T) {
+func TestUnusableValuesAreLeftOutWithoutFailingTheReview(t *testing.T) {
 	stub := newGroupStub()
 	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
 		result, _ := answer(stage, documents)
 		for i := range result.Documents {
 			if result.Documents[i].ID == 3 {
-				result.Documents[i].Items[0].Summary, result.Documents[i].Items[0].Formatted = nil, nil
-				result.Documents[i].Items[0].Title = ptr("../x")
+				item := &result.Documents[i].Items[0]
+				item.Summary, item.Formatted = nil, nil
+				item.Title = ptr("../x: 名前?")
+				item.Changes = []Change{{Before: "存在しない", After: "x", Reason: "r"}}
+				unlisted := int64(999)
+				result.Documents[i].DestinationID = &unlisted
+				result.Documents[i].Folder = ptr(" a/b ")
 			}
 		}
 		return result, nil
 	}
-	if _, err := runGroup(t.Context(), worker(stub), stub); err == nil {
-		t.Fatal("expected review 3 to fail")
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
+		t.Fatal(err)
 	}
-	if stub.finished[3] != "review_provider_failed" || stub.finished[1] != "" || stub.finished[2] != "" {
-		t.Fatalf("only review 3 must fail: %v", stub.finished)
+	if stub.finished[3] != "" {
+		t.Fatalf("review 3 must finish: %v", stub.finished)
+	}
+	organization := stub.progress[3].Organization
+	item := organization.Items[0]
+	if *item.Title != "..／x： 名前？" || *organization.Folder != "a／b" || organization.DestinationID != nil ||
+		*item.Summary != "四" || *item.Formatted != "四" || stub.progress[3].Syntax[0].Text != nil {
+		t.Fatalf("unexpected: %+v %+v", organization, stub.progress[3].Syntax)
+	}
+}
+
+func TestAProviderFailureStillFailsTheReviewsItLeftWithoutResults(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		return DocumentsResult{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
+			Source: "gemini", Code: "provider_error", ProviderStatus: 500, GatewayStatus: 502}}
+	}
+	if _, err := runGroup(t.Context(), worker(stub), stub); err == nil {
+		t.Fatal("expected the reviews to fail")
+	}
+	for id := int64(1); id <= 3; id++ {
+		if stub.finished[id] != "review_provider_failed" {
+			t.Fatalf("review %d: %v", id, stub.finished)
+		}
 	}
 }
 
@@ -351,5 +384,29 @@ func TestAQuotaWaitOfASharedRequestDefersEveryReview(t *testing.T) {
 	encoded, _ := json.Marshal(stub.shared)
 	if len(stub.shared) != 1 || len(encoded) == 0 {
 		t.Fatal("the shared request was not sent once")
+	}
+}
+
+func TestTheModelThatAnsweredIsKeptOnEachItemAndItsRecord(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		result, err := answer(stage, documents)
+		result.Model = "gemini-3.5-flash-lite"
+		return result, err
+	}
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
+		t.Fatal(err)
+	}
+	for id := int64(1); id <= 3; id++ {
+		for _, item := range stub.progress[id].Organization.Items {
+			if item.Model != "gemini-3.5-flash-lite" {
+				t.Fatalf("review %d item %d: model %q", id, item.ID, item.Model)
+			}
+		}
+		for _, record := range stub.records[id] {
+			if record.Model != "gemini-3.5-flash-lite" {
+				t.Fatalf("review %d: record without the model: %+v", id, record)
+			}
+		}
 	}
 }
