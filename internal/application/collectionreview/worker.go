@@ -4,15 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 )
 
 var ErrApplyRejected = errors.New("collection application rejected")
+
+// ErrSourceChanged marks a plan made for materials that have changed since:
+// the result is stale, not wrong, and is not applied.
+var ErrSourceChanged = errors.New("collection materials changed after the review")
 
 // ErrSourceUnavailable marks an input that could not be read because the
 // application was unreachable or failed, not because the request was refused.
@@ -61,18 +66,23 @@ type Edit struct {
 	Summary   *string  `json:"summary,omitempty"`
 	Formatted *string  `json:"formatted,omitempty"`
 	ID        int64    `json:"id"`
-	Text      *string  `json:"text"`
-	Title     *string  `json:"title"`
-	Changes   []Change `json:"changes"`
+	// Model is the model whose answer named and summarized the item; empty
+	// for an item that kept its name and text.
+	Model   string   `json:"model,omitempty"`
+	Text    *string  `json:"text"`
+	Title   *string  `json:"title"`
+	Changes []Change `json:"changes"`
 }
 
 type Result struct {
 	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
 	RequestID     string                       `json:"request_id,omitempty"`
+	Model         string                       `json:"model,omitempty"`
 	DestinationID *int64                       `json:"destination_id,omitempty"`
 	Folder        *string                      `json:"folder_title"`
 	Items         []Edit                       `json:"items"`
 	Context       *GroupContext                `json:"context,omitempty"`
+	Usage         *Usage                       `json:"usage,omitempty"`
 }
 
 type GroupContext struct {
@@ -89,18 +99,27 @@ type ContextPoint struct {
 type Job struct {
 	MayHaveInferred bool
 	TwoStage        bool
-	Progress        json.RawMessage
-	ID              int64
-	Token           string
-	Input           json.RawMessage
-	Plan            json.RawMessage
+	// Owner and readiness, filled when the pool leases the review.
+	OrganizationID int64
+	MembershipID   int64
+	SubmissionID   string
+	ReadyAt        time.Time
+	// Segments and TextBytes size the review's request.
+	Segments  int
+	TextBytes int
+	// DecisionID is the pool's decision that sent the review.
+	DecisionID string
+	Progress   json.RawMessage
+	ID         int64
+	Token      string
+	Input      json.RawMessage
+	Plan       json.RawMessage
 }
 
 type Store interface {
-	Claim(context.Context) (*Job, error)
 	RenewLease(context.Context, Job) error
 	Checkpoint(context.Context, Job, Input, Result) error
-	SaveProgress(context.Context, Job, Input, Progress, string, string, int) error
+	SaveProgress(context.Context, Job, Input, Progress, StageRecord) error
 	RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error
 	Finish(context.Context, Job, string, error) error
 }
@@ -114,60 +133,182 @@ type Provider interface {
 	ReviewCollection(context.Context, Input) (Result, error)
 }
 
+// Document is one source recording in a shared request. Its id is the
+// review's job id; its folder, destinations and hint are its own.
+type Document struct {
+	ID           int64         `json:"document_id,omitempty"`
+	Source       string        `json:"source_filename"`
+	Folder       string        `json:"folder_name"`
+	FolderHint   *string       `json:"folder_hint,omitempty"`
+	Destinations []Destination `json:"destinations,omitempty"`
+	GroupContext []string      `json:"group_context,omitempty"`
+	Items        []Item        `json:"items"`
+}
+
+// DocumentResult is one document's part of an integrated response.
+type DocumentResult struct {
+	ID            int64   `json:"document_id"`
+	Folder        *string `json:"folder_title"`
+	DestinationID *int64  `json:"destination_id"`
+	Items         []Edit  `json:"items"`
+}
+
+// Usage is what the provider reported for one request.
+type Usage struct {
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+}
+
+// DocumentsResult answers an integrated request.
+type DocumentsResult struct {
+	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
+	RequestID     string                       `json:"request_id,omitempty"`
+	Model         string                       `json:"model,omitempty"`
+	Documents     []DocumentResult             `json:"documents"`
+	Usage         *Usage                       `json:"usage,omitempty"`
+}
+
+// DocumentProvider corrects and organizes several independent recordings of
+// one member in one request.
+type DocumentProvider interface {
+	ReviewDocuments(ctx context.Context, stage string, documents []Document) (DocumentsResult, error)
+}
+
+// StageRecord describes the request whose results a progress save holds.
+type StageRecord struct {
+	Stage     string
+	RequestID string
+	Model     string
+	Saved     int
+	// Documents is how many recordings shared the request (0 for a review's
+	// own request). Only the primary review carries the request's count and
+	// tokens, so a shared request is counted once.
+	Documents int
+	Primary   bool
+	Usage     *Usage
+}
+
 type Worker struct {
 	Store Store
 	Files Files
 	AI    Provider
 }
 
-func (w Worker) RunOne(ctx context.Context) (bool, error) {
-	job, err := w.Store.Claim(ctx)
-	if err != nil || job == nil {
-		return false, err
+// integrated reports whether a review is corrected and organized in
+// integrated requests, which several reviews of one member can share.
+func (w Worker) integrated(job Job) bool {
+	_, documents := w.AI.(DocumentProvider)
+	return documents && job.TwoStage && len(job.Plan) == 0
+}
+
+// Dispatch runs leased reviews of one member to the end. When a request
+// has to wait for a quota, nothing is finished and the wait is returned:
+// the caller holds the reviews or lets them wait in the queue.
+func (w Worker) Dispatch(ctx context.Context, jobs []*Job) (wait error, err error) {
+	if len(jobs) == 1 && !w.integrated(*jobs[0]) {
+		return nil, w.run(ctx, jobs[0])
 	}
+	members, wait := w.together(ctx, jobs)
+	if wait != nil {
+		return wait, nil
+	}
+	// Each review is checked, saved and applied on its own, side by side.
+	errs := make([]error, len(members))
+	var wg sync.WaitGroup
+	for i, m := range members {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = w.complete(ctx, m)
+		}()
+	}
+	wg.Wait()
+	return nil, errors.Join(errs...)
+}
+
+// Defer lets reviews wait in the queue until a quota recovers.
+func (w Worker) Defer(ctx context.Context, jobs []*Job, wait error) error {
+	var errs []error
+	for _, job := range jobs {
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		errs = append(errs, w.Store.Finish(finish, *job, "review_provider_failed", wait))
+		cancel()
+	}
+	return errors.Join(errs...)
+}
+
+func (w Worker) fail(ctx context.Context, job *Job, code string, cause error) error {
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
+}
+
+// complete checks, saves and applies the plan of an integrated review.
+func (w Worker) complete(ctx context.Context, m *member) error {
+	if !m.loaded {
+		_, err := w.Files.CollectionInput(ctx, *m.job)
+		if err == nil {
+			err = errors.New("collection input has no materials")
+		}
+		return w.fail(ctx, m.job, "review_source_unavailable", err)
+	}
+	result, err := m.result()
+	if err != nil {
+		return w.fail(ctx, m.job, "review_provider_failed", err)
+	}
+	if err := Validate(m.input, result); err != nil {
+		return w.fail(ctx, m.job, "review_invalid", err)
+	}
+	if err := w.Store.Checkpoint(ctx, *m.job, m.input, result); err != nil {
+		return w.fail(ctx, m.job, "review_checkpoint_failed", err)
+	}
+	return w.apply(ctx, m.job)
+}
+
+// run reviews one claimed job that is not integrated: a stored plan to
+// apply, or a review of the older single-request kind.
+func (w Worker) run(ctx context.Context, job *Job) error {
 	tracked := &trackedProvider{provider: w.AI, store: w.Store, job: job}
 	w.AI = tracked
-	fail := func(code string, cause error) (bool, error) {
-		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		return true, errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
-	}
 	var input Input
 	var result Result
 	if len(job.Plan) > 0 {
 		if err := errors.Join(json.Unmarshal(job.Input, &input), json.Unmarshal(job.Plan, &result)); err != nil {
-			return fail("review_apply_rejected", err)
+			return w.fail(ctx, job, "review_apply_rejected", err)
 		}
 		if err := Validate(input, result); err != nil {
-			return fail("review_apply_rejected", err)
+			return w.fail(ctx, job, "review_apply_rejected", err)
 		}
-	} else {
-		input, err = w.Files.CollectionInput(ctx, *job)
-		if err != nil {
-			return fail("review_source_unavailable", err)
-		}
-		if job.TwoStage {
-			result, err = w.runStages(ctx, *job, input)
-		} else {
-			result, err = w.reviewAndAudit(ctx, *job, input)
-		}
-		if err != nil {
-			return fail("review_provider_failed", err)
-		}
-		if err := Validate(input, result); err != nil {
-			return fail("review_invalid", err)
-		}
-		if err := w.Store.Checkpoint(ctx, *job, input, result); err != nil {
-			return fail("review_checkpoint_failed", err)
-		}
+		return w.apply(ctx, job)
 	}
+	input, err := w.Files.CollectionInput(ctx, *job)
+	if err != nil {
+		return w.fail(ctx, job, "review_source_unavailable", err)
+	}
+	if result, err = w.reviewAndAudit(ctx, *job, input); err != nil {
+		return w.fail(ctx, job, "review_provider_failed", err)
+	}
+	result = normalize(input, result, job.ID)
+	if err := Validate(input, result); err != nil {
+		return w.fail(ctx, job, "review_invalid", err)
+	}
+	if err := w.Store.Checkpoint(ctx, *job, input, result); err != nil {
+		return w.fail(ctx, job, "review_checkpoint_failed", err)
+	}
+	return w.apply(ctx, job)
+}
+
+func (w Worker) apply(ctx context.Context, job *Job) error {
 	if err := w.Files.ApplyCollection(ctx, *job); err != nil {
-		if errors.Is(err, ErrApplyRejected) {
-			return fail("review_apply_rejected", err)
+		if errors.Is(err, ErrSourceChanged) {
+			return w.fail(ctx, job, "review_stale", err)
 		}
-		return fail("review_apply_failed", err)
+		if errors.Is(err, ErrApplyRejected) {
+			return w.fail(ctx, job, "review_apply_rejected", err)
+		}
+		return w.fail(ctx, job, "review_apply_failed", err)
 	}
-	return true, w.Store.Finish(ctx, *job, "", nil)
+	return w.Store.Finish(ctx, *job, "", nil)
 }
 
 type trackedProvider struct {
@@ -207,6 +348,79 @@ func (w Worker) reviewAndAudit(ctx context.Context, job Job, input Input) (Resul
 	return result, errors.Join(err, w.Store.RecordProviderPosts(audit, job, input.Stage, posts))
 }
 
+// normalize keeps what a single-request review returned, in the input's
+// order: the first result of each item, its applicable changes, cleaned
+// names, a destination only among the candidates and context points that
+// name items of the review. An item without a result keeps its text and name.
+func normalize(input Input, result Result, reviewID int64) Result {
+	left := Left{}
+	folder, cleaned := cleanName(result.Folder)
+	if cleaned {
+		left.add("folder_cleaned", 1)
+	}
+	result.Folder = folder
+	if result.DestinationID != nil && !(&member{input: input}).allows(*result.DestinationID) {
+		left.add("destination_not_a_candidate", 1)
+		result.DestinationID = nil
+	}
+	known := make(map[int64]bool, len(input.Items))
+	for _, item := range input.Items {
+		known[item.ID] = true
+	}
+	if result.Context != nil {
+		for _, points := range []*[]ContextPoint{&result.Context.Observations, &result.Context.Hypotheses} {
+			kept := (*points)[:0]
+			for _, point := range *points {
+				ids := point.ItemIDs[:0]
+				for _, id := range point.ItemIDs {
+					if known[id] {
+						ids = append(ids, id)
+					}
+				}
+				if strings.TrimSpace(point.Description) == "" || len(ids) == 0 {
+					left.add("context_point_without_evidence", 1)
+					continue
+				}
+				point.ItemIDs = ids
+				kept = append(kept, point)
+			}
+			*points = kept
+		}
+	}
+	edits := editsByID(result.Items)
+	items := make([]Edit, 0, len(input.Items))
+	for _, item := range input.Items {
+		edit, ok := edits[item.ID]
+		if !ok {
+			left.add("item_not_returned", 1)
+		}
+		title, cleaned := cleanName(edit.Title)
+		if cleaned {
+			left.add("title_cleaned", 1)
+		}
+		corrected := correct(item, edit.Changes, left)
+		corrected.Title = title
+		if ok {
+			corrected.Model = result.Model
+		}
+		items = append(items, corrected)
+	}
+	result.Items = items
+	if len(left) > 0 {
+		args := []any{"collection_review_id", reviewID}
+		for reason, count := range left {
+			args = append(args, reason, count)
+		}
+		slog.Info("collection review values left out", args...)
+	}
+	return result
+}
+
+// Validate checks a plan before it is saved or applied: Mitsubachi's own
+// guard that every item is there once, in order, with names a file can hold
+// and text that differs from the transcript only by its declared changes.
+// Results are normalized before this, so a provider's answer does not fail
+// here; a stored plan that does is refused.
 func Validate(input Input, result Result) error {
 	if len(input.Items) == 0 || len(input.Items) != len(result.Items) || !validName(result.Folder) {
 		return errors.New("invalid collection result")
@@ -233,13 +447,7 @@ func Validate(input Input, result Result) error {
 	}
 	if result.Context != nil {
 		for _, points := range [][]ContextPoint{result.Context.Observations, result.Context.Hypotheses} {
-			if len(points) > 20 {
-				return errors.New("too many context points")
-			}
 			for _, point := range points {
-				if strings.TrimSpace(point.Description) == "" || len(point.ItemIDs) == 0 {
-					return errors.New("context point has no evidence")
-				}
 				for _, id := range point.ItemIDs {
 					if _, ok := expected[id]; !ok {
 						return errors.New("context references an unrelated item")
@@ -250,15 +458,14 @@ func Validate(input Input, result Result) error {
 	}
 	for index, edit := range result.Items {
 		transcript, exists := expected[edit.ID]
-		if !exists || edit.ID != input.Items[index].ID || !validName(edit.Title) || len(edit.Changes) > 50 {
+		if !exists || edit.ID != input.Items[index].ID || !validName(edit.Title) {
 			return errors.New("invalid collection edit")
 		}
 		if edit.Text == nil {
 			if len(edit.Changes) != 0 {
 				return errors.New("missing text for a collection correction")
 			}
-		} else if strings.TrimSpace(*edit.Text) == "" || utf8.RuneCountInString(*edit.Text) > 18_000 ||
-			!matchesTextEdits(transcript, *edit.Text, edit.Changes) {
+		} else if !matchesTextEdits(transcript, *edit.Text, edit.Changes) {
 			return errors.New("collection text contains an undeclared correction")
 		}
 		delete(expected, edit.ID)
@@ -270,8 +477,7 @@ func Validate(input Input, result Result) error {
 // later occurrences of the same phrase that the review decided to leave alone.
 func matchesTextEdits(original, revised string, changes []Change) bool {
 	for _, change := range changes {
-		if change.Before == "" || change.After == "" || change.Before == change.After ||
-			strings.TrimSpace(change.Reason) == "" || utf8.RuneCountInString(change.Reason) > 300 {
+		if change.Before == "" || change.Before == change.After {
 			return false
 		}
 		prefix := 0
@@ -300,7 +506,7 @@ func validName(name *string) bool {
 		return true
 	}
 	return *name == strings.TrimSpace(*name) && *name != "." && *name != ".." &&
-		len(*name) > 0 && len(*name) <= 180 &&
+		len(*name) > 0 && len(*name) <= maxNameBytes &&
 		strings.IndexFunc(*name, func(value rune) bool {
 			return unicode.IsControl(value) || unicode.Is(unicode.Cf, value) || strings.ContainsRune(`<>:"/\|?*`, value)
 		}) < 0

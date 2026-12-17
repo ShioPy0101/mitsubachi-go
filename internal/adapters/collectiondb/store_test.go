@@ -52,7 +52,7 @@ func TestCollectionQueue(t *testing.T) {
 	}
 	execute(`
 		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint,
-			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb);
+			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb, submission_id uuid);
 		CREATE TABLE organization_memberships(id bigint PRIMARY KEY, user_id bigint);
 		CREATE TABLE ai_audit_events(organization_id bigint, actor_user_id bigint, audio_job_id bigint,
 			event text, operation text, details jsonb, created_at timestamptz);
@@ -70,7 +70,9 @@ func TestCollectionQueue(t *testing.T) {
 	execute(`
 		ALTER TABLE ai_audio_analyses ADD COLUMN id bigint GENERATED ALWAYS AS (ai_audio_segment_id) STORED,
 			ADD COLUMN error_code text, ADD COLUMN updated_at timestamptz DEFAULT now(),
-			ADD COLUMN lease_expires_at timestamptz;
+			ADD COLUMN lease_expires_at timestamptz, ADD COLUMN available_at timestamptz;
+		CREATE TABLE ai_audio_transcription_batches(ai_audio_job_id bigint, state text, available_at timestamptz,
+			lease_expires_at timestamptz, updated_at timestamptz DEFAULT now());
 		CREATE TABLE ai_audio_analysis_usages(ai_audio_analysis_id bigint, operation text, state text, updated_at timestamptz DEFAULT now());
 	`)
 
@@ -93,7 +95,7 @@ func TestCollectionQueue(t *testing.T) {
 		SELECT enqueue_ai_audio_collection_review(1), enqueue_ai_audio_collection_review(2), enqueue_ai_audio_collection_review(3);
 		SELECT enqueue_ai_audio_collection_review(1);
 	`)
-	job, err := store.Claim(ctx)
+	job, err := claim(ctx, store)
 	if err != nil || job == nil || job.ID != 2 {
 		t.Fatalf("claim before all segments finished: %+v %v", job, err)
 	}
@@ -117,7 +119,7 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("provider failure audit missing: %s %s %v", source, code, err)
 	}
 	execute(`SELECT retry_ai_audio_collection_review(2)`)
-	retry, err := store.Claim(ctx)
+	retry, err := claim(ctx, store)
 	if err != nil || retry == nil || retry.ID != 2 || retry.Token == job.Token || len(retry.Plan) == 0 {
 		t.Fatalf("stored plan was not reclaimed: %+v %v", retry, err)
 	}
@@ -131,12 +133,12 @@ func TestCollectionQueue(t *testing.T) {
 	execute(`UPDATE ai_audio_analyses
 		SET summary_state='succeeded', summary='{"correction_status":"not_applied"}'
 		WHERE ai_audio_segment_id=12`)
-	job, err = store.Claim(ctx)
+	job, err = claim(ctx, store)
 	if err != nil || job == nil || job.ID != 1 {
 		t.Fatalf("collection not ready after summarizing its last segment with the original text: %s %v", fmt.Sprint(job), err)
 	}
 	execute(`UPDATE ai_audio_collection_reviews SET lease_expires_at=now()-interval '1 second' WHERE audio_job_id=1`)
-	if _, err := store.Claim(ctx); err != nil {
+	if _, err := claim(ctx, store); err != nil {
 		t.Fatal(err)
 	}
 	var count int
@@ -153,7 +155,7 @@ func TestCollectionQueue(t *testing.T) {
 	}
 	execute(`SELECT retry_ai_audio_collection_review(1)`)
 	for range 4 {
-		job, err := store.Claim(ctx)
+		job, err := claim(ctx, store)
 		if err != nil || job == nil || job.ID != 1 || len(job.Plan) != 0 {
 			t.Fatalf("could not claim collection after its quota recovered: %+v %v", job, err)
 		}
@@ -166,7 +168,7 @@ func TestCollectionQueue(t *testing.T) {
 			FROM ai_audio_collection_reviews WHERE audio_job_id=1`, recovers).Scan(&waiting); err != nil || !waiting {
 			t.Fatalf("quota wait was not scheduled at the recovery time: %v %v", waiting, err)
 		}
-		if next, err := store.Claim(ctx); err != nil || next != nil {
+		if next, err := claim(ctx, store); err != nil || next != nil {
 			t.Fatalf("reclaimed before the quota recovered: %+v %v", next, err)
 		}
 		execute(`UPDATE ai_audio_collection_reviews SET next_attempt_at=now()-interval '1 second' WHERE audio_job_id=1`)
@@ -177,12 +179,51 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("quota waits were not audited: %d %v", waits, err)
 	}
 
+	// A person cancels a quota wait: the review stops as cancelled, is not
+	// claimed, and starts again when retried.
+	job, err = claim(ctx, store)
+	if err != nil || job == nil || job.ID != 1 {
+		t.Fatalf("could not claim collection before cancelling: %+v %v", job, err)
+	}
+	if err := store.Finish(ctx, *job, "review_provider_failed", quota); err != nil {
+		t.Fatal(err)
+	}
+	var cancelled, again bool
+	if err := pool.QueryRow(ctx, `SELECT cancel_ai_audio_collection_quota_wait(1), cancel_ai_audio_collection_quota_wait(1)`).Scan(&cancelled, &again); err != nil || !cancelled || again {
+		t.Fatalf("quota wait was not cancelled once: %v %v %v", cancelled, again, err)
+	}
+	if next, err := claim(ctx, store); err != nil || next != nil {
+		t.Fatalf("claimed a cancelled review: %+v %v", next, err)
+	}
+	execute(`SELECT retry_ai_audio_collection_review(1)`)
+
+	// A review waiting for a transcription that Rails cancelled in the same
+	// transaction is cancelled with it, not failed as a prerequisite; a review
+	// that only waits is not cancelled.
+	var plain bool
+	if err := pool.QueryRow(ctx, `SELECT cancel_ai_audio_collection_quota_wait(1)`).Scan(&plain); err != nil || plain {
+		t.Fatalf("a review waiting for no quota was cancelled: %v %v", plain, err)
+	}
+	execute(`UPDATE ai_audio_analyses SET transcription_state='failed', error_code='quota_wait_cancelled' WHERE ai_audio_segment_id=11`)
+	if err := pool.QueryRow(ctx, `SELECT cancel_ai_audio_collection_quota_wait(1)`).Scan(&plain); err != nil || !plain {
+		t.Fatalf("a review waiting for a cancelled transcription was not cancelled: %v %v", plain, err)
+	}
+	if _, err := claim(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	var cancelledCode string
+	if err := pool.QueryRow(ctx, `SELECT error_code FROM ai_audio_collection_reviews WHERE audio_job_id=1`).Scan(&cancelledCode); err != nil || cancelledCode != "review_cancelled" {
+		t.Fatalf("upkeep turned a cancelled review into %q: %v", cancelledCode, err)
+	}
+	execute(`UPDATE ai_audio_analyses SET transcription_state='succeeded', error_code=NULL WHERE ai_audio_segment_id=11`)
+	execute(`SELECT retry_ai_audio_collection_review(1)`)
+
 	// A transient provider failure retries after 30 and 60 seconds, then fails.
 	unavailable := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
 		Source: "gemini", Code: "provider_error", GatewayStatus: 502, ProviderStatus: 503,
 	}}
 	for _, delay := range []int{30, 60, 0} {
-		job, err := store.Claim(ctx)
+		job, err := claim(ctx, store)
 		if err != nil || job == nil || job.ID != 1 {
 			t.Fatalf("could not claim collection retry: %+v %v", job, err)
 		}
@@ -194,7 +235,11 @@ func TestCollectionQueue(t *testing.T) {
 			FROM ai_audio_collection_reviews WHERE audio_job_id=1`).Scan(&waiting); err != nil || waiting != (delay > 0) {
 			t.Fatalf("unexpected retry state: %v %v", waiting, err)
 		}
-		if next, err := store.Claim(ctx); err != nil || next != nil {
+		var cancelled bool
+		if err := pool.QueryRow(ctx, `SELECT cancel_ai_audio_collection_quota_wait(1)`).Scan(&cancelled); err != nil || cancelled {
+			t.Fatalf("a retry wait was cancelled as a quota wait: %v %v", cancelled, err)
+		}
+		if next, err := claim(ctx, store); err != nil || next != nil {
 			t.Fatalf("reclaimed without waiting: %+v %v", next, err)
 		}
 		if delay > 0 {
@@ -216,7 +261,7 @@ func TestCollectionQueue(t *testing.T) {
 		fmt.Errorf("%w: connection refused", collectionreview.ErrSourceUnavailable),
 		errors.New("audio job API: HTTP 404"),
 	} {
-		job, err := store.Claim(ctx)
+		job, err := claim(ctx, store)
 		if err != nil || job == nil || job.ID != 1 {
 			t.Fatalf("could not claim collection: %+v %v", job, err)
 		}
@@ -234,7 +279,7 @@ func TestCollectionQueue(t *testing.T) {
 
 	// A disabled quota never recovers by waiting.
 	execute(`SELECT retry_ai_audio_collection_review(1)`)
-	job, err = store.Claim(ctx)
+	job, err = claim(ctx, store)
 	if err != nil || job == nil {
 		t.Fatalf("could not claim collection: %+v %v", job, err)
 	}
@@ -254,23 +299,26 @@ func TestCollectionQueue(t *testing.T) {
 		UPDATE ai_audio_analyses SET summary_state='queued' WHERE ai_audio_segment_id IN (11,12);
 		SELECT retry_ai_audio_collection_review(1);
 	`)
-	job, err = store.Claim(ctx)
+	job, err = claim(ctx, store)
 	if err != nil || job == nil || !job.TwoStage {
 		t.Fatalf("queued group summaries did not become eligible: %+v %v", job, err)
 	}
 	progress := collectionreview.Progress{Syntax: []collectionreview.Edit{{ID: 11}, {ID: 12}}}
-	if err := store.SaveProgress(ctx, *job, collectionreview.Input{Snapshot: "test"}, progress, "syntax", "", 2); err != nil {
+	record := collectionreview.StageRecord{Stage: "syntax", RequestID: "", Saved: 2, Documents: 3, Primary: true,
+		Usage: &collectionreview.Usage{InputTokens: 120, OutputTokens: 40}}
+	if err := store.SaveProgress(ctx, *job, collectionreview.Input{Snapshot: "test"}, progress, record); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Finish(ctx, *job, "review_provider_failed", nil); err != nil {
 		t.Fatal(err)
 	}
 	execute(`SELECT retry_ai_audio_collection_review(1); UPDATE ai_audio_analyses SET summary_state='queued' WHERE ai_audio_segment_id IN (11,12)`)
-	job, err = store.Claim(ctx)
+	job, err = claim(ctx, store)
 	if err != nil || job == nil || !job.TwoStage || len(job.Progress) == 0 || len(job.Plan) != 0 {
 		t.Fatalf("syntax progress not available after retry: %+v %v", job, err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='stage_saved' AND details->>'stage'='syntax'`).Scan(&count); err != nil || count != 1 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='stage_saved' AND details->>'stage'='syntax'
+		AND details->>'aggregate_size'='3' AND details->>'request_count'='1' AND details->>'input_tokens'='120' AND details->>'output_tokens'='40'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("saved stage audit missing: %d %v", count, err)
 	}
 
@@ -290,7 +338,7 @@ func TestCollectionQueue(t *testing.T) {
 		INSERT INTO ai_audio_analysis_usages(ai_audio_analysis_id,operation,state) VALUES (41,'summary','reserved');
 		SELECT enqueue_ai_audio_collection_review(4);
 	`)
-	if _, err := store.Claim(ctx); err != nil {
+	if _, err := claim(ctx, store); err != nil {
 		t.Fatal(err)
 	}
 	assertSettled := func(jobID int, expected string) {
@@ -309,6 +357,47 @@ func TestCollectionQueue(t *testing.T) {
 		}
 	}
 	assertSettled(4, "released")
+	var prerequisite string
+	if err := pool.QueryRow(ctx, `SELECT error_code FROM ai_audio_collection_reviews WHERE audio_job_id=4`).Scan(&prerequisite); err != nil ||
+		prerequisite != "review_prerequisite_failed" {
+		t.Fatalf("a failed transcription is a prerequisite failure: %s %v", prerequisite, err)
+	}
+
+	// Work that stopped moving without a reason to wait is stalled: neither a
+	// provider failure, a prerequisite failure nor a stale result. A job whose
+	// batch waits for a quota is waiting, however long.
+	execute(`
+		INSERT INTO ai_audio_jobs VALUES (5,'completed',5,7,17,39,'{"collection_pipeline":"two_stage"}'),
+			(6,'completed',6,7,17,39,'{"collection_pipeline":"two_stage"}');
+		INSERT INTO ai_audio_segments VALUES (51,5),(61,6);
+		INSERT INTO ai_audio_analyses(ai_audio_segment_id,transcription_state,transcription,summary_state,updated_at)
+			VALUES (51,'queued',NULL,'idle',now() - interval '1 hour'),(61,'queued',NULL,'idle',now() - interval '1 hour');
+		INSERT INTO ai_audio_transcription_batches VALUES
+			(5,'queued',now() - interval '1 hour',NULL,now() - interval '1 hour'),
+			(6,'quota_waiting',now() + interval '5 hours',NULL,now() - interval '3 hours');
+		SELECT enqueue_ai_audio_collection_review(5);
+		SELECT enqueue_ai_audio_collection_review(6);
+		UPDATE ai_audio_collection_reviews SET updated_at=now() - interval '1 hour' WHERE audio_job_id IN (5,6);
+	`)
+	if _, err := claim(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	codes := map[int]string{}
+	rows, err := pool.Query(ctx, `SELECT audio_job_id, state || ':' || coalesce(error_code,'') FROM ai_audio_collection_reviews WHERE audio_job_id IN (5,6)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id int
+		var code string
+		if err := rows.Scan(&id, &code); err != nil {
+			t.Fatal(err)
+		}
+		codes[id] = code
+	}
+	if codes[5] != "failed:review_stalled" || codes[6] != "waiting:" {
+		t.Fatalf("stalled and waiting reviews were not told apart: %v", codes)
+	}
 
 	execute(`INSERT INTO ai_audio_analysis_usages(ai_audio_analysis_id,operation,state) VALUES (11,'summary','reserved')`)
 	job.MayHaveInferred = true
@@ -367,4 +456,126 @@ func TestPoolConfigUsesUTCSessionsLikeRails(t *testing.T) {
 	if skew != 0 {
 		t.Fatalf("now() differs from UTC by %v seconds", skew)
 	}
+}
+
+func TestLeaseReviewsTakesReadyReviewsOfEveryUploadUpToEachOwnersShare(t *testing.T) {
+	if *testDatabase == "" {
+		t.Skip("collection-test-db is not configured")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	admin, err := pgx.Connect(ctx, *testDatabase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(context.Background())
+	testSchema := pgx.Identifier{"collection_group_" + strconv.FormatInt(time.Now().UnixNano(), 10)}.Sanitize()
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+testSchema); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Exec(context.Background(), "DROP SCHEMA "+testSchema+" CASCADE")
+	config, err := PoolConfig(*testDatabase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.ConnConfig.RuntimeParams["search_path"] = testSchema
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	store := Store{Pool: pool}
+	execute := func(statement string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, statement, pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execute(`
+		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint,
+			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb, submission_id uuid);
+		CREATE TABLE organization_memberships(id bigint PRIMARY KEY, user_id bigint);
+		CREATE TABLE ai_audit_events(organization_id bigint, actor_user_id bigint, audio_job_id bigint,
+			event text, operation text, details jsonb, created_at timestamptz);
+		CREATE TABLE ai_audio_segments(id bigint PRIMARY KEY, ai_audio_job_id bigint);
+		CREATE TABLE ai_audio_analyses(ai_audio_segment_id bigint PRIMARY KEY,
+			transcription_state text, transcription text, summary_state text, summary jsonb,
+			id bigint GENERATED ALWAYS AS (ai_audio_segment_id) STORED, error_code text,
+			updated_at timestamptz DEFAULT now(), lease_expires_at timestamptz, available_at timestamptz);
+		CREATE TABLE ai_audio_transcription_batches(ai_audio_job_id bigint, state text, available_at timestamptz,
+			lease_expires_at timestamptz, updated_at timestamptz DEFAULT now());
+		CREATE TABLE ai_audio_analysis_usages(ai_audio_analysis_id bigint, operation text, state text, updated_at timestamptz DEFAULT now());
+		INSERT INTO ai_audio_jobs VALUES
+			(1,'completed',1,7,17,31,'{"collection_pipeline":"two_stage"}','00000000-0000-0000-0000-000000000001'),
+			(2,'completed',2,7,17,32,'{"collection_pipeline":"two_stage"}','00000000-0000-0000-0000-000000000002'),
+			(3,'completed',3,7,18,33,'{"collection_pipeline":"two_stage"}',NULL),
+			(4,'completed',4,8,17,34,'{"collection_pipeline":"two_stage"}',NULL),
+			(5,'completed',5,7,17,35,'{"collection_pipeline":"two_stage"}',NULL);
+		INSERT INTO ai_audio_segments VALUES (1,1),(2,2),(3,3),(4,4),(5,5);
+		INSERT INTO ai_audio_analyses VALUES
+			(1,'succeeded','一','queued',NULL),(2,'succeeded','二','queued',NULL),(3,'succeeded','三','queued',NULL),
+			(4,'succeeded','四','queued',NULL),(5,'running',NULL,'idle',NULL);
+	`)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	execute(`SELECT enqueue_ai_audio_collection_review(id) FROM ai_audio_jobs`)
+	// Jobs 1 and 2 are one member's two uploads; job 3 another member, job 4
+	// another organization, job 5 not ready. One review per owner first.
+	first, err := store.LeaseReviews(ctx, 10, 1)
+	if err != nil || len(first) != 3 {
+		t.Fatalf("first lease %+v %v", first, err)
+	}
+	owners := map[int64]collectionreview.Job{}
+	for _, job := range first {
+		owners[job.ID] = job
+		if len(job.Token) != 64 || job.ReadyAt.IsZero() {
+			t.Fatalf("lease without token or readiness: %+v", job)
+		}
+	}
+	if job, ok := owners[1]; !ok || job.OrganizationID != 7 || job.MembershipID != 17 || job.SubmissionID != "00000000-0000-0000-0000-000000000001" ||
+		job.Segments != 1 || job.TextBytes != len("一") {
+		t.Fatalf("owner of review 1: %+v", owners)
+	}
+	if _, ok := owners[3]; !ok {
+		t.Fatalf("review 3 missing: %+v", owners)
+	}
+	if _, ok := owners[4]; !ok {
+		t.Fatalf("review 4 missing: %+v", owners)
+	}
+	// The member's second upload follows; a leased review is not leased twice.
+	second, err := store.LeaseReviews(ctx, 10, 5)
+	if err != nil || len(second) != 1 || second[0].ID != 2 || second[0].SubmissionID != "00000000-0000-0000-0000-000000000002" {
+		t.Fatalf("second lease %+v %v", second, err)
+	}
+	if err := store.ReleaseReviews(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := store.LeaseReviews(ctx, 10, 5); err != nil || len(again) != 1 || again[0].ID != 2 {
+		t.Fatalf("a released review must be leased again: %+v %v", again, err)
+	}
+	if err := store.RecordDispatch(ctx, []collectionreview.Job{owners[1], owners[3]},
+		collectionreview.Decision{ID: "d1", Reason: "window", Waited: 5 * time.Second, Segments: 2, Bytes: 246}); err != nil {
+		t.Fatal(err)
+	}
+	var recorded int
+	var reason string
+	if err := pool.QueryRow(ctx, `SELECT count(*), min(details->>'reason') FROM ai_audit_events
+		WHERE event='dispatched' AND details->>'decision_id'='d1' AND (details->>'waited_ms')::int=5000`).Scan(&recorded, &reason); err != nil ||
+		recorded != 2 || reason != "window" {
+		t.Fatalf("dispatch not recorded per review: %d %s %v", recorded, reason, err)
+	}
+	lost, err := store.RenewLeases(ctx, []collectionreview.Job{owners[1], {ID: 3, Token: "stale"}})
+	if err != nil || len(lost) != 1 || lost[0] != 3 {
+		t.Fatalf("renewal must report the lost lease only: %v %v", lost, err)
+	}
+}
+
+// claim leases the next ready review, as the pool does one at a time.
+func claim(ctx context.Context, store Store) (*collectionreview.Job, error) {
+	jobs, err := store.LeaseReviews(ctx, 1, 1)
+	if err != nil || len(jobs) == 0 {
+		return nil, err
+	}
+	return &jobs[0], nil
 }

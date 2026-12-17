@@ -106,6 +106,23 @@ func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.In
 	if !requestIDPattern.MatchString(result.RequestID) {
 		result.RequestID = ""
 	}
+	result.Model = audioanalysis.CleanModel(result.Model)
+	return result, err
+}
+
+// ReviewDocuments sends one stage of several recordings of one member as
+// independent documents in one request.
+func (c *Client) ReviewDocuments(ctx context.Context, stage string, documents []collectionreview.Document) (collectionreview.DocumentsResult, error) {
+	var result collectionreview.DocumentsResult
+	body, err := json.Marshal(map[string]any{"stage": stage, "documents": documents})
+	if err != nil {
+		return result, err
+	}
+	err = c.request(ctx, collectionPath, "application/json", body, &result)
+	if !requestIDPattern.MatchString(result.RequestID) {
+		result.RequestID = ""
+	}
+	result.Model = audioanalysis.CleanModel(result.Model)
 	return result, err
 }
 
@@ -133,6 +150,7 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 	if requestIDPattern.MatchString(result.RequestID) {
 		result.GatewayRequestID = result.RequestID
 	}
+	result.Transcript.Model = audioanalysis.CleanModel(result.Transcript.Model)
 	if err != nil {
 		return result.Transcript, err
 	}
@@ -142,6 +160,7 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 	if result.Words == nil || (result.NoSpeech != nil && *result.NoSpeech != (len(*result.Words) == 0)) {
 		return result.Transcript, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
 			Source: "gateway", Code: "invalid_response", GatewayStatus: http.StatusOK, RequestID: result.GatewayRequestID,
+			Class: audioanalysis.ClassInternal,
 		}}
 	}
 	result.Transcript.Words = *result.Words
@@ -208,15 +227,17 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "connection_failed"}}
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "connection_failed",
+			Class: audioanalysis.ClassNetwork}}
 	}
 	defer resp.Body.Close()
+	// Only a bound against a runaway body: a result the provider answered is
+	// not refused for its size. The batch bound covers the Gateway's 12 MB
+	// provider answer re-encoded as words.
 	limit := int64(128 << 10)
 	canHavePosts := path == collectionPath || path == "/v1/summaries"
-	if canHavePosts {
-		limit = 8 << 20
-	} else if path == batchPath {
-		limit = 4 << 20
+	if canHavePosts || path == batchPath {
+		limit = 32 << 20
 	}
 	if resp.StatusCode != http.StatusOK {
 		failure := audioanalysis.Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: resp.StatusCode}
@@ -228,6 +249,8 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 			LimitUsed         *int                         `json:"limit_used"`
 			FailureSource     string                       `json:"failure_source"`
 			FailureCode       string                       `json:"failure_code"`
+			FailureClass      string                       `json:"failure_class"`
+			Model             string                       `json:"model"`
 			ProviderStatus    int                          `json:"provider_status"`
 			ProviderRPCStatus string                       `json:"provider_rpc_status"`
 			MaximumAudioMS    int64                        `json:"maximum_audio_ms"`
@@ -248,11 +271,12 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 				(resp.StatusCode == http.StatusForbidden && wire.Error == "source_ip_forbidden") ||
 				(resp.StatusCode == http.StatusServiceUnavailable && wire.Error == "gateway_auth_unavailable"))
 		if confirmed || (!c.devkit && authStatus) {
-			failure.Code = "gateway_authentication_failed"
+			failure.Code, failure.Class = "gateway_authentication_failed", audioanalysis.ClassInternal
 			return &audioanalysis.GatewayError{Failure: failure, RejectedBeforeInference: confirmed}
 		}
 		rejected := false
 		if decoded {
+			failure.Model = audioanalysis.CleanModel(wire.Model)
 			failure.ProviderPosts = wire.ProviderPosts
 			if requestIDPattern.MatchString(wire.RequestID) {
 				failure.RequestID = wire.RequestID
@@ -289,6 +313,16 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 				failure.LimitRequested = 1
 			}
 		}
+		switch {
+		case decoded && audioanalysis.ValidGatewayClass(wire.FailureClass):
+			failure.Class = wire.FailureClass
+		case !decoded && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusGatewayTimeout):
+			// A proxy in front of the Gateway answered: the Gateway was not reached.
+			failure.Class = audioanalysis.ClassNetwork
+		default:
+			failure.Class = audioanalysis.ClassOf(failure)
+		}
 		// The recovery time of a quota: the body, then the headers.
 		retryAt, _ := time.Parse(time.RFC3339Nano, wire.RetryAt)
 		if retryAt.IsZero() {
@@ -308,7 +342,8 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 	if err := json.NewDecoder(io.LimitReader(resp.Body, limit)).Decode(result); err != nil {
 		// The Gateway answered 2xx with a body that cannot be read: sending the
 		// same request again does not repair it.
-		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response", GatewayStatus: resp.StatusCode}}
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response",
+			GatewayStatus: resp.StatusCode, Class: audioanalysis.ClassInternal}}
 	}
 	return nil
 }
