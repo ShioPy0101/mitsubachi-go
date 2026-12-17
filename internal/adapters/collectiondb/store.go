@@ -34,6 +34,9 @@ var providerQuotaStatusSchema string
 //go:embed migrations/0006_cancel_quota_wait.sql
 var cancelQuotaWaitSchema string
 
+//go:embed migrations/0007_allocation_wait.sql
+var allocationWaitSchema string
+
 type Store struct {
 	*pgxpool.Pool
 }
@@ -61,7 +64,7 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema, collectionReviewCompatibilitySchema, providerQuotaStatusSchema, cancelQuotaWaitSchema} {
+		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema, collectionReviewCompatibilitySchema, providerQuotaStatusSchema, cancelQuotaWaitSchema, allocationWaitSchema} {
 			version := index + 1
 			var applied bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
@@ -222,9 +225,12 @@ func (s Store) upkeep(ctx context.Context) error {
 	`+settleFailedReviews+auditFailedReviews); err != nil {
 		return err
 	}
+	// A summary queued after its review failed (a person retried the segment)
+	// was never sent by that review: release its reservation. Summaries that
+	// were queued when the review failed were settled with that failure.
 	if _, err := s.Exec(ctx, `
 		WITH failed AS (
-			SELECT review.audio_job_id, 'failed' AS audit_event, 'unknown' AS usage_state
+			SELECT review.audio_job_id, 'failed' AS audit_event, 'released' AS usage_state
 			FROM ai_audio_collection_reviews AS review
 			JOIN ai_audio_jobs AS job ON job.id=review.audio_job_id
 			WHERE review.state='failed' AND job.processing_options->>'collection_pipeline'='two_stage'
@@ -478,7 +484,7 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 		// the quota recovers, without counting a retry, or a transient failure
 		// after a capped exponential backoff, at most twice. Saved stages are
 		// kept, so the next attempt continues where this one stopped.
-		schedule, quotaDelay := "", 0
+		schedule, quotaDelay, allocation := "", 0, false
 		if code == "review_provider_failed" {
 			now := time.Now()
 			if retryAt, ok := audioanalysis.QuotaWait(cause, now); ok {
@@ -491,7 +497,7 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 			// The organization's allocation is used up until retryAt (Ruby
 			// answered the input with a recovery time): wait like a quota.
 			failure = audioanalysis.AllocationFailure(retryAt)
-			schedule, quotaDelay = "quota", max(1, int(math.Ceil(time.Until(retryAt).Seconds())))
+			schedule, quotaDelay, allocation = "quota", max(1, int(math.Ceil(time.Until(retryAt).Seconds()))), true
 		} else if code == "review_source_unavailable" && errors.Is(cause, collectionreview.ErrSourceUnavailable) {
 			// The application could not be reached: read the input again later.
 			schedule = "transient"
@@ -516,6 +522,7 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 				    error_code=CASE WHEN attempt.delay IS NULL THEN $3 WHEN $5='quota' THEN 'quota_waiting' ELSE 'retry_scheduled' END,
 				    lease_token=NULL, lease_expires_at=NULL, updated_at=now(),
 				    next_attempt_at=now() + make_interval(secs => attempt.delay),
+				    allocation_wait=($5='quota' AND $8::boolean),
 				    retry_count=review.retry_count + CASE WHEN attempt.delay IS NULL OR $5='quota' THEN 0 ELSE 1 END
 				FROM attempt WHERE review.audio_job_id=attempt.audio_job_id
 				RETURNING review.audio_job_id, $3::text AS error_code,
@@ -525,7 +532,7 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 				    $4::jsonb || CASE WHEN attempt.delay IS NULL THEN '{}'::jsonb ELSE
 				        jsonb_build_object('retry_attempt', review.retry_count, 'retry_delay_seconds', attempt.delay) END AS metadata
 			)
-		`+settleFailedReviews+auditFailedReviews, job.ID, job.Token, code, metadata, schedule, quotaDelay, job.MayHaveInferred)
+		`+settleFailedReviews+auditFailedReviews, job.ID, job.Token, code, metadata, schedule, quotaDelay, job.MayHaveInferred, allocation)
 		if err != nil || changed.RowsAffected() == 1 {
 			return err
 		}
