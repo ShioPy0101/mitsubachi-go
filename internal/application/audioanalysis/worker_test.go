@@ -3,7 +3,12 @@ package audioanalysis
 import (
 	"context"
 	"errors"
+	"os"
+	"slices"
 	"testing"
+	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 type summaryQueue struct {
@@ -64,5 +69,49 @@ func TestSummaryRequiresPermissionBeforeCallingTheGateway(t *testing.T) {
 	claimed, err = worker.RunOne(t.Context())
 	if !claimed || err != nil || gateway.calls != 1 || !queue.completed {
 		t.Fatalf("authorized request: claimed=%v, err=%v, calls=%d", claimed, err, gateway.calls)
+	}
+}
+
+// rangeMedia is a two-minute WAV source; it records the ranges it encoded.
+type rangeMedia struct{ encoded *[]audio.Interval }
+
+func (rangeMedia) Probe(context.Context, string) (audio.Metadata, error) {
+	return audio.Metadata{Codec: "pcm_s16le", Duration: 2 * time.Minute}, nil
+}
+func (rangeMedia) CopyMP3(context.Context, string, string, audio.Interval) error {
+	return errors.New("a range of a source is encoded, not copied")
+}
+func (m rangeMedia) EncodeMP3(_ context.Context, _, destination string, interval audio.Interval, _ int) error {
+	*m.encoded = append(*m.encoded, interval)
+	return os.WriteFile(destination, []byte("mp3"), 0o600)
+}
+
+type chunkGateway struct{ fakeSummaryGateway }
+
+func (*chunkGateway) Transcribe(context.Context, []byte) (Transcript, error) {
+	return Transcript{Transcription: "次は新得", Model: "whisper", Segments: []SpeechSegment{{Start: 1, End: 2, Text: "次は新得"}}}, nil
+}
+
+func TestTranscriptionReadsOnlyTheRangeOfASourceKeptAsItIs(t *testing.T) {
+	var encoded []audio.Interval
+	worker := Worker{Media: rangeMedia{encoded: &encoded}, Gateway: &chunkGateway{}, Queue: &summaryQueue{authorized: true}}
+	job := Job{ID: 1, Operation: "transcription", SourcePath: "/source.wav", SourceStartMS: 30_000, DurationMS: 70_000}
+	dispatched := false
+	result, err := worker.transcribe(t.Context(), job, &dispatched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []audio.Interval{{Start: 30 * time.Second, End: 85 * time.Second}, {Start: 85 * time.Second, End: 100 * time.Second}}
+	if !slices.Equal(encoded, want) {
+		t.Fatalf("encoded %v, want %v", encoded, want)
+	}
+	// Timestamps are on the segment's own timeline.
+	if result.RequestCount != 2 || result.Segments[1].Start != 56 {
+		t.Fatalf("result %+v", result)
+	}
+
+	job.SourceStartMS, job.DurationMS = 100_000, 30_000
+	if _, err := worker.transcribe(t.Context(), job, &dispatched); err == nil {
+		t.Fatal("a range past the end of the source was read")
 	}
 }

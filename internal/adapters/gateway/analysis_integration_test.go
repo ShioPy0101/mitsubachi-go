@@ -119,3 +119,7 @@ func (m mockChunks) Probe(context.Context, string) (audio.Metadata, error) {
 func (m mockChunks) CopyMP3(_ context.Context, _, destination string, _ audio.Interval) error {
 	return os.WriteFile(destination, []byte("chunk"), 0600)
 }
+
+func (m mockChunks) EncodeMP3(_ context.Context, _, destination string, _ audio.Interval, _ int) error {
+	return os.WriteFile(destination, []byte("chunk"), 0600)
+}
