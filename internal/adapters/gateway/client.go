@@ -36,6 +36,9 @@ type Client struct {
 	devkit bool
 	token  string
 	http   *http.Client
+	// captureDir, when set (DevKit only), keeps the audio sent for
+	// transcription; see CaptureAudio.
+	captureDir string
 }
 
 func New(rawOrigin, productionToken, devkitToken string) (*Client, error) {
@@ -69,6 +72,7 @@ func (c *Client) Transcribe(ctx context.Context, data []byte) (audioanalysis.Tra
 		ID         string `json:"request_id"`
 	}
 	err := c.request(ctx, "/v1/transcriptions", "audio/mpeg", data, &wire)
+	c.capture("whisper", data, nil, wire.ID, err)
 	wire.AudioMS = wire.DurationMS
 	if requestIDPattern.MatchString(wire.ID) {
 		wire.RequestID = wire.ID
@@ -159,6 +163,7 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 		headers = http.Header{"X-Devkit-Batch-Marks": []string{strings.Join(positions, ",")}}
 	}
 	err := c.requestWithHeaders(ctx, batchPath, "audio/mpeg", data, headers, &result)
+	c.capture("batch", data, parts, result.RequestID, err)
 	if requestIDPattern.MatchString(result.RequestID) {
 		result.GatewayRequestID = result.RequestID
 	}

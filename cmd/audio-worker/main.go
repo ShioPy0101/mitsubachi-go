@@ -55,6 +55,13 @@ func main() {
 	var inferenceGateway *gateway.Client
 	if origin := os.Getenv("MITSUBACHI_AI_GATEWAY_URL"); origin != "" {
 		client, err := gateway.New(origin, os.Getenv("MITSUBACHI_AI_GATEWAY_TOKEN"), os.Getenv("DEVKIT_GATEWAY_TOKEN"))
+		// DevKit only: keep the audio sent for transcription to listen to it.
+		if dir := os.Getenv("MITSUBACHI_AI_CAPTURE_AUDIO_DIR"); err == nil && dir != "" {
+			if captureErr := client.CaptureAudio(dir); captureErr != nil {
+				log.Fatalf("MITSUBACHI_AI_CAPTURE_AUDIO_DIR: %v", captureErr)
+			}
+			log.Printf("keeping the audio sent for transcription in %s", dir)
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
