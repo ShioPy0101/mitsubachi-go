@@ -109,7 +109,9 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 	}
 	parts, owners := combine(jobs)
 	duration := groupDuration(jobs)
+	rendering := time.Now()
 	audio, activity, err := w.Media.RenderTranscriptionBatch(work, parts)
+	renderMS := time.Since(rendering).Milliseconds()
 	if err != nil {
 		if ctx.Err() != nil || work.Err() != nil || len(jobs) == 1 {
 			retryable := ctx.Err() != nil || work.Err() != nil
@@ -124,11 +126,23 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 		return "split:prepare_failed"
 	}
 	var transcript Transcript
+	sending := false
 	for _, part := range activity {
 		if part.Audible {
+			sending = true
+			transcribing := time.Now()
 			transcript, err = w.Gateway.TranscribeBatch(work, audio, parts, activity)
+			transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
 			break
 		}
+	}
+	// The request's timing and size, on every batch it carried.
+	measured := func(job Job) Metrics {
+		metrics := Metrics{RenderMS: renderMS, TranscribeMS: transcript.TranscribeMS}
+		if sending {
+			metrics.sent(err, job.DurationMS, duration)
+		}
+		return metrics
 	}
 	if err != nil {
 		if splitOnRejection(err) && len(jobs) > 1 {
@@ -137,12 +151,19 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 			}
 			return "split:above_quota"
 		}
-		return failAll(func(job Job) Failure { return gatewayFailure(err, job.Attempt) }, err)
+		return failAll(func(job Job) Failure {
+			fail := gatewayFailure(err, job.Attempt)
+			m := measured(job)
+			fail.RenderMS, fail.TranscribeMS, fail.SentAudioMS, fail.RequestAudioMS = m.RenderMS, m.TranscribeMS, m.SentAudioMS, m.RequestAudioMS
+			return fail
+		}, err)
 	}
 	results, ambiguous, err := distribute(parts, activity, transcript.Words, duration)
 	if err != nil {
-		return failAll(func(Job) Failure {
-			return Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: transcript.Metrics}
+		return failAll(func(job Job) Failure {
+			metrics := measured(job)
+			metrics.GatewayRequestID, metrics.Model = transcript.GatewayRequestID, transcript.Model
+			return Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: metrics}
 		}, err)
 	}
 	byJob := make([][]PartResult, len(jobs))
@@ -153,7 +174,8 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 	}
 	outcome := "completed"
 	for i, job := range jobs {
-		metrics := Metrics{GatewayRequestID: transcript.GatewayRequestID, Model: transcript.Model}
+		metrics := measured(job)
+		metrics.GatewayRequestID, metrics.Model = transcript.GatewayRequestID, transcript.Model
 		if len(jobs) > 1 {
 			metrics.DispatchID, metrics.DispatchSize = dispatch.ID, len(jobs)
 		}

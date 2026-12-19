@@ -68,6 +68,27 @@ type Metrics struct {
 	OutputTokens         *int   `json:"output_tokens,omitempty"`
 	RequestCount         int    `json:"request_count"`
 	ElapsedMS            int64  `json:"elapsed_ms"`
+	// RenderMS is the time spent making the request's audio, TranscribeMS
+	// the Gateway call. A request shared by several batches reports both on
+	// each of them.
+	RenderMS     int64 `json:"render_ms,omitempty"`
+	TranscribeMS int64 `json:"transcribe_ms,omitempty"`
+	// SentAudioMS is this batch's audio in a request that reached (or may
+	// have reached) the provider: its own timeline, gaps included.
+	// RequestAudioMS is the whole request, other batches and the padding
+	// between them included. Both are 0 when nothing was sent.
+	SentAudioMS    int64 `json:"sent_audio_ms,omitempty"`
+	RequestAudioMS int64 `json:"request_audio_ms,omitempty"`
+}
+
+// sent records that a request carrying own of this batch's audio, request
+// in all, was sent. A refusal by the Gateway never reached the provider.
+func (m *Metrics) sent(err error, own, request int64) {
+	var rejection *audioanalysis.GatewayError
+	if err != nil && errors.As(err, &rejection) && rejection.Failure.Source != "gemini" {
+		return
+	}
+	m.SentAudioMS, m.RequestAudioMS = own, request
 }
 
 type Transcript struct {
@@ -282,11 +303,13 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 			return Result{}, gatewayFailure(err, job.Attempt), err
 		}
 	}
+	rendering := time.Now()
 	audio, activity, err := w.Media.RenderTranscriptionBatch(ctx, job.Parts)
+	renderMS := time.Since(rendering).Milliseconds()
 	if err != nil {
 		// Decoding the same stored sources fails the same way again. Only an
 		// interrupted worker (shutdown or timeout) is worth another attempt.
-		return Result{}, Failure{Reason: "prepare_failed", Class: audioanalysis.ClassInternal, Retryable: ctx.Err() != nil, RetryAt: backoff(job.Attempt)}, err
+		return Result{}, Failure{Reason: "prepare_failed", Class: audioanalysis.ClassInternal, Retryable: ctx.Err() != nil, RetryAt: backoff(job.Attempt), Metrics: Metrics{RenderMS: renderMS}}, err
 	}
 	answers, err := w.Queue.PermitBatches(ctx, []Job{job})
 	if err == nil && (len(answers) != 1 || answers[0].ID != job.ID) {
@@ -307,11 +330,18 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 		hasAudio = hasAudio || part.Audible
 	}
 	if hasAudio {
+		transcribing := time.Now()
 		transcript, err = w.Gateway.TranscribeBatch(ctx, audio, job.Parts, activity)
+		transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
+		transcript.sent(err, job.DurationMS, job.DurationMS)
 		if err != nil {
-			return Result{}, gatewayFailure(err, job.Attempt), err
+			fail := gatewayFailure(err, job.Attempt)
+			fail.RenderMS, fail.TranscribeMS = renderMS, transcript.TranscribeMS
+			fail.SentAudioMS, fail.RequestAudioMS = transcript.SentAudioMS, transcript.RequestAudioMS
+			return Result{}, fail, err
 		}
 	}
+	transcript.RenderMS = renderMS
 	parts, ambiguous, err := distribute(job.Parts, activity, transcript.Words, job.DurationMS)
 	if err != nil {
 		return Result{}, Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: transcript.Metrics}, err

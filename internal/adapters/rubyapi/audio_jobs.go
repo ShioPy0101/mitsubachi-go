@@ -73,15 +73,16 @@ func (c *Client) Fail(ctx context.Context, job audiojobs.Job) error {
 }
 
 func (c *Client) Append(ctx context.Context, job audiojobs.Job, offset int, segments []audiosplit.Segment) error {
-	return c.postSegments(ctx, fmt.Sprintf("%s%d/segments", audioJobs, job.ID), job, &offset, segments)
+	return c.postSegments(ctx, fmt.Sprintf("%s%d/segments", audioJobs, job.ID), job, &offset, segments, false)
 }
 
 func (c *Client) Complete(ctx context.Context, job audiojobs.Job, offset *int, segments []audiosplit.Segment) error {
-	return c.postSegments(ctx, fmt.Sprintf("%s%d/complete", audioJobs, job.ID), job, offset, segments)
+	return c.postSegments(ctx, fmt.Sprintf("%s%d/complete", audioJobs, job.ID), job, offset, segments, true)
 }
 
 // postSegments streams the staged files without reading them into memory.
-func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job, offset *int, segments []audiosplit.Segment) error {
+// The split's metrics go with the completion only.
+func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job, offset *int, segments []audiosplit.Segment, complete bool) error {
 	var buffer bytes.Buffer
 	form := multipart.NewWriter(&buffer)
 	ranges := make([][2]int64, len(segments))
@@ -109,6 +110,15 @@ func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job
 	}
 	if err := form.WriteField("intervals", string(raw)); err != nil {
 		return err
+	}
+	if job.Metrics != nil && complete {
+		metrics, err := json.Marshal(job.Metrics)
+		if err != nil {
+			return err
+		}
+		if err := form.WriteField("metrics", string(metrics)); err != nil {
+			return err
+		}
 	}
 	if err := form.WriteField("recognition", string(recognitionRaw)); err != nil {
 		return err

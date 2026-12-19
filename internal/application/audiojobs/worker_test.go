@@ -41,6 +41,7 @@ type sent struct {
 }
 
 type recordingQueue struct {
+	metrics    *SplitMetrics
 	segments   []audiosplit.Segment
 	sent       []sent
 	generating int
@@ -67,7 +68,8 @@ func (q *recordingQueue) Append(_ context.Context, _ Job, offset int, segments [
 	q.record("append", &offset, segments)
 	return nil
 }
-func (q *recordingQueue) Complete(_ context.Context, _ Job, offset *int, segments []audiosplit.Segment) error {
+func (q *recordingQueue) Complete(_ context.Context, job Job, offset *int, segments []audiosplit.Segment) error {
+	q.metrics = job.Metrics
 	q.record("complete", offset, segments)
 	return nil
 }
@@ -241,4 +243,15 @@ type noEncoding struct{ speechMedia }
 
 func (noEncoding) EncodeMP3(context.Context, string, string, audio.Interval, int) error {
 	return errors.New("a source kept as it is must not be encoded")
+}
+
+func TestCompletionCarriesTheSourceLengthAndTheDetection(t *testing.T) {
+	queue := &recordingQueue{}
+	worker := newWorker(t, queue, 3)
+	if err := worker.process(t.Context(), Job{SourcePath: "/source.wav", SplitOptions: options(), Published: &Published{}}); err != nil {
+		t.Fatal(err)
+	}
+	if queue.metrics == nil || queue.metrics.SourceDurationMS <= 0 || queue.metrics.Detection != "silence" {
+		t.Fatalf("metrics %+v", queue.metrics)
+	}
 }
