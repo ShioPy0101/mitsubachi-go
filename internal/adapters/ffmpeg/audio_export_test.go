@@ -3,6 +3,7 @@ package ffmpeg
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -66,5 +67,86 @@ func TestExportDisjointSourceRanges(t *testing.T) {
 				t.Fatalf("decoded duration %dms", ms)
 			}
 		})
+	}
+}
+
+func TestExportStopsOnCancellationAndDecodeFailure(t *testing.T) {
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	media := MediaTools{FFmpeg: ff}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "missing.wav")
+	meta := audio.Metadata{SampleRate: 48000, Channels: 2, Duration: time.Second}
+	ranges := []audio.Interval{{End: time.Second}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var output bytes.Buffer
+	if err := media.Export(ctx, source, meta, ranges, &output); err == nil {
+		t.Fatal("missing source was accepted")
+	}
+	cancelled, stop := context.WithCancel(ctx)
+	stop()
+	if err := media.Export(cancelled, source, meta, ranges, &output); err == nil {
+		t.Fatal("cancelled export succeeded")
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("unexpected temporary files: %v %v", files, err)
+	}
+}
+
+func TestExportSeeksNearEndOfSixHourSource(t *testing.T) {
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	probe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe unavailable")
+	}
+	path := filepath.Join(t.TempDir(), "long.wav")
+	const rate = 8000
+	const size = 6 * 60 * 60 * rate * 2
+	header := make([]byte, 44)
+	copy(header, "RIFF")
+	binary.LittleEndian.PutUint32(header[4:], size+36)
+	copy(header[8:], "WAVEfmt ")
+	binary.LittleEndian.PutUint32(header[16:], 16)
+	binary.LittleEndian.PutUint16(header[20:], 1)
+	binary.LittleEndian.PutUint16(header[22:], 1)
+	binary.LittleEndian.PutUint32(header[24:], rate)
+	binary.LittleEndian.PutUint32(header[28:], rate*2)
+	binary.LittleEndian.PutUint16(header[32:], 2)
+	binary.LittleEndian.PutUint16(header[34:], 16)
+	copy(header[36:], "data")
+	binary.LittleEndian.PutUint32(header[40:], size)
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.Write(header); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err = file.Truncate(size + 44); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	file.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	media := MediaTools{FFmpeg: ff, FFprobe: probe}
+	meta, err := media.Probe(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err = media.Export(ctx, path, meta, []audio.Interval{{Start: 6*time.Hour - time.Second, End: 6 * time.Hour}}, &output); err != nil {
+		t.Fatal(err)
+	}
+	if output.Len() == 0 || output.Len() > 100000 {
+		t.Fatalf("unexpected output size %d", output.Len())
 	}
 }
