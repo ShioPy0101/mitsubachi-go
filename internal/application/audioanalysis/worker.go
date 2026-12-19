@@ -28,6 +28,10 @@ type Job struct {
 	DurationMS    int64           `json:"duration_ms"`
 	Transcription string          `json:"transcription"`
 	Segments      []SpeechSegment `json:"segments,omitempty"`
+	// SourceStartMS is where the segment starts in SourcePath. A segment of a
+	// job that keeps its source is a range of that source; a material file
+	// starts at 0.
+	SourceStartMS int64 `json:"source_start_ms"`
 }
 
 type SpeechSegment struct {
@@ -129,7 +133,12 @@ type Queue interface {
 type Media interface {
 	Probe(ctx context.Context, path string) (audio.Metadata, error)
 	CopyMP3(ctx context.Context, source, destination string, interval audio.Interval) error
+	EncodeMP3(ctx context.Context, source, destination string, interval audio.Interval, bitrateKbps int) error
 }
+
+// rangeBitrateKbps encodes the chunks read from a range of a source, which may
+// be in any format: about 400 KB for a chunk, well inside maxMP3Bytes.
+const rangeBitrateKbps = 64
 
 type Gateway interface {
 	Transcribe(ctx context.Context, mp3 []byte) (Transcript, error)
@@ -214,7 +223,18 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	var result Transcript
 	metadata, err := w.Media.Probe(ctx, job.SourcePath)
 	duration := time.Duration(job.DurationMS) * time.Millisecond
-	if err != nil || metadata.Codec != "mp3" || duration <= 0 || duration > 2*time.Hour ||
+	offset := time.Duration(job.SourceStartMS) * time.Millisecond
+	// A range of a source is cut and encoded chunk by chunk; a material file
+	// is the whole MP3.
+	ranged := job.SourceStartMS != 0
+	if ranged {
+		if err != nil || offset < 0 || duration <= 0 || duration > 2*time.Hour || offset+duration > metadata.Duration+500*time.Millisecond {
+			return result, errors.New("the range is outside the registered Drive source")
+		}
+		// Chunks are cut from the source timeline; the range's end is where
+		// the source would otherwise end.
+		metadata.Duration = duration
+	} else if err != nil || metadata.Codec != "mp3" || duration <= 0 || duration > 2*time.Hour ||
 		(metadata.Duration-duration).Abs() > 500*time.Millisecond {
 		return result, errors.New("MP3 duration does not match the registered Drive segment")
 	}
@@ -225,7 +245,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	var timestampBytes int
 	encodedUntil := time.Duration(0)
 	path := job.SourcePath
-	if parts > 1 {
+	if parts > 1 || ranged {
 		staging, err := os.MkdirTemp("", "mitsubachi-inference-")
 		if err != nil {
 			return result, err
@@ -235,7 +255,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	}
 	for i := time.Duration(0); i < parts; i++ {
 		start := encodedUntil
-		if parts > 1 {
+		if parts > 1 || ranged {
 			end := min((i+1)*window, metadata.Duration)
 			if i == parts-1 || metadata.Duration-end < 500*time.Millisecond {
 				end = metadata.Duration
@@ -243,7 +263,13 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 			if start >= end {
 				break
 			}
-			if err := w.Media.CopyMP3(ctx, job.SourcePath, path, audio.Interval{Start: start, End: end}); err != nil {
+			chunk := audio.Interval{Start: start, End: end}
+			if ranged {
+				err = w.Media.EncodeMP3(ctx, job.SourcePath, path, audio.Interval{Start: offset + start, End: offset + end}, rangeBitrateKbps)
+			} else {
+				err = w.Media.CopyMP3(ctx, job.SourcePath, path, chunk)
+			}
+			if err != nil {
 				return result, err
 			}
 			encodedUntil = end
@@ -260,7 +286,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		if err != nil {
 			return result, err
 		}
-		if parts > 1 {
+		if parts > 1 || ranged {
 			if err := os.Remove(path); err != nil {
 				return result, err
 			}

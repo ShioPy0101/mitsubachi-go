@@ -2,6 +2,7 @@ package audiojobs
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -215,4 +216,29 @@ func TestRubysRecognitionMarginsReachEverySegment(t *testing.T) {
 	if worker.settings(Job{SplitOptions: options()}).Recognition.Enabled {
 		t.Fatal("a Ruby that sends no margins has materials sent whole")
 	}
+}
+
+func TestNamingOnlySendsRangesOfTheSourceWithoutEncoding(t *testing.T) {
+	queue := &recordingQueue{}
+	worker := newWorker(t, queue, 60)
+	worker.Splitter.Media = noEncoding{speechMedia{count: 60}}
+	job := Job{SourcePath: "/source.wav", SplitOptions: options(), Published: &Published{}}
+	job.SplitOptions.NamingOnly = true
+	if err := worker.process(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	if len(queue.segments) != 60 || len(queue.sent) != 2 {
+		t.Fatalf("sent %+v", queue.sent)
+	}
+	for _, segment := range queue.segments {
+		if segment.Path != "" || len(segment.Recognition) == 0 {
+			t.Fatalf("segment %+v", segment)
+		}
+	}
+}
+
+type noEncoding struct{ speechMedia }
+
+func (noEncoding) EncodeMP3(context.Context, string, string, audio.Interval, int) error {
+	return errors.New("a source kept as it is must not be encoded")
 }
