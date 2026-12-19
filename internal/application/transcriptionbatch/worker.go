@@ -493,6 +493,34 @@ func oneSegment(parts []Part, indices []int) bool {
 	return len(indices) > 0
 }
 
+// Keep natural pauses between words in a recognition piece while retaining
+// the discontinuities between separately encoded pieces.
+func groupedSourceRanges(parts []Part, segmentID int64, ranges [][2]int64) [][2]int64 {
+	var grouped [][2]int64
+	for _, part := range parts {
+		if part.SegmentID != segmentID {
+			continue
+		}
+		var bounds [2]int64
+		for _, r := range ranges {
+			left, right := max(r[0], part.SourceStartMS), min(r[1], part.SourceStartMS+part.EndMS-part.StartMS)
+			if right <= left {
+				continue
+			}
+			if bounds[1] == 0 {
+				bounds = [2]int64{left, right}
+			} else {
+				bounds[0] = min(bounds[0], left)
+				bounds[1] = max(bounds[1], right)
+			}
+		}
+		if bounds[1] > bounds[0] {
+			grouped = append(grouped, bounds)
+		}
+	}
+	return audio.MergeSourceRanges(grouped)
+}
+
 func distribute(parts []Part, activity []Activity, words []Word, duration int64) ([]PartResult, []bool, error) {
 	if len(parts) != len(activity) {
 		return nil, nil, errors.New("missing audio activity")
@@ -602,7 +630,7 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 				}
 				result.Timestamps = append(result.Timestamps, audioanalysis.SpeechSegment{
 					Start: float64(selected[start].StartMS) / 1000, End: float64(selected[end-1].EndMS) / 1000, Text: strings.TrimSpace(timed.String()),
-					SourceRanges: audio.MergeSourceRanges(ranges), Estimated: selected[start].Estimated,
+					SourceRanges: groupedSourceRanges(parts, part.SegmentID, ranges), Estimated: selected[start].Estimated,
 				})
 				start = end
 			}

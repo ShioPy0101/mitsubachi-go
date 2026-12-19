@@ -451,3 +451,12 @@ func TestBackoffGrowsExponentiallyAndIsCapped(t *testing.T) {
 		t.Fatalf("unexpected backoff schedule")
 	}
 }
+
+func TestGroupedSourceRangesKeepPausesAndRemovedGaps(t *testing.T) {
+	parts := []Part{{SegmentID: 7, StartMS: 0, EndMS: 1000, SourceStartMS: 1000}, {SegmentID: 7, StartMS: 1250, EndMS: 2250, SourceStartMS: 9000}, {SegmentID: 8, StartMS: 2500, EndMS: 3000, SourceStartMS: 0}}
+	got := groupedSourceRanges(parts, 7, [][2]int64{{1100, 1200}, {1400, 1500}, {9100, 9500}})
+	want := [][2]int64{{1100, 1500}, {9100, 9500}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
