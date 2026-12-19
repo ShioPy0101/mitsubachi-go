@@ -59,7 +59,7 @@ func TestCompleteStreamsOnlyTheGeneratedSegments(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := []struct{ field, value string }{{"intervals", "[[100,500]]"}, {"files[]", "generated mp3"}}
+		want := []struct{ field, value string }{{"intervals", "[[100,500]]"}, {"recognition", "[[[50,200],[300,400]]]"}, {"files[]", "generated mp3"}}
 		for _, part := range want {
 			current, err := reader.NextPart()
 			if err != nil {
@@ -75,7 +75,8 @@ func TestCompleteStreamsOnlyTheGeneratedSegments(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 	})}}
-	segments := []audiosplit.Segment{{Path: path, Interval: audio.Interval{Start: 100 * time.Millisecond, End: 500 * time.Millisecond}}}
+	segments := []audiosplit.Segment{{Path: path, Interval: audio.Interval{Start: 100 * time.Millisecond, End: 500 * time.Millisecond},
+		Recognition: []audio.Interval{{Start: 50 * time.Millisecond, End: 200 * time.Millisecond}, {Start: 300 * time.Millisecond, End: 400 * time.Millisecond}}}}
 	if err := client.Complete(t.Context(), audiojobs.Job{ID: 12, Token: "lease"}, nil, segments); err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +111,7 @@ func TestAppendSendsTheOffsetBeforeThePart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []struct{ field, value string }{{"offset", "50"}, {"intervals", "[[1000,2000]]"}, {"files[]", "generated mp3"}} {
+		for _, want := range []struct{ field, value string }{{"offset", "50"}, {"intervals", "[[1000,2000]]"}, {"recognition", "[[]]"}, {"files[]", "generated mp3"}} {
 			part, err := reader.NextPart()
 			if err != nil {
 				t.Fatal(err)

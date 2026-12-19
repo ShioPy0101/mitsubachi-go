@@ -138,11 +138,23 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 	if c.devkit {
 		// Only the loopback mock uses the hints to return synthetic words at
 		// the expected locations. Real inference never consumes these hints.
+		// The ranges of one file sent back to back share one mark, so the
+		// header stays one mark per file however many ranges it is sent as.
 		var positions []string
+		var marks [][2]int64
 		for i, part := range parts {
-			if activity[i].Audible {
-				positions = append(positions, strconv.FormatInt(part.StartMS+activity[i].FirstMS, 10)+":"+strconv.FormatInt(part.StartMS+activity[i].LastMS, 10))
+			if !activity[i].Audible {
+				continue
 			}
+			mark := [2]int64{part.StartMS + activity[i].FirstMS, part.StartMS + activity[i].LastMS}
+			if n := len(marks); n > 0 && i > 0 && parts[i-1].SegmentID == part.SegmentID && parts[i-1].EndMS == part.StartMS {
+				marks[n-1][1] = mark[1]
+				continue
+			}
+			marks = append(marks, mark)
+		}
+		for _, mark := range marks {
+			positions = append(positions, strconv.FormatInt(mark[0], 10)+":"+strconv.FormatInt(mark[1], 10))
 		}
 		headers = http.Header{"X-Devkit-Batch-Marks": []string{strings.Join(positions, ",")}}
 	}

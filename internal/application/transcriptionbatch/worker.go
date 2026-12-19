@@ -422,11 +422,12 @@ func schedule(fail Failure, attempt int) Failure {
 	return fail
 }
 
-// distribute gives each word to the file (part) it was spoken in. The
-// Gateway has already corrected the provider's timing; this only places
-// words. A timed word belongs to the part it overlaps most (a zero-length one
-// to the part it falls in). An estimated word is placed only when its gap lies
-// within one part: otherwise the parts it may belong to are reported as
+// distribute gives each word to the file (part) it was spoken in. A file may
+// be sent as several parts, its ranges for recognition. The Gateway has
+// already corrected the provider's timing; this only places words. A timed
+// word belongs to the part it overlaps most (a zero-length one to the part it
+// falls in). An estimated word is placed only when its gap lies within parts
+// of one file: otherwise the parts it may belong to are reported as
 // ambiguous, and nothing of the provider's text is dropped silently.
 // neighbours are the parts on either side of a time in the padding.
 func neighbours(parts []Part, at int64) []int {
@@ -443,6 +444,16 @@ func neighbours(parts []Part, at int64) []int {
 		found = append(found, 0)
 	}
 	return found
+}
+
+// oneSegment reports whether the given parts are all ranges of one file.
+func oneSegment(parts []Part, indices []int) bool {
+	for _, i := range indices {
+		if parts[i].SegmentID != parts[indices[0]].SegmentID {
+			return false
+		}
+	}
+	return len(indices) > 0
 }
 
 func distribute(parts []Part, activity []Activity, words []Word, duration int64) ([]PartResult, []bool, error) {
@@ -482,10 +493,17 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 				// Only padding between parts: either neighbour may own it.
 				touched = neighbours(parts, word.StartMS)
 			}
-			for _, i := range touched {
-				ambiguous[i] = true
+			if !oneSegment(parts, touched) {
+				for _, i := range touched {
+					ambiguous[i] = true
+				}
+				continue
 			}
-			continue
+			// Every part it may belong to is a range of the same file, so the
+			// file's text is the same whichever takes it.
+			if owner < 0 {
+				owner = touched[0]
+			}
 		}
 		if owner < 0 {
 			// Timed text in the padding between parts belongs to no file.
@@ -497,8 +515,8 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 			// does not overrule words the provider heard.
 			quiet++
 		}
-		word.StartMS = max(word.StartMS, parts[owner].StartMS) - parts[owner].StartMS
-		word.EndMS = min(word.EndMS, parts[owner].EndMS) - parts[owner].StartMS
+		word.StartMS = min(max(word.StartMS, parts[owner].StartMS), parts[owner].EndMS) - parts[owner].StartMS
+		word.EndMS = max(min(word.EndMS, parts[owner].EndMS)-parts[owner].StartMS, word.StartMS)
 		perPart[owner] = append(perPart[owner], word)
 	}
 	if blank > 0 || unowned > 0 || quiet > 0 {
