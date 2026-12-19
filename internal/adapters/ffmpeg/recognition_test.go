@@ -80,7 +80,7 @@ func TestEncodeRangesJoinsOnlyTheRangesInOrder(t *testing.T) {
 	destination := filepath.Join(dir, "ranges.mp3")
 	media := ffmpeg.MediaTools{FFmpeg: ffmpegPath}
 	ranges := []audio.Interval{{Start: 1900 * time.Millisecond, End: 2500 * time.Millisecond}, {Start: 5900 * time.Millisecond, End: 6500 * time.Millisecond}}
-	if err := media.EncodeRangesMP3(t.Context(), source, destination, ranges, 64); err != nil {
+	if err := media.EncodeRangesMP3(t.Context(), source, destination, ranges, 64, 1); err != nil {
 		t.Fatal(err)
 	}
 	pcm, err := exec.Command(ffmpegPath, "-v", "error", "-i", destination, "-f", "s16le", "-ac", "1", "-ar", "8000", "-").Output()

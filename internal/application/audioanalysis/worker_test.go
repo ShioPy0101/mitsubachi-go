@@ -81,7 +81,7 @@ func (rangeMedia) Probe(context.Context, string) (audio.Metadata, error) {
 func (rangeMedia) CopyMP3(context.Context, string, string, audio.Interval) error {
 	return errors.New("a range of a source is encoded, not copied")
 }
-func (m rangeMedia) EncodeRangesMP3(_ context.Context, _, destination string, ranges []audio.Interval, _ int) error {
+func (m rangeMedia) EncodeRangesMP3(_ context.Context, _, destination string, ranges []audio.Interval, _ int, _ audio.PlaybackSpeed) error {
 	*m.encoded = append(*m.encoded, ranges...)
 	return os.WriteFile(destination, []byte("mp3"), 0o600)
 }
@@ -155,6 +155,25 @@ func TestTranscriptionSendsOnlyTheRecognitionRangesAndMapsTimesBack(t *testing.T
 	job.RecognitionRanges = [][2]int64{{0, 30_000}, {20_000, 95_000}}
 	if _, err := worker.transcribe(t.Context(), job, &dispatched); err == nil {
 		t.Fatal("overlapping ranges were sent")
+	}
+}
+
+func TestFasterWhisperRestoresTimesAcrossRangesAndChunks(t *testing.T) {
+	var encoded []audio.Interval
+	worker := Worker{Media: rangeMedia{encoded: &encoded}, Gateway: &timedGateway{}, Queue: &summaryQueue{authorized: true}}
+	job := Job{ID: 1, Operation: "transcription", SourcePath: "/source.wav", SourceIsOriginal: true,
+		DurationMS: 90_000, AudioSpeed: 1.5, RecognitionRanges: [][2]int64{{0, 30_000}, {40_000, 80_000}}}
+	dispatched := false
+	result, err := worker.transcribe(t.Context(), job, &dispatched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RequestCount != 2 || len(result.Segments) != 2 || result.Segments[0].Start != 1.5 ||
+		result.Segments[0].End != 3 || result.Segments[1].Start != 66.5 || result.Segments[1].End != 68 {
+		t.Fatalf("incorrect timestamp mapping: %+v", result)
+	}
+	if result.SpeedInputMS != 70_000 || result.SpeedOutputMS != 46_667 || result.SentAudioMS != 46_667 {
+		t.Fatalf("incorrect playback metrics: %+v", result)
 	}
 }
 
