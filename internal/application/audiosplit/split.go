@@ -3,6 +3,7 @@ package audiosplit
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"time"
 
@@ -28,6 +29,14 @@ type Settings struct {
 	// Recognition is how the audio for recognition is cut down from each
 	// material. It never changes the materials.
 	Recognition audio.Recognition
+	// Compression cuts the recognition ranges down further from the source's
+	// acoustic features. It runs only when Recognition is enabled.
+	Compression audio.Compression
+}
+
+// FeatureReader decodes a source once and computes its acoustic features.
+type FeatureReader interface {
+	ReadFeatures(ctx context.Context, source string, spectral bool) (audio.Features, error)
 }
 
 // Segment is a material. Recognition holds its ranges to send for
@@ -50,10 +59,24 @@ type Plan struct {
 	Source      audio.Metadata
 	Intervals   []audio.Interval
 	Recognition [][]audio.Interval
+	// Compressed tells what the compression of the recognition ranges did;
+	// nil when it did not run.
+	Compressed *Compressed
+}
+
+// Compressed is what the compression stages took off the speech detection's
+// recognition ranges, and how long reading the features took.
+type Compressed struct {
+	Stages []string
+	audio.CompressionStats
+	AnalysisMS int64
 }
 
 type Splitter struct {
-	Media        Media
+	Media Media
+	// Features reads the source's acoustic features for Compression. Without
+	// it the recognition ranges are the speech detection's.
+	Features     FeatureReader
 	BeforeEncode func(context.Context) error
 }
 
@@ -88,8 +111,36 @@ func (s Splitter) Plan(ctx context.Context, source string, settings Settings, va
 	if settings.MaximumSegments > 0 && len(intervals) > settings.MaximumSegments {
 		return Plan{}, fmt.Errorf("source exceeds maximum segment count")
 	}
-	return Plan{Source: metadata, Intervals: intervals,
-		Recognition: audio.RecognitionIntervals(intervals, speech.Voiced, settings.Recognition)}, nil
+	plan := Plan{Source: metadata, Intervals: intervals,
+		Recognition: audio.RecognitionIntervals(intervals, speech.Voiced, settings.Recognition)}
+	if err := s.compress(ctx, source, settings, &plan); err != nil {
+		return Plan{}, err
+	}
+	return plan, nil
+}
+
+// compress cuts the recognition ranges down with the enabled compression
+// stages. It is an optimisation of what is sent: if the features cannot be
+// read, the speech detection's ranges are sent as they are.
+func (s Splitter) compress(ctx context.Context, source string, settings Settings, plan *Plan) error {
+	compression := settings.Compression
+	if !settings.Recognition.Enabled || !compression.Active() || s.Features == nil || len(plan.Intervals) == 0 {
+		return nil
+	}
+	started := time.Now()
+	features, err := s.Features.ReadFeatures(ctx, source, compression.Stationary.Enabled)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slog.Warn("recognition ranges not compressed", "error", err)
+		return nil
+	}
+	ranges, stats := audio.Compress(plan.Intervals, plan.Recognition, features, compression)
+	plan.Recognition = ranges
+	plan.Compressed = &Compressed{Stages: compression.Stages(), CompressionStats: stats,
+		AnalysisMS: time.Since(started).Milliseconds()}
+	return nil
 }
 
 // Encode writes the plan's intervals from first up to end as MP3 files into

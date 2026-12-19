@@ -3,6 +3,7 @@ package audiosplit
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -96,5 +97,52 @@ func TestBrowserDetectionUsesTheBrowsersMaterialsAndVoicedFrames(t *testing.T) {
 	if !slices.Equal(plan.Intervals, []audio.Interval{{End: 768 * time.Millisecond}}) ||
 		!slices.Equal(plan.Recognition[0], []audio.Interval{{End: 292 * time.Millisecond}}) {
 		t.Fatalf("plan %+v", plan)
+	}
+}
+
+type featureReader struct {
+	calls *int
+	err   error
+}
+
+func (r featureReader) ReadFeatures(context.Context, string, bool) (audio.Features, error) {
+	*r.calls++
+	// 10 s: quiet but for speech at 1-4 s and 6-7 s.
+	features := audio.Features{Level: make([]float32, 1000), Flux: make([]float32, 1000)}
+	for i := range features.Level {
+		features.Level[i], features.Flux[i] = -60, 6
+		if (i >= 100 && i < 400) || (i >= 600 && i < 700) {
+			features.Level[i] = -20
+		}
+	}
+	return features, r.err
+}
+
+func TestCompressionRunsOnlyForRecognitionAndFallsBackToTheDetectionsRanges(t *testing.T) {
+	var asked time.Duration
+	calls := 0
+	settings := Settings{MinimumSilence: 500 * time.Millisecond, Padding: 150 * time.Millisecond,
+		Compression: audio.DefaultCompression}
+	splitter := Splitter{Media: pausedMedia{asked: &asked}, Features: featureReader{calls: &calls}}
+	if plan, err := splitter.Plan(t.Context(), "source", settings, nil); err != nil || calls != 0 || plan.Compressed != nil {
+		t.Fatalf("without recognition ranges nothing is compressed: calls %d, %+v, %v", calls, plan.Compressed, err)
+	}
+
+	settings.Recognition = audio.Recognition{Enabled: true, Before: 150 * time.Millisecond, After: 250 * time.Millisecond}
+	compressed, err := splitter.Plan(t.Context(), "source", settings, nil)
+	if err != nil || calls != 1 || compressed.Compressed == nil || compressed.Compressed.PausesRemovedMS == 0 {
+		t.Fatalf("compression: calls %d, %+v, %v", calls, compressed.Compressed, err)
+	}
+
+	splitter.Features = featureReader{calls: &calls, err: errors.New("broken source")}
+	fallback, err := splitter.Plan(t.Context(), "source", settings, nil)
+	if err != nil || fallback.Compressed != nil || !slices.Equal(fallback.Intervals, compressed.Intervals) {
+		t.Fatalf("a failed feature read keeps the detection's ranges: %+v, %v", fallback.Compressed, err)
+	}
+	plain, _ := Splitter{Media: pausedMedia{asked: &asked}}.Plan(t.Context(), "source", settings, nil)
+	for i := range plain.Recognition {
+		if !slices.Equal(fallback.Recognition[i], plain.Recognition[i]) {
+			t.Fatalf("fallback ranges %v, want %v", fallback.Recognition, plain.Recognition)
+		}
 	}
 }

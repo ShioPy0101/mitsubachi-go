@@ -108,3 +108,62 @@ func abs(value int) int {
 	}
 	return value
 }
+
+// The compression stages read the source once more (one FFmpeg process) and
+// only cut the recognition ranges down: the materials stay as they were.
+func TestCompressionCutsTheRecognitionRangesOfARealRecordingOnly(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	probe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.mp3")
+	// Two held tones (1.0-1.6 s, 1.9-2.5 s) with a 300 ms pause, shorter than
+	// the speech detection keeps whole, in a 4 s recording with a faint noise.
+	filter := `aevalsrc=if(between(t\,1\,1.6)+between(t\,1.9\,2.5)\,0.3*sin(600*2*PI*t)\,0)+0.0005*(random(0)-0.5):s=44100:d=4`
+	if data, err := exec.Command(ffmpegPath, "-v", "error", "-f", "lavfi", "-i", filter, "-b:a", "128k", source).CombinedOutput(); err != nil {
+		t.Fatalf("create fixture: %v %s", err, data)
+	}
+	media := ffmpeg.MediaTools{FFmpeg: ffmpegPath, FFprobe: probe}
+	settings := audiosplit.Settings{NoiseDB: -35, MinimumSilence: 500 * time.Millisecond, Padding: 150 * time.Millisecond,
+		MinimumSpeech: 250 * time.Millisecond, MaximumDuration: time.Minute, MaximumSegments: 10,
+		Recognition: audio.Recognition{Enabled: true, Before: 150 * time.Millisecond, After: 250 * time.Millisecond}}
+	plain, err := audiosplit.Splitter{Media: media}.Plan(t.Context(), source, settings, nil)
+	if err != nil || len(plain.Intervals) != 1 || len(plain.Recognition[0]) != 1 || plain.Compressed != nil {
+		t.Fatalf("plan without compression: %+v %v", plain, err)
+	}
+
+	splitter := audiosplit.Splitter{Media: media, Features: media}
+	settings.Compression = audio.DefaultCompression
+	settings.Compression.Stationary.Enabled = false
+	paused, err := splitter.Plan(t.Context(), source, settings, nil)
+	if err != nil || !slices.Equal(paused.Intervals, plain.Intervals) {
+		t.Fatalf("materials changed: %v, was %v (%v)", paused.Intervals, plain.Intervals, err)
+	}
+	stats := paused.Compressed
+	// The pause keeps 60 ms on each side; the speech detection's margins
+	// around the tones (150 ms here) are cut to 60 ms as well: 90 + 180 + 90.
+	if len(paused.Recognition[0]) != 2 || stats == nil || stats.PausesRemovedMS < 330 || stats.PausesRemovedMS > 390 || stats.StationaryRemovedMS != 0 ||
+		!slices.Equal(stats.Stages, []string{"pauses"}) {
+		t.Fatalf("recognition %v, stats %+v", paused.Recognition, stats)
+	}
+	gap := paused.Recognition[0][1].Start - paused.Recognition[0][0].End
+	if gap < 150*time.Millisecond || gap > 210*time.Millisecond {
+		t.Fatalf("pause cut by %v, want about 180 ms", gap)
+	}
+
+	settings.Compression = audio.DefaultCompression
+	both, err := splitter.Plan(t.Context(), source, settings, nil)
+	if err != nil || both.Compressed.PausesRemovedMS != stats.PausesRemovedMS || both.Compressed.StationaryRemovedMS < 400 {
+		t.Fatalf("held tones keep about half: %+v %v", both.Compressed, err)
+	}
+	for _, span := range both.Recognition[0] {
+		if span.Start < 0 || span.End <= span.Start || span.End > both.Intervals[0].End-both.Intervals[0].Start {
+			t.Fatalf("range outside its material: %v", both.Recognition[0])
+		}
+	}
+}

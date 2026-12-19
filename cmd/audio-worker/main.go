@@ -20,6 +20,7 @@ import (
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/transcriptionbatch"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -65,10 +66,11 @@ func main() {
 	// defaults only serve jobs from a Ruby that sends none.
 	worker := audiojobs.Worker{
 		Queue:    registry,
-		Splitter: audiosplit.Splitter{Media: media},
+		Splitter: audiosplit.Splitter{Media: media, Features: media},
 		Settings: audiosplit.Settings{
 			NoiseDB: -35, MinimumSilence: 500 * time.Millisecond, Padding: 150 * time.Millisecond,
 			MinimumSpeech: 250 * time.Millisecond, BitrateKbps: 96, MaximumDuration: 2 * time.Hour, MaximumSegments: 100,
+			Compression: recognitionCompression(),
 		},
 		Stage: func() (string, func(), error) {
 			dir, err := os.MkdirTemp("", "mitsubachi-audio-")
@@ -148,6 +150,35 @@ func main() {
 		case <-ctx.Done():
 		case <-time.After(2 * time.Second):
 		}
+	}
+}
+
+// recognitionCompression reads the stages that cut the audio sent for
+// recognition down further than the speech detection's ranges (only when
+// Ruby enables recognition ranges; materials are never affected). Each stage
+// is switched off with 0 in its *_ENABLED setting.
+func recognitionCompression() audio.Compression {
+	defaults := audio.DefaultCompression
+	ms := func(name string, fallback time.Duration, high int) time.Duration {
+		return time.Duration(envInt(name, int(fallback.Milliseconds()), 0, high)) * time.Millisecond
+	}
+	pauses, stationary := defaults.Pauses, defaults.Stationary
+	return audio.Compression{
+		Pauses: audio.PauseCompression{
+			Enabled:       envInt("MITSUBACHI_AI_COMPRESS_PAUSES_ENABLED", 1, 0, 1) == 1,
+			Minimum:       ms("MITSUBACHI_AI_COMPRESS_PAUSES_MIN_MS", pauses.Minimum, 5000),
+			Keep:          ms("MITSUBACHI_AI_COMPRESS_PAUSES_KEEP_MS", pauses.Keep, 1000),
+			AboveFloorDB:  float64(envInt("MITSUBACHI_AI_COMPRESS_PAUSES_ABOVE_FLOOR_DB", int(pauses.AboveFloorDB), 0, 60)),
+			BelowSpeechDB: float64(envInt("MITSUBACHI_AI_COMPRESS_PAUSES_BELOW_SPEECH_DB", int(pauses.BelowSpeechDB), 0, 80)),
+		},
+		Stationary: audio.StationaryCompression{
+			Enabled: envInt("MITSUBACHI_AI_COMPRESS_STATIONARY_ENABLED", 1, 0, 1) == 1,
+			// In tenths of a decibel (25 = 2.5 dB).
+			FluxDB:      float64(envInt("MITSUBACHI_AI_COMPRESS_STATIONARY_FLUX_DECIDB", int(stationary.FluxDB*10), 0, 200)) / 10,
+			Minimum:     ms("MITSUBACHI_AI_COMPRESS_STATIONARY_MIN_MS", stationary.Minimum, 2000),
+			KeepPercent: envInt("MITSUBACHI_AI_COMPRESS_STATIONARY_KEEP_PERCENT", stationary.KeepPercent, 1, 100),
+			KeepMinimum: ms("MITSUBACHI_AI_COMPRESS_STATIONARY_KEEP_MIN_MS", stationary.KeepMinimum, 1000),
+		},
 	}
 }
 
