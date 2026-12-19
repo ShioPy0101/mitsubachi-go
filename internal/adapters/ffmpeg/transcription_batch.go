@@ -129,23 +129,35 @@ func (t MediaTools) appendBatchRun(ctx context.Context, pcm *os.File, run []tran
 	return nil
 }
 
-// copyPart copies duration ms of PCM and measures where it is audible.
+// fadeSamples is the length of the linear fade at each end of a part: parts
+// are cut from the source and joined back to back, and a cut in the middle of
+// a waveform is a step that sounds like a click. 3 ms is far shorter than any
+// speech sound, and the timing does not change.
+const fadeSamples = 3 * pcmSamplesPerMS
+
+// copyPart copies duration ms of PCM, fading its ends, and measures where it
+// is audible (before the fade).
 func copyPart(stdout io.Reader, pcm io.Writer, duration int64) (transcriptionbatch.Activity, error) {
 	var activity transcriptionbatch.Activity
 	var buffer [20 * pcmBytesPerMS]byte
+	total := duration * pcmSamplesPerMS
 	for at := int64(0); at < duration; at += 20 {
 		windowMS := min(duration-at, 20)
 		block := buffer[:windowMS*pcmBytesPerMS]
 		if _, err := io.ReadFull(stdout, block); err != nil {
 			return activity, err
 		}
-		if _, err := pcm.Write(block); err != nil {
-			return activity, err
-		}
 		var energy int64
 		for sample := 0; sample < len(block); sample += 2 {
 			value := int64(int16(binary.LittleEndian.Uint16(block[sample:])))
 			energy += value * value
+			index := at*pcmSamplesPerMS + int64(sample/2)
+			if ramp := min(index, total-1-index); ramp < fadeSamples {
+				binary.LittleEndian.PutUint16(block[sample:], uint16(int16(value*ramp/fadeSamples)))
+			}
+		}
+		if _, err := pcm.Write(block); err != nil {
+			return activity, err
 		}
 		// A conservative low-level silence check. Any sustained or transient
 		// energy above this floor requires a timestamped provider result.
