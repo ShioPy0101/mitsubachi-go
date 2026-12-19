@@ -50,11 +50,11 @@ type StationaryCompression struct {
 // takes about a fifth off the first stage's ranges. BelowSpeechDB was 25 at
 // first; in a noisier recording (noise floor near -41 dBFS) that left the
 // threshold about 1 dB over the noise, so almost no pause counted as quiet.
-// 15 was chosen after comparing 25, 18, 15 and 12 dB on the same recording;
+// 18 was chosen after comparing 25, 18, 15 and 12 dB on the same recording;
 // a quiet recording is not affected.
 var DefaultCompression = Compression{
 	Pauses: PauseCompression{Enabled: true, Minimum: 200 * time.Millisecond, Keep: 60 * time.Millisecond,
-		AboveFloorDB: 12, BelowSpeechDB: 15},
+		AboveFloorDB: 12, BelowSpeechDB: 18},
 	Stationary: StationaryCompression{Enabled: true, FluxDB: 2.5, Minimum: 80 * time.Millisecond,
 		KeepPercent: 50, KeepMinimum: 40 * time.Millisecond},
 }
