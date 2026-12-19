@@ -81,6 +81,10 @@ func (c *Client) Transcribe(ctx context.Context, data []byte) (audioanalysis.Tra
 }
 
 func (c *Client) Summarize(ctx context.Context, transcript string, segments []audioanalysis.SpeechSegment) (audioanalysis.Summary, error) {
+	hints := make([]audioanalysis.SpeechSegment, 0, min(len(segments), 256))
+	for _, segment := range segments[:min(len(segments), 256)] {
+		hints = append(hints, audioanalysis.SpeechSegment{Start: segment.Start, End: segment.End, Text: segment.Text})
+	}
 	var result struct {
 		audioanalysis.Summary
 		ID string `json:"request_id"`
@@ -88,7 +92,7 @@ func (c *Client) Summarize(ctx context.Context, transcript string, segments []au
 	body, err := json.Marshal(struct {
 		Transcription string                        `json:"transcription"`
 		Segments      []audioanalysis.SpeechSegment `json:"segments,omitempty"`
-	}{Transcription: transcript, Segments: segments})
+	}{Transcription: transcript, Segments: hints})
 	if err != nil {
 		return result.Summary, err
 	}

@@ -32,7 +32,7 @@ func TestDistributeUsesOffsetsAndNeverAssignsPaddingButKeepsWordsInQuietParts(t 
 	// The local energy check found part 3 quiet, but the provider heard words
 	// there: what the provider answered is kept.
 	if got[0].SegmentID != 7 || got[0].Text != "東京" || got[0].SourceStartMS != 500 ||
-		!reflect.DeepEqual(got[0].Timestamps, []audioanalysis.SpeechSegment{{Start: .75, End: 1, Text: "東京"}}) ||
+		!reflect.DeepEqual(got[0].Timestamps, []audioanalysis.SpeechSegment{{Start: .75, End: 1, Text: "東京", SourceRanges: [][2]int64{{1250, 1500}}}}) ||
 		got[1].Text != "品川" || got[1].Timestamps[0].Start != 0 ||
 		got[2].Silence || got[2].Text != "幻聴" || !reflect.DeepEqual(ambiguous, []bool{false, false, false}) {
 		t.Fatalf("unexpected mapping: %+v %v", got, ambiguous)

@@ -2,7 +2,6 @@ package transcriptionbatch
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
@@ -54,7 +53,8 @@ type Word struct {
 	Language string `json:"language,omitempty"`
 	// Estimated marks text the provider gave no usable timing: StartMS..EndMS
 	// is the gap between its timed neighbours, not where it was spoken.
-	Estimated bool `json:"estimated,omitempty"`
+	Estimated    bool       `json:"estimated,omitempty"`
+	SourceRanges [][2]int64 `json:"-"`
 }
 
 type Metrics struct {
@@ -103,12 +103,13 @@ type Transcript struct {
 }
 
 type PartResult struct {
-	SegmentID     int64                         `json:"segment_id"`
-	SourceStartMS int64                         `json:"source_start_ms"`
-	Text          string                        `json:"text"`
-	Language      *string                       `json:"language"`
-	Silence       bool                          `json:"silence"`
-	Timestamps    []audioanalysis.SpeechSegment `json:"timestamps"`
+	TimedSpansComplete bool                          `json:"timed_spans_complete,omitempty"`
+	SegmentID          int64                         `json:"segment_id"`
+	SourceStartMS      int64                         `json:"source_start_ms"`
+	Text               string                        `json:"text"`
+	Language           *string                       `json:"language"`
+	Silence            bool                          `json:"silence"`
+	Timestamps         []audioanalysis.SpeechSegment `json:"timestamps"`
 }
 
 type Result struct {
@@ -551,6 +552,16 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 			// does not overrule words the provider heard.
 			quiet++
 		}
+		for _, i := range touched {
+			part := parts[i]
+			if part.SegmentID != parts[owner].SegmentID {
+				continue
+			}
+			start, end := max(word.StartMS, part.StartMS), min(word.EndMS, part.EndMS)
+			if end > start {
+				word.SourceRanges = append(word.SourceRanges, [2]int64{part.SourceStartMS + start - part.StartMS, part.SourceStartMS + end - part.StartMS})
+			}
+		}
 		word.StartMS = min(max(word.StartMS, parts[owner].StartMS), parts[owner].EndMS) - parts[owner].StartMS
 		word.EndMS = max(min(word.EndMS, parts[owner].EndMS)-parts[owner].StartMS, word.StartMS)
 		perPart[owner] = append(perPart[owner], word)
@@ -560,7 +571,7 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 	}
 	results := make([]PartResult, len(parts))
 	for i, part := range parts {
-		result := PartResult{SegmentID: part.SegmentID, SourceStartMS: part.SourceStartMS}
+		result := PartResult{SegmentID: part.SegmentID, SourceStartMS: part.SourceStartMS, TimedSpansComplete: true}
 		selected := perPart[i]
 		// The Gateway client has checked that the response is structurally
 		// complete. Local activity only measures energy, so an audible part
@@ -583,43 +594,19 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 				end := start + 1
 				var timed strings.Builder
 				timed.WriteString(selected[start].Text)
-				for end < len(selected) && selected[end].EndMS-selected[start].StartMS <= 5000 {
+				ranges := append([][2]int64(nil), selected[start].SourceRanges...)
+				for end < len(selected) && selected[end].Estimated == selected[start].Estimated && selected[end].EndMS-selected[start].StartMS <= 5000 {
 					timed.WriteString(selected[end].Text)
+					ranges = append(ranges, selected[end].SourceRanges...)
 					end++
 				}
 				result.Timestamps = append(result.Timestamps, audioanalysis.SpeechSegment{
 					Start: float64(selected[start].StartMS) / 1000, End: float64(selected[end-1].EndMS) / 1000, Text: strings.TrimSpace(timed.String()),
+					SourceRanges: audio.MergeSourceRanges(ranges), Estimated: selected[start].Estimated,
 				})
 				start = end
 			}
-			if len(result.Timestamps) > 256 {
-				// Merge adjacent groups so long parts retain their full timeline.
-				all := result.Timestamps
-				result.Timestamps = nil
-				step := (len(all) + 255) / 256
-				for start := 0; start < len(all); start += step {
-					end := min(start+step, len(all))
-					pieces := make([]string, 0, end-start)
-					for _, span := range all[start:end] {
-						pieces = append(pieces, span.Text)
-					}
-					result.Timestamps = append(result.Timestamps, audioanalysis.SpeechSegment{
-						Start: all[start].Start, End: all[end-1].End, Text: strings.Join(pieces, " "),
-					})
-				}
-			}
-			// The existing result API bounds timestamp previews independently
-			// of the full transcript. Keep every time range when shrinking them.
-			encoded, _ := json.Marshal(result.Timestamps)
-			for limit := 24; len(encoded) > 32<<10 && limit > 0; limit /= 2 {
-				for i := range result.Timestamps {
-					runes := []rune(result.Timestamps[i].Text)
-					if len(runes) > limit {
-						result.Timestamps[i].Text = string(runes[:limit])
-					}
-				}
-				encoded, _ = json.Marshal(result.Timestamps)
-			}
+
 		}
 		results[i] = result
 	}
