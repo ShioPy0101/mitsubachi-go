@@ -193,3 +193,16 @@ func TestFeaturesFollowTheLevelAndTheChangeOfTheSound(t *testing.T) {
 		t.Fatal("flux is computed only when asked for")
 	}
 }
+
+func TestPausesAreFoundInANoisyRecording(t *testing.T) {
+	// Noise near -41 dBFS, pauses a little above it, speech near -15 dBFS:
+	// the pause between the words is still taken for quiet.
+	features := timeline(stretch{2000 * ms, -41, 0}, stretch{500 * ms, -15, moving}, stretch{400 * ms, -38, 0},
+		stretch{500 * ms, -15, moving}, stretch{2000 * ms, -41, 0})
+	materials := []Interval{{Start: 2000 * ms, End: 3400 * ms}}
+	ranges, stats := Compress(materials, [][]Interval{{{End: 1400 * ms}}}, features, pausesOnly())
+	want := []Interval{{End: 560 * ms}, {Start: 840 * ms, End: 1400 * ms}}
+	if !slices.Equal(ranges[0], want) || stats.PausesRemovedMS != 280 {
+		t.Fatalf("ranges %v %+v, want %v", ranges[0], stats, want)
+	}
+}
