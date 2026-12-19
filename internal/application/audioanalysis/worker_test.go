@@ -81,8 +81,8 @@ func (rangeMedia) Probe(context.Context, string) (audio.Metadata, error) {
 func (rangeMedia) CopyMP3(context.Context, string, string, audio.Interval) error {
 	return errors.New("a range of a source is encoded, not copied")
 }
-func (m rangeMedia) EncodeMP3(_ context.Context, _, destination string, interval audio.Interval, _ int) error {
-	*m.encoded = append(*m.encoded, interval)
+func (m rangeMedia) EncodeRangesMP3(_ context.Context, _, destination string, ranges []audio.Interval, _ int) error {
+	*m.encoded = append(*m.encoded, ranges...)
 	return os.WriteFile(destination, []byte("mp3"), 0o600)
 }
 
@@ -113,5 +113,57 @@ func TestTranscriptionReadsOnlyTheRangeOfASourceKeptAsItIs(t *testing.T) {
 	job.SourceStartMS, job.DurationMS = 100_000, 30_000
 	if _, err := worker.transcribe(t.Context(), job, &dispatched); err == nil {
 		t.Fatal("a range past the end of the source was read")
+	}
+}
+
+// timedGateway answers every request with one segment at 1-2 s.
+type timedGateway struct{ fakeSummaryGateway }
+
+func (*timedGateway) Transcribe(context.Context, []byte) (Transcript, error) {
+	return Transcript{Transcription: "発車します", Model: "whisper", Segments: []SpeechSegment{{Start: 1, End: 2, Text: "発車します"}}}, nil
+}
+
+func TestTranscriptionSendsOnlyTheRecognitionRangesAndMapsTimesBack(t *testing.T) {
+	var encoded []audio.Interval
+	media := rangeMedia{encoded: &encoded}
+	worker := Worker{Media: media, Gateway: &timedGateway{}, Queue: &summaryQueue{authorized: true}}
+	// 30 s + 40 s of speech in a 90 s segment: 55 s, then the remaining 15 s.
+	job := Job{ID: 1, Operation: "transcription", SourcePath: "/source.wav", SourceStartMS: 10_000, DurationMS: 90_000,
+		RecognitionRanges: [][2]int64{{0, 30_000}, {40_000, 80_000}}}
+	dispatched := false
+	result, err := worker.transcribe(t.Context(), job, &dispatched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []audio.Interval{
+		{Start: 10 * time.Second, End: 40 * time.Second}, {Start: 50 * time.Second, End: 75 * time.Second},
+		{Start: 75 * time.Second, End: 90 * time.Second},
+	}
+	if !slices.Equal(encoded, want) {
+		t.Fatalf("encoded %v, want %v", encoded, want)
+	}
+	// 1-2 s of each request is 1-2 s of the segment, then 65-66 s.
+	if result.RequestCount != 2 || len(result.Segments) != 2 ||
+		result.Segments[0].Start != 1 || result.Segments[0].End != 2 || result.Segments[1].Start != 66 || result.Segments[1].End != 67 {
+		t.Fatalf("result %+v", result)
+	}
+
+	job.RecognitionRanges = [][2]int64{{0, 30_000}, {20_000, 95_000}}
+	if _, err := worker.transcribe(t.Context(), job, &dispatched); err == nil {
+		t.Fatal("overlapping ranges were sent")
+	}
+}
+
+func TestRequestsMadeOfSeveralRangesMapTimesAcrossThem(t *testing.T) {
+	pieces := []audio.Interval{{Start: time.Second, End: 2 * time.Second}, {Start: 40 * time.Second, End: 70 * time.Second}}
+	for seconds, want := range map[float64]time.Duration{0: time.Second, 0.5: 1500 * time.Millisecond, 1: 2 * time.Second,
+		1.5: 40500 * time.Millisecond, 31: 70 * time.Second, 40: 70 * time.Second} {
+		if got := segmentTime(pieces, seconds); got != want {
+			t.Errorf("segmentTime(%v) = %v, want %v", seconds, got, want)
+		}
+	}
+	whole := planChunks(nil, 110300*time.Millisecond, 55*time.Second)
+	if len(whole) != 2 || whole[1][0] != (audio.Interval{Start: 55 * time.Second, End: 110300 * time.Millisecond}) {
+		t.Fatalf("whole segment chunks %v", whole)
 	}
 }
