@@ -32,6 +32,9 @@ type Job struct {
 	// job that keeps its source is a range of that source; a material file
 	// starts at 0.
 	SourceStartMS int64 `json:"source_start_ms"`
+	// RecognitionRanges are the parts of the segment sent for recognition,
+	// in ms from the segment's start. Without them the whole segment is sent.
+	RecognitionRanges [][2]int64 `json:"recognition_ranges,omitempty"`
 }
 
 type SpeechSegment struct {
@@ -133,7 +136,9 @@ type Queue interface {
 type Media interface {
 	Probe(ctx context.Context, path string) (audio.Metadata, error)
 	CopyMP3(ctx context.Context, source, destination string, interval audio.Interval) error
-	EncodeMP3(ctx context.Context, source, destination string, interval audio.Interval, bitrateKbps int) error
+	// EncodeRangesMP3 joins the ranges of source, in order and without gaps,
+	// into one MP3.
+	EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int) error
 }
 
 // rangeBitrateKbps encodes the chunks read from a range of a source, which may
@@ -231,21 +236,25 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		if err != nil || offset < 0 || duration <= 0 || duration > 2*time.Hour || offset+duration > metadata.Duration+500*time.Millisecond {
 			return result, errors.New("the range is outside the registered Drive source")
 		}
-		// Chunks are cut from the source timeline; the range's end is where
-		// the source would otherwise end.
-		metadata.Duration = duration
 	} else if err != nil || metadata.Codec != "mp3" || duration <= 0 || duration > 2*time.Hour ||
 		(metadata.Duration-duration).Abs() > 500*time.Millisecond {
 		return result, errors.New("MP3 duration does not match the registered Drive segment")
 	}
 
 	const window = chunkMS * time.Millisecond
-	parts := (duration + window - 1) / window
+	recognition, err := job.recognition(duration)
+	if err != nil {
+		return result, err
+	}
+	chunks := planChunks(recognition, duration, window)
+	// A material file sent whole in one request is read as it is; anything
+	// else is cut (and, for ranges, joined) into a temporary MP3.
+	whole := len(chunks) == 1 && len(chunks[0]) == 1 && chunks[0][0] == audio.Interval{End: duration}
+	staged := !whole || ranged
 	var texts []string
 	var timestampBytes int
-	encodedUntil := time.Duration(0)
 	path := job.SourcePath
-	if parts > 1 || ranged {
+	if staged {
 		staging, err := os.MkdirTemp("", "mitsubachi-inference-")
 		if err != nil {
 			return result, err
@@ -253,26 +262,20 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		defer os.RemoveAll(staging)
 		path = filepath.Join(staging, "chunk.mp3")
 	}
-	for i := time.Duration(0); i < parts; i++ {
-		start := encodedUntil
-		if parts > 1 || ranged {
-			end := min((i+1)*window, metadata.Duration)
-			if i == parts-1 || metadata.Duration-end < 500*time.Millisecond {
-				end = metadata.Duration
-			}
-			if start >= end {
-				break
-			}
-			chunk := audio.Interval{Start: start, End: end}
-			if ranged {
-				err = w.Media.EncodeMP3(ctx, job.SourcePath, path, audio.Interval{Start: offset + start, End: offset + end}, rangeBitrateKbps)
+	for i, pieces := range chunks {
+		if staged {
+			if ranged || len(pieces) > 1 || recognition != nil {
+				inSource := make([]audio.Interval, len(pieces))
+				for j, piece := range pieces {
+					inSource[j] = audio.Interval{Start: offset + piece.Start, End: offset + piece.End}
+				}
+				err = w.Media.EncodeRangesMP3(ctx, job.SourcePath, path, inSource, rangeBitrateKbps)
 			} else {
-				err = w.Media.CopyMP3(ctx, job.SourcePath, path, chunk)
+				err = w.Media.CopyMP3(ctx, job.SourcePath, path, pieces[0])
 			}
 			if err != nil {
 				return result, err
 			}
-			encodedUntil = end
 		}
 		mp3, err := readMP3(path)
 		if err != nil {
@@ -286,7 +289,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		if err != nil {
 			return result, err
 		}
-		if parts > 1 || ranged {
+		if staged {
 			if err := os.Remove(path); err != nil {
 				return result, err
 			}
@@ -306,8 +309,9 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 			texts = append(texts, text)
 		}
 		for _, segment := range chunk.Segments {
-			startSeconds := segment.Start + start.Seconds()
-			endSeconds := min(segment.End+start.Seconds(), duration.Seconds())
+			// Times in the request are mapped back to the segment's timeline.
+			startSeconds := segmentTime(pieces, segment.Start).Seconds()
+			endSeconds := min(segmentTime(pieces, segment.End), duration).Seconds()
 			if startSeconds >= 0 && startSeconds < endSeconds && strings.TrimSpace(segment.Text) != "" {
 				entry := SpeechSegment{Start: startSeconds, End: endSeconds, Text: segment.Text}
 				body, err := json.Marshal(entry)
@@ -321,6 +325,78 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	}
 	result.Transcription = strings.Join(texts, "\n")
 	return result, nil
+}
+
+// recognition returns the segment's recognition ranges, or nil to send the
+// whole segment. Ranges that are not ordered inside the segment are refused.
+func (job Job) recognition(duration time.Duration) ([]audio.Interval, error) {
+	if len(job.RecognitionRanges) == 0 {
+		return nil, nil
+	}
+	ranges := make([]audio.Interval, 0, len(job.RecognitionRanges))
+	cursor := time.Duration(0)
+	for _, value := range job.RecognitionRanges {
+		interval := audio.Interval{Start: time.Duration(value[0]) * time.Millisecond, End: time.Duration(value[1]) * time.Millisecond}
+		if interval.Start < cursor || interval.End <= interval.Start || interval.End > duration {
+			return nil, errors.New("the recognition ranges are outside the registered segment")
+		}
+		ranges = append(ranges, interval)
+		cursor = interval.End
+	}
+	return ranges, nil
+}
+
+// planChunks divides what is sent into requests of at most window audio. The
+// whole segment (ranges nil) is cut every window, keeping a short tail in the
+// last request; ranges are packed in order, and a range longer than the room
+// left is split.
+func planChunks(ranges []audio.Interval, duration, window time.Duration) [][]audio.Interval {
+	var chunks [][]audio.Interval
+	if ranges == nil {
+		for start := time.Duration(0); start < duration; start += window {
+			end := min(start+window, duration)
+			if duration-end < 500*time.Millisecond {
+				end = duration
+			}
+			chunks = append(chunks, []audio.Interval{{Start: start, End: end}})
+			if end == duration {
+				break
+			}
+		}
+		return chunks
+	}
+	var current []audio.Interval
+	var length time.Duration
+	for _, interval := range ranges {
+		for interval.Start < interval.End {
+			piece := audio.Interval{Start: interval.Start, End: min(interval.End, interval.Start+window-length)}
+			current = append(current, piece)
+			length += piece.End - piece.Start
+			interval.Start = piece.End
+			if length == window {
+				chunks = append(chunks, current)
+				current, length = nil, 0
+			}
+		}
+	}
+	if len(current) > 0 {
+		chunks = append(chunks, current)
+	}
+	return chunks
+}
+
+// segmentTime maps seconds into a request made of pieces back to the
+// segment's timeline.
+func segmentTime(pieces []audio.Interval, seconds float64) time.Duration {
+	at := time.Duration(max(seconds, 0) * float64(time.Second))
+	for _, piece := range pieces {
+		if length := piece.End - piece.Start; at <= length {
+			return piece.Start + at
+		} else {
+			at -= length
+		}
+	}
+	return pieces[len(pieces)-1].End
 }
 
 func readMP3(path string) ([]byte, error) {
