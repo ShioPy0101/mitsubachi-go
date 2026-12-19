@@ -291,3 +291,42 @@ func TestDispatchReportsTheModelOnEveryBatchItCarried(t *testing.T) {
 		t.Fatalf("model missing: %+v / %+v", queue.results[1].Metrics, queue.results[2].Metrics)
 	}
 }
+
+func TestDispatchReportsTheAudioEachBatchSentAndTheWholeRequest(t *testing.T) {
+	queue := &fakeQueue{groups: [][]Job{groupOf()}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: &recordingGateway{}}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	request := int64(2000 + GroupPaddingMS + 1500)
+	first, second := queue.results[1], queue.results[2]
+	if first.SentAudioMS != 2000 || second.SentAudioMS != 1500 || first.RequestAudioMS != request || second.RequestAudioMS != request {
+		t.Fatalf("sent audio: %+v / %+v", first.Metrics, second.Metrics)
+	}
+
+	// A size refused by the Gateway never reached the provider: each batch
+	// then reports only its own request.
+	queue = &fakeQueue{groups: [][]Job{groupOf()}}
+	w.Queue, w.Gateway = queue, &recordingGateway{err: func(parts []Part) error {
+		if len(parts) > 2 {
+			return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "gateway_batch_above_quota", GatewayStatus: 413}}
+		}
+		return nil
+	}}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if queue.results[1].RequestAudioMS != 2000 || queue.results[2].RequestAudioMS != 1500 {
+		t.Fatalf("alone: %+v / %+v", queue.results[1].Metrics, queue.results[2].Metrics)
+	}
+
+	// Silence is not sent.
+	queue = &fakeQueue{groups: [][]Job{groupOf()}}
+	w.Queue, w.Media = queue, silentMedia{}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if queue.results[1].SentAudioMS != 0 || queue.results[1].RequestAudioMS != 0 {
+		t.Fatalf("silence: %+v", queue.results[1].Metrics)
+	}
+}
