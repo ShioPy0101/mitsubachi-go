@@ -138,8 +138,12 @@ func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination str
 	from := max(ranges[0].Start-seekPreroll*time.Millisecond, 0)
 	var filter strings.Builder
 	for i, interval := range ranges {
-		fmt.Fprintf(&filter, "[0:a:0]atrim=start=%s:end=%s,asetpts=PTS-STARTPTS[a%d];",
-			secondsArg(interval.Start-from), secondsArg(interval.End-from), i)
+		fmt.Fprintf(&filter, "[0:a:0]atrim=start=%s:end=%s,asetpts=PTS-STARTPTS", secondsArg(interval.Start-from), secondsArg(interval.End-from))
+		// A short fade at each end keeps the joins from clicking (see fadeSamples).
+		if length := interval.End - interval.Start; length > 2*rangeFade {
+			fmt.Fprintf(&filter, ",afade=t=in:d=%s,afade=t=out:st=%s:d=%s", secondsArg(rangeFade), secondsArg(length-rangeFade), secondsArg(rangeFade))
+		}
+		fmt.Fprintf(&filter, "[a%d];", i)
 	}
 	for i := range ranges {
 		fmt.Fprintf(&filter, "[a%d]", i)
@@ -154,6 +158,8 @@ func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination str
 	}
 	return nil
 }
+
+const rangeFade = 3 * time.Millisecond
 
 func secondsArg(duration time.Duration) string {
 	return strconv.FormatFloat(duration.Seconds(), 'f', 6, 64)
