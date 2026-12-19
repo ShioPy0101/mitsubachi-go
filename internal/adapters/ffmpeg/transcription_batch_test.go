@@ -53,3 +53,43 @@ func TestRenderBatchEncodesOneFileWithPaddingAndKeepsSources(t *testing.T) {
 		t.Fatalf("original audio was modified: %v", err)
 	}
 }
+
+func TestRenderBatchReadsTheRangesOfOneFileInOneDecodeAndLeavesThePauseOut(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	dir := t.TempDir()
+	material := filepath.Join(dir, "material.mp3")
+	// Tone 0.2-0.6 s and 1.6-2.0 s, with a second of silence between.
+	filter := `aevalsrc=if(between(t\,0.2\,0.6)+between(t\,1.6\,2)\,0.3*sin(600*2*PI*t)\,0):s=16000:d=2.2`
+	if data, err := exec.Command(ffmpeg, "-v", "error", "-f", "lavfi", "-i", filter, material).CombinedOutput(); err != nil {
+		t.Fatalf("create fixture: %v %s", err, data)
+	}
+	media := MediaTools{FFmpeg: ffmpeg, FFprobe: ffprobe}
+	combined, activity, err := media.RenderTranscriptionBatch(context.Background(), []transcriptionbatch.Part{
+		{SegmentID: 1, SourcePath: material, StartMS: 0, EndMS: 500, SourceStartMS: 150, SourceEndMS: 650},
+		{SegmentID: 1, SourcePath: material, StartMS: 500, EndMS: 1000, SourceStartMS: 1550, SourceEndMS: 2050},
+	})
+	if err != nil || len(activity) != 2 {
+		t.Fatalf("render: %+v %v", activity, err)
+	}
+	for i, part := range activity {
+		// Each range starts 50 ms before its tone and ends 50 ms after it.
+		if !part.Audible || part.FirstMS < 20 || part.FirstMS > 80 || part.LastMS < 420 || part.LastMS > 480 {
+			t.Fatalf("range %d activity %+v", i, part)
+		}
+	}
+	out := filepath.Join(dir, "combined.mp3")
+	if err := os.WriteFile(out, combined, 0600); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := exec.Command(ffmpeg, "-v", "error", "-i", out, "-f", "s16le", "-").Output()
+	if err != nil || len(decoded) != 1000*pcmBytesPerMS {
+		t.Fatalf("rendered audio has %d PCM bytes, want %d: %v", len(decoded), 1000*pcmBytesPerMS, err)
+	}
+}

@@ -33,8 +33,8 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 
 	var end int64
 	activity := make([]transcriptionbatch.Activity, len(parts))
-	for i, part := range parts {
-		if gap := part.StartMS - end; gap > 0 {
+	for first := 0; first < len(parts); {
+		if gap := parts[first].StartMS - end; gap > 0 {
 			if gap > 1000 {
 				return nil, nil, errors.New("invalid batch audio padding")
 			}
@@ -42,15 +42,22 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 				return nil, nil, err
 			}
 		}
-		info, err := t.Probe(ctx, part.SourcePath)
-		if err != nil || info.Codec != "mp3" || part.SourceEndMS > info.Duration.Milliseconds()+500 {
+		// The ranges of one file sent back to back are read in one decode.
+		last := first + 1
+		for last < len(parts) && parts[last].SourcePath == parts[first].SourcePath &&
+			parts[last].StartMS == parts[last-1].EndMS && parts[last].SourceStartMS >= parts[last-1].SourceEndMS {
+			last++
+		}
+		run := parts[first:last]
+		info, err := t.Probe(ctx, run[0].SourcePath)
+		if err != nil || info.Codec != "mp3" || run[len(run)-1].SourceEndMS > info.Duration.Milliseconds()+500 {
 			return nil, nil, errors.New("batch source differs from registered audio")
 		}
-		activity[i], err = t.appendBatchPart(ctx, pcm, part)
-		if err != nil {
+		if err := t.appendBatchRun(ctx, pcm, run, activity[first:last]); err != nil {
 			return nil, nil, err
 		}
-		end = part.EndMS
+		end = run[len(run)-1].EndMS
+		first = last
 	}
 	if err := pcm.Close(); err != nil {
 		return nil, nil, err
@@ -74,32 +81,64 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 	return data, activity, nil
 }
 
-func (t MediaTools) appendBatchPart(ctx context.Context, pcm *os.File, part transcriptionbatch.Part) (transcriptionbatch.Activity, error) {
-	var activity transcriptionbatch.Activity
-	duration := part.EndMS - part.StartMS
+// seekPreroll is decoded and dropped before a range that starts inside a
+// file: MP3 frames depend on the ones before them, so the first tens of
+// milliseconds decoded right after a seek come out attenuated.
+const seekPreroll = 500
+
+// appendBatchRun decodes, once, the stretch of one file from the first part's
+// start to the last part's end, and writes only the parts' ranges: what lies
+// between them is read past. Activity is measured per part.
+func (t MediaTools) appendBatchRun(ctx context.Context, pcm *os.File, run []transcriptionbatch.Part, activity []transcriptionbatch.Activity) error {
+	from := max(run[0].SourceStartMS-seekPreroll, 0)
+	duration := run[len(run)-1].SourceEndMS - from
 	samples := strconv.FormatInt(duration*pcmSamplesPerMS, 10)
 	decode, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(decode, t.FFmpeg, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
-		"-ss", secondsArg(time.Duration(part.SourceStartMS)*time.Millisecond), "-i", part.SourcePath, "-map", "0:a:0",
+		"-ss", secondsArg(time.Duration(from)*time.Millisecond), "-i", run[0].SourcePath, "-map", "0:a:0",
 		"-af", fmt.Sprintf("aresample=16000,apad=whole_len=%s,atrim=end_sample=%s", samples, samples),
 		"-ac", "1", "-f", "s16le", "pipe:1")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return activity, err
+		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return activity, err
+		return err
 	}
+	cursor := from
+	for i, part := range run {
+		if skip := part.SourceStartMS - cursor; skip > 0 {
+			if _, err = io.CopyN(io.Discard, stdout, skip*pcmBytesPerMS); err != nil {
+				break
+			}
+		}
+		if activity[i], err = copyPart(stdout, pcm, part.SourceEndMS-part.SourceStartMS); err != nil {
+			break
+		}
+		cursor = part.SourceEndMS
+	}
+	if err != nil {
+		cancel()
+	}
+	if waitErr := cmd.Wait(); err != nil || waitErr != nil {
+		return errors.New("could not decode batch audio part")
+	}
+	return nil
+}
+
+// copyPart copies duration ms of PCM and measures where it is audible.
+func copyPart(stdout io.Reader, pcm io.Writer, duration int64) (transcriptionbatch.Activity, error) {
+	var activity transcriptionbatch.Activity
 	var buffer [20 * pcmBytesPerMS]byte
 	for at := int64(0); at < duration; at += 20 {
 		windowMS := min(duration-at, 20)
 		block := buffer[:windowMS*pcmBytesPerMS]
-		if _, err = io.ReadFull(stdout, block); err != nil {
-			break
+		if _, err := io.ReadFull(stdout, block); err != nil {
+			return activity, err
 		}
-		if _, err = pcm.Write(block); err != nil {
-			break
+		if _, err := pcm.Write(block); err != nil {
+			return activity, err
 		}
 		var energy int64
 		for sample := 0; sample < len(block); sample += 2 {
@@ -114,12 +153,6 @@ func (t MediaTools) appendBatchPart(ctx context.Context, pcm *os.File, part tran
 			}
 			activity.LastMS = at + windowMS
 		}
-	}
-	if err != nil {
-		cancel()
-	}
-	if waitErr := cmd.Wait(); err != nil || waitErr != nil {
-		return activity, errors.New("could not decode batch audio part")
 	}
 	return activity, nil
 }

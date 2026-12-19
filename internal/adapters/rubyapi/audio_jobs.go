@@ -40,7 +40,7 @@ func (c *Client) Claim(ctx context.Context) (*audiojobs.Job, error) {
 		}
 	}
 	// The browser's speech detection of a long recording carries up to a
-	// thousand intervals.
+	// thousand intervals and one bit per 96 ms frame (about 40 KB for 6 hours).
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&reply); err != nil {
 		return nil, fmt.Errorf("read job lease: %w", err)
 	}
@@ -85,10 +85,20 @@ func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job
 	var buffer bytes.Buffer
 	form := multipart.NewWriter(&buffer)
 	ranges := make([][2]int64, len(segments))
+	// Each material's ranges for recognition, relative to its start.
+	recognition := make([][][2]int64, len(segments))
 	for i, segment := range segments {
 		ranges[i] = [2]int64{segment.Interval.Start.Milliseconds(), segment.Interval.End.Milliseconds()}
+		recognition[i] = make([][2]int64, len(segment.Recognition))
+		for k, span := range segment.Recognition {
+			recognition[i][k] = [2]int64{span.Start.Milliseconds(), span.End.Milliseconds()}
+		}
 	}
 	raw, err := json.Marshal(ranges)
+	if err != nil {
+		return err
+	}
+	recognitionRaw, err := json.Marshal(recognition)
 	if err != nil {
 		return err
 	}
@@ -98,6 +108,9 @@ func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job
 		}
 	}
 	if err := form.WriteField("intervals", string(raw)); err != nil {
+		return err
+	}
+	if err := form.WriteField("recognition", string(recognitionRaw)); err != nil {
 		return err
 	}
 	var readers []io.Reader

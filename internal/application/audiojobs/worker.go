@@ -23,6 +23,10 @@ type SplitOptions struct {
 	MaximumDurationMS    int64   `json:"maximum_duration_ms"`
 	MaximumSegments      int     `json:"maximum_segments"`
 	MaximumSegmentMS     int64   `json:"maximum_segment_ms"`
+	// The speech kept before and after voiced spans in the audio sent for
+	// recognition. A Ruby that sends neither has every material sent whole.
+	RecognitionBeforeMS *int `json:"recognition_before_ms"`
+	RecognitionAfterMS  *int `json:"recognition_after_ms"`
 }
 
 type Job struct {
@@ -122,6 +126,11 @@ func (w Worker) settings(job Job) audiosplit.Settings {
 	} else if options.BrowserTranscription {
 		settings.MaximumSegmentDuration = 299 * time.Second
 	}
+	before, after := options.RecognitionBeforeMS, options.RecognitionAfterMS
+	if before != nil && after != nil && *before >= 0 && *after >= 0 {
+		settings.Recognition = audio.Recognition{Enabled: true,
+			Before: time.Duration(*before) * time.Millisecond, After: time.Duration(*after) * time.Millisecond}
+	}
 	return settings
 }
 
@@ -150,13 +159,12 @@ func (w Worker) process(ctx context.Context, job Job) error {
 	if err != nil {
 		return err
 	}
-	remaining := plan.Intervals[offset:]
-	parts := partition(remaining, settings.BitrateKbps)
+	parts := partition(plan.Intervals[offset:], settings.BitrateKbps)
 	if len(parts) == 0 {
 		return w.Queue.Complete(ctx, job, &offset, nil)
 	}
 	for i, part := range parts {
-		if err := w.sendPart(ctx, job, dir, part, offset, settings.BitrateKbps, i == len(parts)-1); err != nil {
+		if err := w.sendPart(ctx, job, dir, plan, offset, offset+len(part), settings.BitrateKbps, i == len(parts)-1); err != nil {
 			return err
 		}
 		offset += len(part)
@@ -164,10 +172,11 @@ func (w Worker) process(ctx context.Context, job Job) error {
 	return nil
 }
 
-func (w Worker) sendPart(ctx context.Context, job Job, dir string, part []audio.Interval, offset, bitrateKbps int, last bool) error {
+// sendPart encodes and sends the plan's segments from offset up to end.
+func (w Worker) sendPart(ctx context.Context, job Job, dir string, plan audiosplit.Plan, offset, end, bitrateKbps int, last bool) error {
 	ctx, cancel := context.WithTimeout(ctx, partTimeout)
 	defer cancel()
-	segments, err := w.Splitter.Encode(ctx, job.SourcePath, dir, part, offset, bitrateKbps)
+	segments, err := w.Splitter.Encode(ctx, job.SourcePath, dir, plan, offset, end, bitrateKbps)
 	// Staged files of a part are removed once it is sent (or failed), so the
 	// disk holds at most one part.
 	defer func() {
@@ -187,7 +196,7 @@ func (w Worker) sendPart(ctx context.Context, job Job, dir string, part []audio.
 func (w Worker) completeAtOnce(ctx context.Context, job Job, dir string, plan audiosplit.Plan, bitrateKbps int) error {
 	ctx, cancel := context.WithTimeout(ctx, partTimeout)
 	defer cancel()
-	segments, err := w.Splitter.Encode(ctx, job.SourcePath, dir, plan.Intervals, 0, bitrateKbps)
+	segments, err := w.Splitter.Encode(ctx, job.SourcePath, dir, plan, 0, len(plan.Intervals), bitrateKbps)
 	if err != nil {
 		return err
 	}
