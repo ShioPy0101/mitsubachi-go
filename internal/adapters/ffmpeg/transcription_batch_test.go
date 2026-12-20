@@ -93,3 +93,27 @@ func TestRenderBatchReadsTheRangesOfOneFileInOneDecodeAndLeavesThePauseOut(t *te
 		t.Fatalf("rendered audio has %d PCM bytes, want %d: %v", len(decoded), 1000*pcmBytesPerMS, err)
 	}
 }
+
+func TestRenderBatchReadsARangeOfASourceInAnyFormat(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	source := filepath.Join(t.TempDir(), "source.wav")
+	// A tone at 5.0-5.4 s of an otherwise silent 8 s recording.
+	filter := `aevalsrc=if(between(t\,5\,5.4)\,0.3*sin(600*2*PI*t)\,0):s=44100:d=8`
+	if data, err := exec.Command(ffmpeg, "-v", "error", "-f", "lavfi", "-i", filter, source).CombinedOutput(); err != nil {
+		t.Fatalf("create fixture: %v %s", err, data)
+	}
+	media := MediaTools{FFmpeg: ffmpeg, FFprobe: ffprobe}
+	_, activity, err := media.RenderTranscriptionBatch(context.Background(), []transcriptionbatch.Part{
+		{SegmentID: 1, SourcePath: source, EndMS: 600, SourceStartMS: 4900, SourceEndMS: 5500},
+	})
+	if err != nil || !activity[0].Audible || activity[0].FirstMS < 80 || activity[0].FirstMS > 120 || activity[0].LastMS > 520 {
+		t.Fatalf("activity %+v, error %v", activity, err)
+	}
+}

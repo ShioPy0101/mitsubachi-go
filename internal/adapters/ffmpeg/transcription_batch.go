@@ -49,8 +49,10 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 			last++
 		}
 		run := parts[first:last]
+		// A source kept as it is (naming only) may be any audio format Ruby
+		// accepts; a material file is MP3.
 		info, err := t.Probe(ctx, run[0].SourcePath)
-		if err != nil || info.Codec != "mp3" || run[len(run)-1].SourceEndMS > info.Duration.Milliseconds()+500 {
+		if err != nil || run[len(run)-1].SourceEndMS > info.Duration.Milliseconds()+500 {
 			return nil, nil, errors.New("batch source differs from registered audio")
 		}
 		if err := t.appendBatchRun(ctx, pcm, run, activity[first:last]); err != nil {

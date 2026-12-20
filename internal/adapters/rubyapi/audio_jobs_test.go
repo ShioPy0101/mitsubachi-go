@@ -128,3 +128,33 @@ func TestAppendSendsTheOffsetBeforeThePart(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRangesOfASourceAreSentWithoutFiles(t *testing.T) {
+	client := &Client{http: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		reader, err := req.MultipartReader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields []string
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields = append(fields, part.FormName())
+		}
+		if strings.Join(fields, ",") != "offset,intervals,recognition" {
+			t.Fatalf("fields %v", fields)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}}
+	segments := []audiosplit.Segment{{Interval: audio.Interval{Start: time.Second, End: 2 * time.Second},
+		Recognition: []audio.Interval{{End: time.Second}}}}
+	offset := 0
+	if err := client.Complete(t.Context(), audiojobs.Job{ID: 12, Token: "lease"}, &offset, segments); err != nil {
+		t.Fatal(err)
+	}
+}

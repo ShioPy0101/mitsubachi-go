@@ -27,6 +27,9 @@ type SplitOptions struct {
 	// recognition. A Ruby that sends neither has every material sent whole.
 	RecognitionBeforeMS *int `json:"recognition_before_ms"`
 	RecognitionAfterMS  *int `json:"recognition_after_ms"`
+	// NamingOnly keeps the source as it is: the segments are ranges of it,
+	// sent without files, and nothing is encoded.
+	NamingOnly bool `json:"naming_only"`
 }
 
 type Job struct {
@@ -152,8 +155,12 @@ func (w Worker) process(ctx context.Context, job Job) error {
 			return err
 		}
 	}
+	encode := w.Splitter.Encode
+	if job.SplitOptions != nil && job.SplitOptions.NamingOnly {
+		encode = describe
+	}
 	if job.Published == nil {
-		return w.completeAtOnce(ctx, job, dir, plan, settings.BitrateKbps)
+		return w.completeAtOnce(ctx, job, dir, encode, plan, settings.BitrateKbps)
 	}
 	offset, err := resume(plan.Intervals, *job.Published)
 	if err != nil {
@@ -164,7 +171,7 @@ func (w Worker) process(ctx context.Context, job Job) error {
 		return w.Queue.Complete(ctx, job, &offset, nil)
 	}
 	for i, part := range parts {
-		if err := w.sendPart(ctx, job, dir, plan, offset, offset+len(part), settings.BitrateKbps, i == len(parts)-1); err != nil {
+		if err := w.sendPart(ctx, job, dir, encode, plan, offset, offset+len(part), settings.BitrateKbps, i == len(parts)-1); err != nil {
 			return err
 		}
 		offset += len(part)
@@ -172,16 +179,36 @@ func (w Worker) process(ctx context.Context, job Job) error {
 	return nil
 }
 
-// sendPart encodes and sends the plan's segments from offset up to end.
-func (w Worker) sendPart(ctx context.Context, job Job, dir string, plan audiosplit.Plan, offset, end, bitrateKbps int, last bool) error {
+// encoder makes the segments of a part: Splitter.Encode writes their files,
+// describe only names the ranges of the source.
+type encoder func(ctx context.Context, source, dir string, plan audiosplit.Plan, first, end, bitrateKbps int) ([]audiosplit.Segment, error)
+
+// describe gives the plan's segments from first up to end as ranges of the
+// source, without files, for a job that keeps the source as it is.
+func describe(_ context.Context, _, _ string, plan audiosplit.Plan, first, end, _ int) ([]audiosplit.Segment, error) {
+	segments := make([]audiosplit.Segment, 0, end-first)
+	for i := first; i < end; i++ {
+		segment := audiosplit.Segment{Interval: plan.Intervals[i]}
+		if i < len(plan.Recognition) {
+			segment.Recognition = plan.Recognition[i]
+		}
+		segments = append(segments, segment)
+	}
+	return segments, nil
+}
+
+// sendPart makes and sends the plan's segments from offset up to end.
+func (w Worker) sendPart(ctx context.Context, job Job, dir string, encode encoder, plan audiosplit.Plan, offset, end, bitrateKbps int, last bool) error {
 	ctx, cancel := context.WithTimeout(ctx, partTimeout)
 	defer cancel()
-	segments, err := w.Splitter.Encode(ctx, job.SourcePath, dir, plan, offset, end, bitrateKbps)
+	segments, err := encode(ctx, job.SourcePath, dir, plan, offset, end, bitrateKbps)
 	// Staged files of a part are removed once it is sent (or failed), so the
 	// disk holds at most one part.
 	defer func() {
 		for _, segment := range segments {
-			_ = os.Remove(segment.Path)
+			if segment.Path != "" {
+				_ = os.Remove(segment.Path)
+			}
 		}
 	}()
 	if err != nil {
@@ -193,10 +220,10 @@ func (w Worker) sendPart(ctx context.Context, job Job, dir string, plan audiospl
 	return w.Queue.Append(ctx, job, offset, segments)
 }
 
-func (w Worker) completeAtOnce(ctx context.Context, job Job, dir string, plan audiosplit.Plan, bitrateKbps int) error {
+func (w Worker) completeAtOnce(ctx context.Context, job Job, dir string, encode encoder, plan audiosplit.Plan, bitrateKbps int) error {
 	ctx, cancel := context.WithTimeout(ctx, partTimeout)
 	defer cancel()
-	segments, err := w.Splitter.Encode(ctx, job.SourcePath, dir, plan, 0, len(plan.Intervals), bitrateKbps)
+	segments, err := encode(ctx, job.SourcePath, dir, plan, 0, len(plan.Intervals), bitrateKbps)
 	if err != nil {
 		return err
 	}

@@ -121,6 +121,10 @@ func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job
 		buffer.Reset()
 	}
 	for _, segment := range segments {
+		// A segment that is a range of the source has no file to send.
+		if segment.Path == "" {
+			continue
+		}
 		if _, err := form.CreateFormFile("files[]", filepath.Base(segment.Path)); err != nil {
 			return err
 		}
