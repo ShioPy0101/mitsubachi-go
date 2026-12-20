@@ -27,13 +27,13 @@ func TestExportDisjointSourceRanges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	for _, caseInfo := range []struct {
-		layout, format string
-		channels       int
-	}{{"stereo", "mp3", 2}, {"5.1", "flac", 6}} {
-		t.Run(caseInfo.layout, func(t *testing.T) {
+		layout, format, codec string
+		channels              int
+	}{{"stereo", "mp3", "pcm_s16le", 2}, {"5.1", "flac", "pcm_s16le", 6}, {"5.1", "wav", "pcm_f32le", 6}} {
+		t.Run(caseInfo.layout+"/"+caseInfo.format, func(t *testing.T) {
 			root := t.TempDir()
 			src := filepath.Join(root, "source.wav")
-			if data, err := exec.CommandContext(ctx, ff, "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl="+caseInfo.layout, "-t", "8", "-c:a", "pcm_s16le", src).CombinedOutput(); err != nil {
+			if data, err := exec.CommandContext(ctx, ff, "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl="+caseInfo.layout, "-t", "8", "-c:a", caseInfo.codec, src).CombinedOutput(); err != nil {
 				t.Fatalf("fixture: %v %s", err, data)
 			}
 			meta, err := media.Probe(ctx, src)

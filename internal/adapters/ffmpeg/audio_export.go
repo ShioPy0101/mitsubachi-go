@@ -20,7 +20,14 @@ func ExportFormat(meta audio.Metadata) string {
 			return "mp3"
 		}
 	}
-	return "flac"
+	// FLAC encodes at most 24 bits per sample in the supported FFmpeg.
+	// Keep full-width integer and floating-point PCM in a lossless WAV.
+	switch meta.Codec {
+	case "pcm_s32le", "pcm_s32be", "pcm_f32le", "pcm_f32be", "pcm_f64le", "pcm_f64be":
+		return "wav"
+	default:
+		return "flac"
+	}
 }
 
 // Export streams disjoint source intervals through a single final encoder.
@@ -29,13 +36,25 @@ func (t MediaTools) Export(ctx context.Context, source string, meta audio.Metada
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rate, channels := strconv.Itoa(meta.SampleRate), strconv.Itoa(meta.Channels)
-	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-threads", "1", "-f", "s32le", "-ar", rate, "-ac", channels}
+	pcmFormat := "s32le"
+	format := ExportFormat(meta)
+	if format == "wav" {
+		switch meta.Codec {
+		case "pcm_f32le", "pcm_f32be":
+			pcmFormat = "f32le"
+		case "pcm_f64le", "pcm_f64be":
+			pcmFormat = "f64le"
+		}
+	}
+	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-threads", "1", "-f", pcmFormat, "-ar", rate, "-ac", channels}
 	if meta.ChannelLayout != "" {
 		args = append(args, "-channel_layout", meta.ChannelLayout)
 	}
 	args = append(args, "-i", "pipe:0", "-map", "0:a:0", "-threads", "1")
-	if ExportFormat(meta) == "mp3" {
+	if format == "mp3" {
 		args = append(args, "-c:a", "libmp3lame", "-q:a", "2", "-write_xing", "0", "-f", "mp3")
+	} else if format == "wav" {
+		args = append(args, "-c:a", "pcm_"+pcmFormat, "-rf64", "auto", "-f", "wav")
 	} else {
 		args = append(args, "-c:a", "flac", "-f", "flac")
 	}
@@ -57,7 +76,7 @@ func (t MediaTools) Export(ctx context.Context, source string, meta audio.Metada
 			// Accurate input seek discards keyframe preroll. The additional trim
 			// avoids cutting MP3 decoder priming at the requested boundary.
 			filter := fmt.Sprintf("atrim=start=%s:duration=%s,asetpts=PTS-STARTPTS", secondsArg(preroll), secondsArg(interval.End-interval.Start))
-			decoder := exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-threads", "1", "-protocol_whitelist", "file", "-ss", secondsArg(interval.Start-preroll), "-i", source, "-map", "0:a:0", "-t", secondsArg(interval.End-interval.Start), "-af", filter, "-threads", "1", "-ar", rate, "-ac", channels, "-c:a", "pcm_s32le", "-f", "s32le", "pipe:1")
+			decoder := exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-threads", "1", "-protocol_whitelist", "file", "-ss", secondsArg(interval.Start-preroll), "-i", source, "-map", "0:a:0", "-t", secondsArg(interval.End-interval.Start), "-af", filter, "-threads", "1", "-ar", rate, "-ac", channels, "-c:a", "pcm_"+pcmFormat, "-f", pcmFormat, "pipe:1")
 			decoder.Stdout = in
 			if err := decoder.Run(); err != nil {
 				feed <- fmt.Errorf("decode selected interval: %w", err)

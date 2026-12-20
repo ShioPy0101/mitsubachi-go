@@ -81,6 +81,8 @@ func (s exporter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	contentType := "audio/mpeg"
 	if format == "flac" {
 		contentType = "audio/flac"
+	} else if format == "wav" {
+		contentType = "audio/wav"
 	}
 	name := strings.Map(func(r rune) rune {
 		if r < 32 || r == '/' || r == '\\' {
