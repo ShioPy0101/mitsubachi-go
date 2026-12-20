@@ -57,11 +57,11 @@ func TestDispatchAcceleratesCombinedRequestsAndSeparatesDifferentSpeeds(t *testi
 	if claimed, err := worker.RunOne(t.Context()); !claimed || err != nil {
 		t.Fatalf("claimed=%t err=%v", claimed, err)
 	}
-	if len(gateway.requests) != 1 || gateway.requests[0][2].StartMS != 1125 {
+	if len(gateway.requests) != 1 || gateway.requests[0][2].StartMS != 1375 {
 		t.Fatalf("sent timeline: %+v", gateway.requests)
 	}
 	first, second := queue.results[1], queue.results[2]
-	if first.SpeedInputMS != 2000 || first.SpeedOutputMS != 1000 || second.SpeedInputMS != 1500 || second.SpeedOutputMS != 750 || second.RequestAudioMS != 1875 || second.Parts[0].Timestamps[0].Start != 0.02 {
+	if first.SpeedInputMS != 2000 || first.SpeedOutputMS != 1125 || second.SpeedInputMS != 1500 || second.SpeedOutputMS != 750 || second.RequestAudioMS != 2125 || second.Parts[0].Timestamps[0].Start != 0.02 {
 		t.Fatalf("restored results: %+v %+v", first, second)
 	}
 	jobs[1].AudioSpeed = 1.25
@@ -140,11 +140,11 @@ type selectiveMedia struct {
 	calls  [][]Part
 }
 
-func (m *selectiveMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
+func (m *selectiveMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part, speed audio.PlaybackSpeed) (RenderedBatch, error) {
 	m.calls = append(m.calls, parts)
 	for _, part := range parts {
 		if part.SegmentID == m.broken {
-			return nil, nil, errors.New("decode failed")
+			return RenderedBatch{}, errors.New("decode failed")
 		}
 	}
 	return fakeMedia{}.RenderTranscriptionBatch(ctx, parts, speed)
@@ -227,8 +227,8 @@ func TestDispatchStoresSilentMaterialsAsSilenceWithoutCallingTheProvider(t *test
 
 type silentMedia struct{}
 
-func (silentMedia) RenderTranscriptionBatch(_ context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
-	return []byte("mp3"), make([]Activity, len(parts)), nil
+func (silentMedia) RenderTranscriptionBatch(_ context.Context, parts []Part, speed audio.PlaybackSpeed) (RenderedBatch, error) {
+	return RenderedBatch{Audio: []byte("mp3"), Activity: make([]Activity, len(parts)), Parts: idealParts(parts, speed)}, nil
 }
 
 func TestCombineKeepsEveryBatchInsideTheProviderLimit(t *testing.T) {

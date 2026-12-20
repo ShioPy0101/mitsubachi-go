@@ -79,11 +79,12 @@ func (w Worker) send(ctx context.Context, dispatch Dispatch, r *reports) string 
 		return alone("too_long", jobs)
 	}
 	if checker, ok := w.Gateway.(QuotaChecker); ok {
-		if err := checker.CheckBatchQuota(work, jobs[0].AudioSpeed.SentMS(groupDuration(jobs))); err != nil {
+		parts, _ := combine(jobs)
+		if err := checker.CheckBatchQuota(work, estimatedSentMS(parts, jobs[0].AudioSpeed)); err != nil {
 			if splitOnRejection(err) {
 				return alone("above_quota", jobs)
 			}
-			return failAll(jobs, func(job Job) Failure { return job.gatewayFailure(err) }, err)
+			return failAll(jobs, func(job Job) Failure { return job.gatewayFailure(err, 0) }, err)
 		}
 	}
 	// Permit before rendering: audio of a batch whose job was withdrawn or
@@ -115,7 +116,7 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 	parts, owners := combine(jobs)
 	duration := groupDuration(jobs)
 	rendering := time.Now()
-	audio, activity, err := w.Media.RenderTranscriptionBatch(work, parts, jobs[0].AudioSpeed)
+	rendered, err := w.Media.RenderTranscriptionBatch(work, parts, jobs[0].AudioSpeed)
 	renderMS := time.Since(rendering).Milliseconds()
 	if err != nil {
 		if ctx.Err() != nil || work.Err() != nil || len(jobs) == 1 {
@@ -130,13 +131,22 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 		}
 		return "split:prepare_failed"
 	}
+	if rendered.DurationMS() > MaximumMS-1000 {
+		if len(jobs) > 1 {
+			for _, job := range jobs {
+				w.runAlone(ctx, job, r)
+			}
+			return "split:rendered_too_long"
+		}
+		return failAll(func(job Job) Failure { return job.renderedTooLong(rendered.DurationMS()) }, errors.New("rendered recognition audio exceeds batch limit"))
+	}
 	var transcript Transcript
 	sending := false
-	for _, part := range activity {
+	for _, part := range rendered.Activity {
 		if part.Audible {
 			sending = true
 			transcribing := time.Now()
-			transcript, err = w.transcribeAtSpeed(work, audio, parts, activity, jobs[0].AudioSpeed)
+			transcript, err = w.transcribeRendered(work, parts, rendered)
 			transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
 			break
 		}
@@ -145,8 +155,18 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 	measured := func(job Job) Metrics {
 		metrics := Metrics{RenderMS: renderMS, TranscribeMS: transcript.TranscribeMS}
 		if sending {
-			sentMS := job.AudioSpeed.SentMS(job.DurationMS)
-			metrics.sent(err, sentMS, job.AudioSpeed.SentMS(duration))
+			var first, last int64
+			for i, owner := range owners {
+				if jobs[owner].ID != job.ID {
+					continue
+				}
+				if last == 0 {
+					first = rendered.Parts[i].StartMS
+				}
+				last = rendered.Parts[i].EndMS
+			}
+			sentMS := last - first
+			metrics.sent(err, sentMS, rendered.DurationMS())
 			metrics.PlaybackMetrics.Add(job.AudioSpeed, job.DurationMS, sentMS)
 		}
 		return metrics
@@ -159,14 +179,14 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 			return "split:above_quota"
 		}
 		return failAll(func(job Job) Failure {
-			fail := job.gatewayFailure(err)
 			m := measured(job)
+			fail := job.gatewayFailure(err, m.SpeedOutputMS)
 			fail.RenderMS, fail.TranscribeMS, fail.SentAudioMS, fail.RequestAudioMS = m.RenderMS, m.TranscribeMS, m.SentAudioMS, m.RequestAudioMS
 			fail.PlaybackMetrics = m.PlaybackMetrics
 			return fail
 		}, err)
 	}
-	results, ambiguous, err := distribute(parts, activity, transcript.Words, duration)
+	results, ambiguous, err := distribute(parts, rendered.Activity, transcript.Words, duration)
 	if err != nil {
 		return failAll(func(job Job) Failure {
 			metrics := measured(job)

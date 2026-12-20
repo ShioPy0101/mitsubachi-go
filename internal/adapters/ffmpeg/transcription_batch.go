@@ -19,19 +19,19 @@ import (
 const pcmSamplesPerMS = 16
 const pcmBytesPerMS = pcmSamplesPerMS * 2
 
-func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transcriptionbatch.Part, speed audio.PlaybackSpeed) ([]byte, []transcriptionbatch.Activity, error) {
+func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transcriptionbatch.Part, speed audio.PlaybackSpeed) (transcriptionbatch.RenderedBatch, error) {
 	if !speed.Valid() {
-		return nil, nil, errors.New("invalid recognition playback speed")
+		return transcriptionbatch.RenderedBatch{}, errors.New("invalid recognition playback speed")
 	}
 	dir, err := os.MkdirTemp("", "mitsubachi-batch-transcription-")
 	if err != nil {
-		return nil, nil, err
+		return transcriptionbatch.RenderedBatch{}, err
 	}
 	defer os.RemoveAll(dir)
 	pcmPath := filepath.Join(dir, "batch.pcm")
 	pcm, err := os.OpenFile(pcmPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
-		return nil, nil, err
+		return transcriptionbatch.RenderedBatch{}, err
 	}
 	defer pcm.Close()
 
@@ -40,10 +40,10 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 	for first := 0; first < len(parts); {
 		if gap := parts[first].StartMS - end; gap > 0 {
 			if gap > 1000 {
-				return nil, nil, errors.New("invalid batch audio padding")
+				return transcriptionbatch.RenderedBatch{}, errors.New("invalid batch audio padding")
 			}
 			if _, err := pcm.Write(make([]byte, gap*pcmBytesPerMS)); err != nil {
-				return nil, nil, err
+				return transcriptionbatch.RenderedBatch{}, err
 			}
 		}
 		// The ranges of one file sent back to back are read in one decode.
@@ -57,37 +57,91 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 		// accepts; a material file is MP3.
 		info, err := t.Probe(ctx, run[0].SourcePath)
 		if err != nil || run[len(run)-1].SourceEndMS > info.Duration.Milliseconds()+500 {
-			return nil, nil, errors.New("batch source differs from registered audio")
+			return transcriptionbatch.RenderedBatch{}, errors.New("batch source differs from registered audio")
 		}
 		if err := t.appendBatchRun(ctx, pcm, run, activity[first:last]); err != nil {
-			return nil, nil, err
+			return transcriptionbatch.RenderedBatch{}, err
 		}
 		end = run[len(run)-1].EndMS
 		first = last
 	}
 	if err := pcm.Close(); err != nil {
-		return nil, nil, err
+		return transcriptionbatch.RenderedBatch{}, err
+	}
+	sent := append([]transcriptionbatch.Part(nil), parts...)
+	if speed.Value() != 1 {
+		scaledPath := filepath.Join(dir, "tempo.pcm")
+		sent, err = t.stretchBatch(ctx, pcmPath, scaledPath, parts, speed)
+		if err != nil {
+			return transcriptionbatch.RenderedBatch{}, err
+		}
+		pcmPath = scaledPath
 	}
 	encoded := filepath.Join(dir, "batch.mp3")
-	args := []string{"-nostdin", "-v", "error", "-n", "-xerror", "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", pcmPath}
-	if speed.Value() != 1 {
-		args = append(args, "-af", tempoFilter(speed, end))
-	}
-	args = append(args, "-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", "32k", "-write_xing", "1", "-f", "mp3", encoded)
+	args := []string{"-nostdin", "-v", "error", "-n", "-xerror", "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", pcmPath,
+		"-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", "32k", "-write_xing", "1", "-f", "mp3", encoded}
 	cmd := exec.CommandContext(ctx, t.FFmpeg, args...)
 	if err := cmd.Run(); err != nil {
-		return nil, nil, errors.New("could not encode batch audio")
+		return transcriptionbatch.RenderedBatch{}, errors.New("could not encode batch audio")
 	}
 	file, err := os.Open(encoded)
 	if err != nil {
-		return nil, nil, err
+		return transcriptionbatch.RenderedBatch{}, err
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, transcriptionbatch.MaximumAudioBytes+1))
 	if err != nil || len(data) == 0 || len(data) > transcriptionbatch.MaximumAudioBytes {
-		return nil, nil, errors.New("encoded batch audio exceeds its byte limit")
+		return transcriptionbatch.RenderedBatch{}, errors.New("encoded batch audio exceeds its byte limit")
 	}
-	return data, activity, nil
+	return transcriptionbatch.RenderedBatch{Audio: data, Parts: sent, Activity: activity}, nil
+}
+
+// stretchBatch anchors every material separately and writes the unchanged padding
+// as actual zeros. Contiguous recognition ranges within one material are still
+// stretched jointly, preserving natural transitions at the joins.
+func (t MediaTools) stretchBatch(ctx context.Context, path, destination string, parts []transcriptionbatch.Part, speed audio.PlaybackSpeed) ([]transcriptionbatch.Part, error) {
+	input, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer output.Close()
+
+	sent := append([]transcriptionbatch.Part(nil), parts...)
+	var originalEnd, sentEnd int64
+	for first := 0; first < len(parts); {
+		start := parts[first].StartMS
+		gap := start - originalEnd
+		if gap > 0 {
+			if _, err := output.Write(make([]byte, gap*pcmBytesPerMS)); err != nil {
+				return nil, err
+			}
+			sentEnd += gap
+		}
+		last := first + 1
+		for last < len(parts) && parts[last].SegmentID == parts[first].SegmentID &&
+			parts[last].StartMS == parts[last-1].EndMS {
+			last++
+		}
+		originalEnd = parts[last-1].EndMS
+		length := originalEnd - start
+		reader := io.NewSectionReader(input, start*pcmBytesPerMS, length*pcmBytesPerMS)
+		actual, err := t.stretchPCM(ctx, reader, output, length, speed)
+		if err != nil {
+			return nil, err
+		}
+		for i := first; i < last; i++ {
+			sent[i].StartMS = sentEnd + audio.ScaleMS(parts[i].StartMS-start, actual, length)
+			sent[i].EndMS = sentEnd + audio.ScaleMS(parts[i].EndMS-start, actual, length)
+		}
+		sentEnd += actual
+		first = last
+	}
+	return sent, output.Close()
 }
 
 // seekPreroll is decoded and dropped before a range that starts inside a
@@ -159,7 +213,7 @@ func copyPart(stdout io.Reader, pcm io.Writer, duration int64) (transcriptionbat
 			value := int64(int16(binary.LittleEndian.Uint16(block[sample:])))
 			energy += value * value
 			index := at*pcmSamplesPerMS + int64(sample/2)
-			if ramp := min(index, total-1-index); ramp < fadeSamples {
+			if ramp := min(index, total-1-index); total > 2*fadeSamples && ramp < fadeSamples {
 				binary.LittleEndian.PutUint16(block[sample:], uint16(int16(value*ramp/fadeSamples)))
 			}
 		}

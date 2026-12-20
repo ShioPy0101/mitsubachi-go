@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/transcriptionbatch"
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
@@ -122,51 +123,67 @@ func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, i
 	return nil
 }
 
-// EncodeRangesMP3 decodes source once from shortly before the first range and
-// joins the ranges, in order and without gaps, into one mono MP3. The preroll
-// keeps the decoder's start-up out of the first range (see seekPreroll).
-func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) error {
+// EncodeRangesMP3 uses the same sample-aligned 16 kHz PCM composition as
+// Gemini. Whisper sends only one material at a time, so there is one tempo
+// conversion. Return the actual decoded duration for timestamp restoration.
+func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) (int64, error) {
 	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || len(ranges) == 0 || !speed.Valid() || bitrateKbps < 8 || bitrateKbps > 320 {
-		return fmt.Errorf("invalid MP3 encoding settings")
+		return 0, fmt.Errorf("invalid MP3 encoding settings")
 	}
-	cursor := time.Duration(0)
-	var length time.Duration
+	var cursor time.Duration
+	var length int64
+	parts := make([]transcriptionbatch.Part, 0, len(ranges))
 	for _, interval := range ranges {
-		if interval.Start < cursor || interval.End <= interval.Start {
-			return fmt.Errorf("invalid MP3 encoding ranges")
+		if interval.Start < cursor || interval.End <= interval.Start || interval.End.Milliseconds() <= interval.Start.Milliseconds() {
+			return 0, fmt.Errorf("invalid MP3 encoding ranges")
 		}
-		length += interval.End - interval.Start
+		start, end := interval.Start.Milliseconds(), interval.End.Milliseconds()
+		parts = append(parts, transcriptionbatch.Part{SegmentID: 1, SourcePath: source, StartMS: length,
+			EndMS: length + end - start, SourceStartMS: start, SourceEndMS: end})
+		length += end - start
 		cursor = interval.End
 	}
-	from := max(ranges[0].Start-seekPreroll*time.Millisecond, 0)
-	var filter strings.Builder
-	for i, interval := range ranges {
-		fmt.Fprintf(&filter, "[0:a:0]atrim=start=%s:end=%s,asetpts=PTS-STARTPTS", secondsArg(interval.Start-from), secondsArg(interval.End-from))
-		// A short fade at each end keeps the joins from clicking (see fadeSamples).
-		if length := interval.End - interval.Start; length > 2*rangeFade {
-			fmt.Fprintf(&filter, ",afade=t=in:d=%s,afade=t=out:st=%s:d=%s", secondsArg(rangeFade), secondsArg(length-rangeFade), secondsArg(rangeFade))
-		}
-		fmt.Fprintf(&filter, "[a%d];", i)
+	dir, err := os.MkdirTemp("", "mitsubachi-recognition-")
+	if err != nil {
+		return 0, err
 	}
-	for i := range ranges {
-		fmt.Fprintf(&filter, "[a%d]", i)
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "source.pcm")
+	pcm, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return 0, err
 	}
-	fmt.Fprintf(&filter, "concat=n=%d:v=0:a=1", len(ranges))
+	defer pcm.Close()
+	if err := t.appendBatchRun(ctx, pcm, parts, make([]transcriptionbatch.Activity, len(parts))); err != nil {
+		return 0, err
+	}
+	sentMS := length
 	if speed.Value() != 1 {
-		fmt.Fprintf(&filter, ",%s", tempoFilter(speed, length.Milliseconds()))
+		if _, err := pcm.Seek(0, 0); err != nil {
+			return 0, err
+		}
+		path = filepath.Join(dir, "tempo.pcm")
+		scaled, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			return 0, err
+		}
+		sentMS, err = t.stretchPCM(ctx, pcm, scaled, length, speed)
+		closeErr := scaled.Close()
+		if err != nil {
+			return 0, err
+		}
+		if closeErr != nil {
+			return 0, closeErr
+		}
 	}
-	filter.WriteString("[out]")
-	cmd := exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-		"-n", "-xerror", "-protocol_whitelist", "file", "-ss", secondsArg(from), "-t", secondsArg(cursor-from), "-i", source,
-		"-filter_complex", filter.String(), "-map", "[out]", "-map_metadata", "-1", "-ac", "1",
-		"-c:a", "libmp3lame", "-b:a", strconv.Itoa(bitrateKbps)+"k", "-f", "mp3", destination)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("encode MP3 ranges: %w: %s", err, strings.TrimSpace(string(output)))
+	cmd := exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-v", "error", "-n", "-xerror",
+		"-f", "s16le", "-ar", "16000", "-ac", "1", "-i", path, "-map_metadata", "-1",
+		"-c:a", "libmp3lame", "-b:a", strconv.Itoa(bitrateKbps)+"k", "-write_xing", "1", "-f", "mp3", destination)
+	if err := cmd.Run(); err != nil {
+		return 0, fmt.Errorf("encode MP3 ranges: %w", err)
 	}
-	return nil
+	return sentMS, nil
 }
-
-const rangeFade = 3 * time.Millisecond
 
 func secondsArg(duration time.Duration) string {
 	return strconv.FormatFloat(duration.Seconds(), 'f', 6, 64)

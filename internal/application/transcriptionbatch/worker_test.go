@@ -39,6 +39,18 @@ func TestDistributeUsesOffsetsAndNeverAssignsPaddingButKeepsWordsInQuietParts(t 
 	}
 }
 
+func TestDistributeDoesNotGuessWhichMaterialOwnsABoundaryWord(t *testing.T) {
+	parts := []Part{
+		{SegmentID: 1, EndMS: 1000, SourceEndMS: 1000},
+		{SegmentID: 2, StartMS: 1250, EndMS: 2250, SourceEndMS: 1000},
+	}
+	got, ambiguous, err := distribute(parts, []Activity{{Audible: true}, {Audible: true}},
+		[]Word{{StartMS: 900, EndMS: 1500, Text: "不明"}}, 2250)
+	if err != nil || !reflect.DeepEqual(ambiguous, []bool{true, true}) || got[0].Text != "" || got[1].Text != "" {
+		t.Fatalf("boundary word was assigned: %+v %v %v", got, ambiguous, err)
+	}
+}
+
 func TestDistributeStoresAudiblePartsWithoutWordsAsEmptyResults(t *testing.T) {
 	// Energy marks a chime or noise as audible. Gemini answered the whole batch,
 	// so a part that received no words has no speech; it is not incomplete.
@@ -233,12 +245,12 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 
 type fakeMedia struct{}
 
-func (fakeMedia) RenderTranscriptionBatch(_ context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
+func (fakeMedia) RenderTranscriptionBatch(_ context.Context, parts []Part, speed audio.PlaybackSpeed) (RenderedBatch, error) {
 	activity := make([]Activity, len(parts))
 	for i := range activity {
 		activity[i].Audible = true
 	}
-	return []byte("mp3"), activity, nil
+	return RenderedBatch{Audio: []byte("mp3"), Activity: activity, Parts: idealParts(parts, speed)}, nil
 }
 
 type fakeProvider struct {
@@ -392,7 +404,7 @@ type countingMedia struct {
 	renders int
 }
 
-func (m *countingMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
+func (m *countingMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part, speed audio.PlaybackSpeed) (RenderedBatch, error) {
 	m.renders++
 	return m.fakeMedia.RenderTranscriptionBatch(ctx, parts, speed)
 }

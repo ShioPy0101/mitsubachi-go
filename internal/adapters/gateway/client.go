@@ -142,7 +142,10 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 		NoSpeech  *bool                      `json:"no_speech"`
 		RequestID string                     `json:"request_id"`
 	}
-	var headers http.Header
+	headers := http.Header{}
+	if len(parts) > 0 {
+		headers.Set("X-Recognition-Duration-Ms", strconv.FormatInt(parts[len(parts)-1].EndMS, 10))
+	}
 	if c.devkit {
 		// Only the loopback mock uses the hints to return synthetic words at
 		// the expected locations. Real inference never consumes these hints.
@@ -164,7 +167,7 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 		for _, mark := range marks {
 			positions = append(positions, strconv.FormatInt(mark[0], 10)+":"+strconv.FormatInt(mark[1], 10))
 		}
-		headers = http.Header{"X-Devkit-Batch-Marks": []string{strings.Join(positions, ",")}}
+		headers.Set("X-Devkit-Batch-Marks", strings.Join(positions, ","))
 	}
 	err := c.requestWithHeaders(ctx, batchPath, "audio/mpeg", data, headers, &result)
 	c.capture("batch", data, parts, result.RequestID, err)

@@ -93,8 +93,8 @@ func TestPermitFailureIsTransient(t *testing.T) {
 
 type failingMedia struct{}
 
-func (failingMedia) RenderTranscriptionBatch(context.Context, []Part, audio.PlaybackSpeed) ([]byte, []Activity, error) {
-	return nil, nil, errors.New("could not decode batch audio part")
+func (failingMedia) RenderTranscriptionBatch(context.Context, []Part, audio.PlaybackSpeed) (RenderedBatch, error) {
+	return RenderedBatch{}, errors.New("could not decode batch audio part")
 }
 
 func TestUndecodableSourcesFailWithoutCallingGemini(t *testing.T) {

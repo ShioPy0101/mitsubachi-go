@@ -18,11 +18,26 @@ func (speed PlaybackSpeed) Valid() bool {
 }
 
 func (speed PlaybackSpeed) SentMS(original int64) int64 {
-	return int64(math.Round(float64(original) / speed.Value()))
+	rate := int64(math.Round(speed.Value() * 100))
+	if float64(rate)/100 != speed.Value() {
+		return int64(math.Round(float64(original) / speed.Value()))
+	}
+	return ScaleMS(original, 100, rate)
 }
 
 func (speed PlaybackSpeed) OriginalMS(sent int64) int64 {
-	return int64(math.Round(float64(sent) * speed.Value()))
+	rate := int64(math.Round(speed.Value() * 100))
+	if float64(rate)/100 != speed.Value() {
+		return int64(math.Round(float64(sent) * speed.Value()))
+	}
+	return ScaleMS(sent, rate, 100)
+}
+
+// ScaleMS maps a nonnegative offset using an integer ratio. Audio durations
+// are bounded to hours, so their products fit in int64. Round once, at the
+// wire boundary, rather than accumulating per-piece rounding errors.
+func ScaleMS(value, numerator, denominator int64) int64 {
+	return (value*numerator + denominator/2) / denominator
 }
 
 // PlaybackMetrics records the logical audio timeline before and after tempo

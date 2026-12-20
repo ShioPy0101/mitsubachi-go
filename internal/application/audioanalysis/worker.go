@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,7 +154,7 @@ type Media interface {
 	CopyMP3(ctx context.Context, source, destination string, interval audio.Interval) error
 	// EncodeRangesMP3 joins the ranges of source, in order and without gaps,
 	// into one MP3.
-	EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) error
+	EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) (int64, error)
 }
 
 // rangeBitrateKbps encodes the chunks read from a range of a source, which may
@@ -286,13 +287,18 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	}
 	for i, pieces := range chunks {
 		preparing := time.Now()
+		var originalMS int64
+		for _, piece := range pieces {
+			originalMS += (piece.End - piece.Start).Milliseconds()
+		}
+		sentMS := originalMS
 		if staged {
 			if ranged || len(pieces) > 1 || recognition != nil || speed.Value() != 1 {
 				inSource := make([]audio.Interval, len(pieces))
 				for j, piece := range pieces {
 					inSource[j] = audio.Interval{Start: offset + piece.Start, End: offset + piece.End}
 				}
-				err = w.Media.EncodeRangesMP3(ctx, job.SourcePath, path, inSource, rangeBitrateKbps, speed)
+				sentMS, err = w.Media.EncodeRangesMP3(ctx, job.SourcePath, path, inSource, rangeBitrateKbps, speed)
 			} else {
 				err = w.Media.CopyMP3(ctx, job.SourcePath, path, pieces[0])
 			}
@@ -312,11 +318,6 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		chunk, err := w.Gateway.Transcribe(ctx, mp3)
 		result.TranscribeMS += time.Since(transcribing).Milliseconds()
 		if mayHaveRunInference(err) {
-			var originalMS int64
-			for _, piece := range pieces {
-				originalMS += (piece.End - piece.Start).Milliseconds()
-			}
-			sentMS := speed.SentMS(originalMS)
 			result.SentAudioMS += sentMS
 			result.PlaybackMetrics.Add(speed, originalMS, sentMS)
 		}
@@ -345,7 +346,9 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		}
 		for _, segment := range chunk.Segments {
 			// Times in the request are mapped back to the segment's timeline.
-			ranges := requestSourceRanges(pieces, offset, segment.Start*speed.Value(), segment.End*speed.Value())
+			start := audio.ScaleMS(min(max(int64(math.Round(segment.Start*1000)), 0), sentMS), originalMS, sentMS)
+			end := audio.ScaleMS(min(max(int64(math.Round(segment.End*1000)), 0), sentMS), originalMS, sentMS)
+			ranges := requestSourceRanges(pieces, offset, start, end)
 			if len(ranges) > 0 && strings.TrimSpace(segment.Text) != "" {
 				startSeconds := float64(ranges[0][0]-job.SourceStartMS) / 1000
 				endSeconds := float64(ranges[len(ranges)-1][1]-job.SourceStartMS) / 1000

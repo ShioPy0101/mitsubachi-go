@@ -181,8 +181,20 @@ type Queue interface {
 	ReportBatches(context.Context, []Report) error
 }
 
+// RenderedBatch carries the physical sent timeline alongside the PCM activity
+// measured on the original timeline. Parts keep their source coordinates.
+type RenderedBatch struct {
+	Audio    []byte
+	Parts    []Part
+	Activity []Activity
+}
+
+func (b RenderedBatch) DurationMS() int64 {
+	return b.Parts[len(b.Parts)-1].EndMS
+}
+
 type Media interface {
-	RenderTranscriptionBatch(context.Context, []Part, audio.PlaybackSpeed) ([]byte, []Activity, error)
+	RenderTranscriptionBatch(context.Context, []Part, audio.PlaybackSpeed) (RenderedBatch, error)
 }
 
 type Gateway interface {
@@ -303,17 +315,20 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	// Ask before rendering and uploading the audio. A batch that has to wait
 	// goes back to the queue with its recovery time, and other jobs run.
 	if checker, ok := w.Gateway.(QuotaChecker); ok {
-		if err := checker.CheckBatchQuota(ctx, job.AudioSpeed.SentMS(job.DurationMS)); err != nil {
-			return Result{}, job.gatewayFailure(err), err
+		if err := checker.CheckBatchQuota(ctx, estimatedSentMS(job.Parts, job.AudioSpeed)); err != nil {
+			return Result{}, job.gatewayFailure(err, 0), err
 		}
 	}
 	rendering := time.Now()
-	audio, activity, err := w.Media.RenderTranscriptionBatch(ctx, job.Parts, job.AudioSpeed)
+	rendered, err := w.Media.RenderTranscriptionBatch(ctx, job.Parts, job.AudioSpeed)
 	renderMS := time.Since(rendering).Milliseconds()
 	if err != nil {
 		// Decoding the same stored sources fails the same way again. Only an
 		// interrupted worker (shutdown or timeout) is worth another attempt.
 		return Result{}, Failure{Reason: "prepare_failed", Class: audioanalysis.ClassInternal, Retryable: ctx.Err() != nil, RetryAt: backoff(job.Attempt), Metrics: Metrics{RenderMS: renderMS}}, err
+	}
+	if rendered.DurationMS() > MaximumMS-1000 {
+		return Result{}, job.renderedTooLong(rendered.DurationMS()), errors.New("rendered recognition audio exceeds batch limit")
 	}
 	answers, err := w.Queue.PermitBatches(ctx, []Job{job})
 	if err == nil && (len(answers) != 1 || answers[0].ID != job.ID) {
@@ -330,18 +345,18 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	}
 	var transcript Transcript
 	hasAudio := false
-	for _, part := range activity {
+	for _, part := range rendered.Activity {
 		hasAudio = hasAudio || part.Audible
 	}
 	if hasAudio {
 		transcribing := time.Now()
-		transcript, err = w.transcribeAtSpeed(ctx, audio, job.Parts, activity, job.AudioSpeed)
+		transcript, err = w.transcribeRendered(ctx, job.Parts, rendered)
 		transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
-		sentMS := job.AudioSpeed.SentMS(job.DurationMS)
+		sentMS := rendered.DurationMS()
 		transcript.sent(err, sentMS, sentMS)
 		transcript.PlaybackMetrics.Add(job.AudioSpeed, job.DurationMS, sentMS)
 		if err != nil {
-			fail := job.gatewayFailure(err)
+			fail := job.gatewayFailure(err, sentMS)
 			fail.RenderMS, fail.TranscribeMS = renderMS, transcript.TranscribeMS
 			fail.SentAudioMS, fail.RequestAudioMS = transcript.SentAudioMS, transcript.RequestAudioMS
 			fail.PlaybackMetrics = transcript.PlaybackMetrics
@@ -349,7 +364,7 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 		}
 	}
 	transcript.RenderMS = renderMS
-	parts, ambiguous, err := distribute(job.Parts, activity, transcript.Words, job.DurationMS)
+	parts, ambiguous, err := distribute(job.Parts, rendered.Activity, transcript.Words, job.DurationMS)
 	if err != nil {
 		return Result{}, Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: transcript.Metrics}, err
 	}
@@ -552,6 +567,15 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 			if end-start > overlap {
 				owner, overlap = i, end-start
 			}
+		}
+		// Independent materials are separated in the rendered audio. A word
+		// whose timing overlaps two different materials is not safely placed
+		// by choosing whichever part happens to have the largest overlap.
+		if len(touched) > 1 && !oneSegment(parts, touched) {
+			for _, i := range touched {
+				ambiguous[i] = true
+			}
+			continue
 		}
 		if word.Estimated && len(touched) != 1 {
 			if len(touched) == 0 {
