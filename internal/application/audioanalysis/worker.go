@@ -40,21 +40,24 @@ type Job struct {
 }
 
 type SpeechSegment struct {
-	Start float64 `json:"start"`
-	End   float64 `json:"end"`
-	Text  string  `json:"text"`
+	Start        float64    `json:"start"`
+	End          float64    `json:"end"`
+	Text         string     `json:"text"`
+	SourceRanges [][2]int64 `json:"source_ranges,omitempty"`
+	Estimated    bool       `json:"estimated,omitempty"`
 }
 
 type Transcript struct {
 	audio.PlaybackMetrics
-	RequestID     string          `json:"-"`
-	RequestIDs    []string        `json:"gateway_request_ids,omitempty"`
-	Transcription string          `json:"transcription"`
-	Language      *string         `json:"language"`
-	Model         string          `json:"model"`
-	AudioMS       int64           `json:"audio_ms"`
-	RequestCount  int             `json:"request_count"`
-	Segments      []SpeechSegment `json:"segments,omitempty"`
+	TimedSpansComplete bool            `json:"timed_spans_complete,omitempty"`
+	RequestID          string          `json:"-"`
+	RequestIDs         []string        `json:"gateway_request_ids,omitempty"`
+	Transcription      string          `json:"transcription"`
+	Language           *string         `json:"language"`
+	Model              string          `json:"model"`
+	AudioMS            int64           `json:"audio_ms"`
+	RequestCount       int             `json:"request_count"`
+	Segments           []SpeechSegment `json:"segments,omitempty"`
 	// SentAudioMS is the audio of the requests that reached (or may have
 	// reached) the provider, as cut here; PrepareMS the time spent cutting
 	// it and TranscribeMS the Gateway calls.
@@ -272,7 +275,6 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	whole := len(chunks) == 1 && len(chunks[0]) == 1 && chunks[0][0] == audio.Interval{End: duration}
 	staged := !whole || ranged || speed.Value() != 1
 	var texts []string
-	var timestampBytes int
 	path := job.SourcePath
 	if staged {
 		staging, err := os.MkdirTemp("", "mitsubachi-inference-")
@@ -343,20 +345,16 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		}
 		for _, segment := range chunk.Segments {
 			// Times in the request are mapped back to the segment's timeline.
-			startSeconds := segmentTime(pieces, segment.Start*speed.Value()).Seconds()
-			endSeconds := min(segmentTime(pieces, segment.End*speed.Value()), duration).Seconds()
-			if startSeconds >= 0 && startSeconds < endSeconds && strings.TrimSpace(segment.Text) != "" {
-				entry := SpeechSegment{Start: startSeconds, End: endSeconds, Text: segment.Text}
-				body, err := json.Marshal(entry)
-				if err != nil || len(result.Segments) == 256 || timestampBytes+len(body)+3 > 32<<10 {
-					break
-				}
-				result.Segments = append(result.Segments, entry)
-				timestampBytes += len(body) + 1
+			ranges := requestSourceRanges(pieces, offset, segment.Start*speed.Value(), segment.End*speed.Value())
+			if len(ranges) > 0 && strings.TrimSpace(segment.Text) != "" {
+				startSeconds := float64(ranges[0][0]-job.SourceStartMS) / 1000
+				endSeconds := float64(ranges[len(ranges)-1][1]-job.SourceStartMS) / 1000
+				result.Segments = append(result.Segments, SpeechSegment{Start: startSeconds, End: endSeconds, Text: segment.Text, SourceRanges: ranges, Estimated: segment.Estimated})
 			}
 		}
 	}
 	result.Transcription = strings.Join(texts, "\n")
+	result.TimedSpansComplete = true
 	return result, nil
 }
 

@@ -32,7 +32,7 @@ func TestDistributeUsesOffsetsAndNeverAssignsPaddingButKeepsWordsInQuietParts(t 
 	// The local energy check found part 3 quiet, but the provider heard words
 	// there: what the provider answered is kept.
 	if got[0].SegmentID != 7 || got[0].Text != "東京" || got[0].SourceStartMS != 500 ||
-		!reflect.DeepEqual(got[0].Timestamps, []audioanalysis.SpeechSegment{{Start: .75, End: 1, Text: "東京"}}) ||
+		!reflect.DeepEqual(got[0].Timestamps, []audioanalysis.SpeechSegment{{Start: .75, End: 1, Text: "東京", SourceRanges: [][2]int64{{1250, 1500}}}}) ||
 		got[1].Text != "品川" || got[1].Timestamps[0].Start != 0 ||
 		got[2].Silence || got[2].Text != "幻聴" || !reflect.DeepEqual(ambiguous, []bool{false, false, false}) {
 		t.Fatalf("unexpected mapping: %+v %v", got, ambiguous)
@@ -449,5 +449,14 @@ func TestBackoffGrowsExponentiallyAndIsCapped(t *testing.T) {
 	}
 	if audioanalysis.Backoff(1) != 15*time.Second || audioanalysis.Backoff(3) != time.Minute || previous != 5*time.Minute {
 		t.Fatalf("unexpected backoff schedule")
+	}
+}
+
+func TestGroupedSourceRangesKeepPausesAndRemovedGaps(t *testing.T) {
+	parts := []Part{{SegmentID: 7, StartMS: 0, EndMS: 1000, SourceStartMS: 1000}, {SegmentID: 7, StartMS: 1250, EndMS: 2250, SourceStartMS: 9000}, {SegmentID: 8, StartMS: 2500, EndMS: 3000, SourceStartMS: 0}}
+	got := groupedSourceRanges(parts, 7, [][2]int64{{1100, 1200}, {1400, 1500}, {9100, 9500}})
+	want := [][2]int64{{1100, 1500}, {9100, 9500}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
 	}
 }
