@@ -11,10 +11,11 @@ type Interval struct {
 }
 
 type Metadata struct {
-	Codec      string
-	SampleRate int
-	Channels   int
-	Duration   time.Duration
+	Codec         string
+	SampleRate    int
+	Channels      int
+	ChannelLayout string
+	Duration      time.Duration
 }
 
 // SpeechIntervals takes ordered silence intervals and returns speech windows

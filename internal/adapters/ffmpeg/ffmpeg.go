@@ -26,7 +26,7 @@ func (t MediaTools) Probe(ctx context.Context, path string) (audio.Metadata, err
 		return audio.Metadata{}, fmt.Errorf("audio input must be an absolute local path")
 	}
 	out, err := exec.CommandContext(ctx, t.FFprobe, "-v", "error", "-protocol_whitelist", "file",
-		"-show_entries", "stream=codec_name,codec_type,sample_rate,channels,duration:stream_disposition=attached_pic:format=duration",
+		"-show_entries", "stream=codec_name,codec_type,sample_rate,channels,channel_layout,duration:stream_disposition=attached_pic:format=duration",
 		"-of", "json", path).Output()
 	if err != nil {
 		return audio.Metadata{}, fmt.Errorf("probe audio: %w", err)
@@ -37,6 +37,7 @@ func (t MediaTools) Probe(ctx context.Context, path string) (audio.Metadata, err
 			Type        string `json:"codec_type"`
 			Rate        string `json:"sample_rate"`
 			Count       int    `json:"channels"`
+			Layout      string `json:"channel_layout"`
 			Length      string `json:"duration"`
 			Disposition struct {
 				AttachedPicture int `json:"attached_pic"`
@@ -67,7 +68,7 @@ func (t MediaTools) Probe(ctx context.Context, path string) (audio.Metadata, err
 			rate <= 0 || stream.Count <= 0 || stream.Codec == "" {
 			return audio.Metadata{}, fmt.Errorf("audio metadata is incomplete or invalid")
 		}
-		return audio.Metadata{Codec: stream.Codec, SampleRate: rate, Channels: stream.Count,
+		return audio.Metadata{Codec: stream.Codec, SampleRate: rate, Channels: stream.Count, ChannelLayout: stream.Layout,
 			Duration: time.Duration(seconds * float64(time.Second))}, nil
 	}
 	return audio.Metadata{}, fmt.Errorf("no audio stream found")
