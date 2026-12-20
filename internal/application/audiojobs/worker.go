@@ -59,6 +59,20 @@ type SplitMetrics struct {
 	// EncodeMS is the time spent writing segment files (0 when the source is
 	// kept as it is).
 	EncodeMS int64 `json:"encode_ms"`
+	// Compression is set when the recognition ranges were compressed further
+	// than the speech detection's (see audio.Compression).
+	Compression *CompressionMetrics `json:"compression,omitempty"`
+}
+
+// CompressionMetrics is what each stage after the speech detection took off
+// the recognition ranges, and the time spent reading the features.
+type CompressionMetrics struct {
+	Stages []string `json:"stages"`
+	// InputMS is the length of the speech detection's ranges.
+	InputMS             int64 `json:"input_ms"`
+	PausesRemovedMS     int64 `json:"pauses_removed_ms"`
+	StationaryRemovedMS int64 `json:"stationary_removed_ms"`
+	AnalysisMS          int64 `json:"analysis_ms"`
 }
 
 type Published struct {
@@ -169,6 +183,12 @@ func (w Worker) process(ctx context.Context, job Job) error {
 	}
 	metrics := &SplitMetrics{SourceDurationMS: plan.Source.Duration.Milliseconds(), Detection: "silence",
 		DetectMS: time.Since(detecting).Milliseconds()}
+	if compressed := plan.Compressed; compressed != nil {
+		metrics.DetectMS = max(metrics.DetectMS-compressed.AnalysisMS, 0)
+		metrics.Compression = &CompressionMetrics{Stages: compressed.Stages, InputMS: compressed.InputMS,
+			PausesRemovedMS: compressed.PausesRemovedMS, StationaryRemovedMS: compressed.StationaryRemovedMS,
+			AnalysisMS: compressed.AnalysisMS}
+	}
 	if job.BrowserVAD != nil {
 		metrics.Detection = "browser_vad"
 	}

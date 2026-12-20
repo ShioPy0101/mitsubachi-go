@@ -2,7 +2,9 @@ package audiojobs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -253,5 +255,47 @@ func TestCompletionCarriesTheSourceLengthAndTheDetection(t *testing.T) {
 	}
 	if queue.metrics == nil || queue.metrics.SourceDurationMS <= 0 || queue.metrics.Detection != "silence" {
 		t.Fatalf("metrics %+v", queue.metrics)
+	}
+}
+
+// flatFeatures is speech everywhere: the compression stages run but find
+// nothing to take off.
+type flatFeatures struct{}
+
+func (flatFeatures) ReadFeatures(context.Context, string, bool) (audio.Features, error) {
+	features := audio.Features{Level: make([]float32, 360_000), Flux: make([]float32, 360_000)}
+	for i := range features.Level {
+		features.Level[i], features.Flux[i] = -20, 6
+	}
+	return features, nil
+}
+
+func TestCompletionReportsTheCompressionOnlyWhenItRan(t *testing.T) {
+	queue := &recordingQueue{}
+	worker := newWorker(t, queue, 3)
+	worker.Splitter.Features = flatFeatures{}
+	worker.Settings.Compression = audio.DefaultCompression
+	if err := worker.process(t.Context(), Job{SourcePath: "/source.wav", SplitOptions: options(), Published: &Published{}}); err != nil {
+		t.Fatal(err)
+	}
+	if queue.metrics.Compression != nil {
+		t.Fatalf("compression without recognition ranges: %+v", queue.metrics.Compression)
+	}
+
+	withRanges := options()
+	before, after := 150, 250
+	withRanges.RecognitionBeforeMS, withRanges.RecognitionAfterMS = &before, &after
+	if err := worker.process(t.Context(), Job{SourcePath: "/source.wav", SplitOptions: withRanges, Published: &Published{}}); err != nil {
+		t.Fatal(err)
+	}
+	compression := queue.metrics.Compression
+	if compression == nil || compression.InputMS <= 0 || compression.PausesRemovedMS != 0 || compression.StationaryRemovedMS != 0 {
+		t.Fatalf("compression %+v", compression)
+	}
+	data, _ := json.Marshal(compression)
+	want := fmt.Sprintf(`{"stages":["pauses","stationary"],"input_ms":%d,"pauses_removed_ms":0,"stationary_removed_ms":0,"analysis_ms":%d}`,
+		compression.InputMS, compression.AnalysisMS)
+	if string(data) != want {
+		t.Fatalf("json %s, want %s", data, want)
 	}
 }
