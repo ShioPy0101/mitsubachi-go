@@ -35,6 +35,9 @@ type Item struct {
 	Formatted        *string  `json:"formatted"`
 	ProposedFilename *string  `json:"proposed_filename"`
 	Entities         []string `json:"entities"`
+	// Units are the timed transcript rows of the item, in order. The review
+	// may group them into sentences; their times stay those stored by Rails.
+	Units []string `json:"units,omitempty"`
 }
 
 type Destination struct {
@@ -72,6 +75,8 @@ type Edit struct {
 	Text    *string  `json:"text"`
 	Title   *string  `json:"title"`
 	Changes []Change `json:"changes"`
+	// Breaks are the units (numbered from 1) where a sentence starts.
+	Breaks []int `json:"breaks,omitempty"`
 }
 
 type Result struct {
