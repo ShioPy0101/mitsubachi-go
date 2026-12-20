@@ -617,22 +617,13 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 				}
 			}
 			result.Text = strings.TrimSpace(text.String())
-			// Store grouped spans using the existing segment timestamp contract.
-			for start := 0; start < len(selected); {
-				end := start + 1
-				var timed strings.Builder
-				timed.WriteString(selected[start].Text)
-				ranges := append([][2]int64(nil), selected[start].SourceRanges...)
-				for end < len(selected) && selected[end].Estimated == selected[start].Estimated && selected[end].EndMS-selected[start].StartMS <= 5000 {
-					timed.WriteString(selected[end].Text)
-					ranges = append(ranges, selected[end].SourceRanges...)
-					end++
-				}
+			// Preserve provider word times and piece mappings. Sentence grouping is
+			// a presentation operation and must not erase individual timestamps.
+			for _, word := range selected {
 				result.Timestamps = append(result.Timestamps, audioanalysis.SpeechSegment{
-					Start: float64(selected[start].StartMS) / 1000, End: float64(selected[end-1].EndMS) / 1000, Text: strings.TrimSpace(timed.String()),
-					SourceRanges: groupedSourceRanges(parts, part.SegmentID, ranges), Estimated: selected[start].Estimated,
+					Start: float64(word.StartMS) / 1000, End: float64(word.EndMS) / 1000, Text: word.Text,
+					SourceRanges: groupedSourceRanges(parts, part.SegmentID, word.SourceRanges), Estimated: word.Estimated,
 				})
-				start = end
 			}
 
 		}

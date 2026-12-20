@@ -364,6 +364,10 @@ func (m *member) accept(sent Document, returned DocumentResult, model string) in
 			m.left.add("folder_cleaned", 1)
 		}
 		m.progress.Organization.Folder = folder
+		// The first request has the whole recording or excerpts of every material.
+		if returned.DocumentSummary != nil && len([]rune(*returned.DocumentSummary)) <= 4000 {
+			m.progress.Organization.DocumentSummary = returned.DocumentSummary
+		}
 		if returned.DestinationID != nil && m.allows(*returned.DestinationID) {
 			m.progress.Organization.DestinationID = returned.DestinationID
 		} else if returned.DestinationID != nil {

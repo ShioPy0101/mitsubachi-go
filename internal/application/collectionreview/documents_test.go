@@ -125,7 +125,7 @@ func newGroupStub() *groupStub {
 func answer(stage string, documents []Document) (DocumentsResult, error) {
 	result := DocumentsResult{RequestID: "r-" + stage, Usage: &Usage{InputTokens: 100, OutputTokens: 50}}
 	for _, document := range documents {
-		returned := DocumentResult{ID: document.ID}
+		returned := DocumentResult{ID: document.ID, DocumentSummary: ptr(document.Source + "の全体要約")}
 		for _, item := range document.Items {
 			edit := Edit{ID: item.ID, Title: ptr("題"), Summary: ptr("要約"), Formatted: ptr("本文")}
 			if item.Raw == "新徳です" {
@@ -156,6 +156,9 @@ func TestOneRequestCorrectsAndOrganizesTheMembersRecordingsAndKeepsTheCorrection
 		t.Fatalf("each document must carry only its own folder and destinations: %+v", documents)
 	}
 	progress := stub.progress[1]
+	if progress.Organization.DocumentSummary == nil || *progress.Organization.DocumentSummary != "a.wavの全体要約" || *stub.progress[2].Organization.DocumentSummary != "b.wavの全体要約" {
+		t.Fatal("document summaries were not preserved per recording")
+	}
 	if len(progress.Syntax) != 1 || progress.Syntax[0].Text == nil || *progress.Syntax[0].Text != "新得です" ||
 		len(progress.Organization.Items) != 1 {
 		t.Fatalf("the correction must be kept with the names: %+v", progress)

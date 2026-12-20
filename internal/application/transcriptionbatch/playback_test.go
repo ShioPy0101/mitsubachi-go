@@ -2,6 +2,7 @@ package transcriptionbatch
 
 import (
 	"context"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 	"testing"
 )
 
@@ -34,5 +35,36 @@ func TestFasterGeminiRestoresTimesAcrossCombinedParts(t *testing.T) {
 	if err != nil || results[0].Text != "" || results[1].SourceStartMS != 4000 || len(results[1].Timestamps) != 1 ||
 		results[1].Timestamps[0].Start != 0.3 || results[1].Timestamps[0].End != 0.45 {
 		t.Fatalf("original timeline: %+v %v", results, err)
+	}
+}
+
+// Parts of a long original recording may be separated by minutes of removed
+// silence, while the transmitted batch is only a few seconds long.
+func TestLongSourceWordTimesRestoreThroughEveryPiece(t *testing.T) {
+	parts := []Part{
+		{SegmentID: 1, StartMS: 0, EndMS: 1000, SourceStartMS: 150000, SourceEndMS: 151000},
+		{SegmentID: 1, StartMS: 1000, EndMS: 2000, SourceStartMS: 1400000, SourceEndMS: 1401000},
+		{SegmentID: 2, StartMS: 2250, EndMS: 3250, SourceStartMS: 2715000, SourceEndMS: 2716000},
+	}
+	speed := audio.PlaybackSpeed(1.5)
+	sent := append([]Part(nil), parts...)
+	for i := range sent {
+		sent[i].StartMS = speed.SentMS(parts[i].StartMS)
+		sent[i].EndMS = speed.SentMS(parts[i].EndMS)
+	}
+	words := []Word{{StartMS: 100, EndMS: 200, Text: "前"}, {StartMS: 700, EndMS: 800, Text: "中"}, {StartMS: 1600, EndMS: 1700, Text: "後"}}
+	for i := range words {
+		words[i].StartMS = restoreTime(parts, sent, speed, words[i].StartMS)
+		words[i].EndMS = restoreTime(parts, sent, speed, words[i].EndMS)
+	}
+	results, _, err := distribute(parts, []Activity{{Audible: true}, {Audible: true}, {Audible: true}}, words, 3250)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := [][2]int64{{150150, 150300}, {1400050, 1400200}, {2715150, 2715300}}
+	for i, result := range results {
+		if len(result.Timestamps) != 1 || len(result.Timestamps[0].SourceRanges) != 1 || result.Timestamps[0].SourceRanges[0] != expected[i] {
+			t.Fatalf("piece %d: %+v", i, result)
+		}
 	}
 }
