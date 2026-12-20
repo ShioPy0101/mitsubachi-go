@@ -158,3 +158,44 @@ func TestRangesOfASourceAreSentWithoutFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOnlyTheCompletionCarriesTheSplitMetrics(t *testing.T) {
+	var fields [][]string
+	client := &Client{http: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		reader, err := req.MultipartReader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, part.FormName())
+			if part.FormName() == "metrics" {
+				body, _ := io.ReadAll(part)
+				if string(body) != `{"source_duration_ms":90000,"detection":"browser_vad","detect_ms":12,"encode_ms":0}` {
+					t.Fatalf("metrics %s", body)
+				}
+			}
+		}
+		fields = append(fields, names)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}}
+	job := audiojobs.Job{ID: 12, Token: "lease", Metrics: &audiojobs.SplitMetrics{SourceDurationMS: 90_000, Detection: "browser_vad", DetectMS: 12}}
+	segments := []audiosplit.Segment{{Interval: audio.Interval{Start: time.Second, End: 2 * time.Second}}}
+	if err := client.Append(t.Context(), job, 0, segments); err != nil {
+		t.Fatal(err)
+	}
+	offset := 1
+	if err := client.Complete(t.Context(), job, &offset, nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(fields[0], ","), "metrics") || !strings.Contains(strings.Join(fields[1], ","), "metrics") {
+		t.Fatalf("fields %v", fields)
+	}
+}

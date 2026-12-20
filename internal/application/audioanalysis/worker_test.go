@@ -143,6 +143,10 @@ func TestTranscriptionSendsOnlyTheRecognitionRangesAndMapsTimesBack(t *testing.T
 		t.Fatalf("encoded %v, want %v", encoded, want)
 	}
 	// 1-2 s of each request is 1-2 s of the segment, then 65-66 s.
+	// 70 s of the 90 s segment were sent.
+	if result.SentAudioMS != 70_000 {
+		t.Fatalf("sent %d ms", result.SentAudioMS)
+	}
 	if result.RequestCount != 2 || len(result.Segments) != 2 ||
 		result.Segments[0].Start != 1 || result.Segments[0].End != 2 || result.Segments[1].Start != 66 || result.Segments[1].End != 67 {
 		t.Fatalf("result %+v", result)

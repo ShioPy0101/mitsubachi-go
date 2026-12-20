@@ -43,6 +43,22 @@ type Job struct {
 	// and where the last one ended. A Ruby that takes segments only in one
 	// completion does not send it.
 	Published *Published
+	// Metrics are measured by this attempt and sent with the completion.
+	Metrics *SplitMetrics
+}
+
+// SplitMetrics are what the split of one source took, for operators to
+// compare the audio kept at each stage with its cost. Lengths of segments
+// and ranges are counted by Ruby from what is published.
+type SplitMetrics struct {
+	SourceDurationMS int64  `json:"source_duration_ms"`
+	Detection        string `json:"detection"`
+	// DetectMS is the server's speech detection; a browser's detection ran
+	// before the job was claimed and is not counted here.
+	DetectMS int64 `json:"detect_ms"`
+	// EncodeMS is the time spent writing segment files (0 when the source is
+	// kept as it is).
+	EncodeMS int64 `json:"encode_ms"`
 }
 
 type Published struct {
@@ -145,17 +161,24 @@ func (w Worker) process(ctx context.Context, job Job) error {
 	defer cleanup()
 	settings := w.settings(job)
 	detectCtx, cancel := context.WithTimeout(ctx, detectTimeout)
+	detecting := time.Now()
 	plan, err := w.Splitter.Plan(detectCtx, job.SourcePath, settings, job.BrowserVAD)
 	cancel()
 	if err != nil {
 		return err
 	}
+	metrics := &SplitMetrics{SourceDurationMS: plan.Source.Duration.Milliseconds(), Detection: "silence",
+		DetectMS: time.Since(detecting).Milliseconds()}
+	if job.BrowserVAD != nil {
+		metrics.Detection = "browser_vad"
+	}
+	job.Metrics = metrics
 	if len(plan.Intervals) > 0 {
 		if err := w.Queue.Generating(ctx, job); err != nil {
 			return err
 		}
 	}
-	encode := w.Splitter.Encode
+	encode := timed(w.Splitter.Encode, &metrics.EncodeMS)
 	if job.SplitOptions != nil && job.SplitOptions.NamingOnly {
 		encode = describe
 	}
@@ -182,6 +205,15 @@ func (w Worker) process(ctx context.Context, job Job) error {
 // encoder makes the segments of a part: Splitter.Encode writes their files,
 // describe only names the ranges of the source.
 type encoder func(ctx context.Context, source, dir string, plan audiosplit.Plan, first, end, bitrateKbps int) ([]audiosplit.Segment, error)
+
+// timed adds the time encode takes to total.
+func timed(encode encoder, total *int64) encoder {
+	return func(ctx context.Context, source, dir string, plan audiosplit.Plan, first, end, bitrateKbps int) ([]audiosplit.Segment, error) {
+		started := time.Now()
+		defer func() { *total += time.Since(started).Milliseconds() }()
+		return encode(ctx, source, dir, plan, first, end, bitrateKbps)
+	}
+}
 
 // describe gives the plan's segments from first up to end as ranges of the
 // source, without files, for a job that keeps the source as it is.

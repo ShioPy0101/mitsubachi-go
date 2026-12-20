@@ -52,6 +52,12 @@ type Transcript struct {
 	AudioMS       int64           `json:"audio_ms"`
 	RequestCount  int             `json:"request_count"`
 	Segments      []SpeechSegment `json:"segments,omitempty"`
+	// SentAudioMS is the audio of the requests that reached (or may have
+	// reached) the provider, as cut here; PrepareMS the time spent cutting
+	// it and TranscribeMS the Gateway calls.
+	SentAudioMS  int64 `json:"sent_audio_ms"`
+	PrepareMS    int64 `json:"prepare_ms"`
+	TranscribeMS int64 `json:"transcribe_ms"`
 }
 
 type Summary struct {
@@ -103,6 +109,8 @@ type Failure struct {
 	// used up. It is not a failure: the work resumes at RetryAt.
 	QuotaWait bool       `json:"quota_wait,omitempty"`
 	RetryAt   *time.Time `json:"retry_at,omitempty"`
+	// SentAudioMS is the audio a failed transcription had already sent.
+	SentAudioMS int64 `json:"sent_audio_ms,omitempty"`
 }
 
 type GatewayError struct {
@@ -196,6 +204,9 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 			"elapsed_ms", time.Since(started).Milliseconds())
 		return true, nil
 	}
+	if transcript, ok := result.(Transcript); ok {
+		failure.SentAudioMS = transcript.SentAudioMS
+	}
 	slog.Warn("audio analysis failed", "analysis_id", job.ID, "operation", job.Operation,
 		"dispatched", dispatched, "elapsed_ms", time.Since(started).Milliseconds())
 
@@ -263,6 +274,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		path = filepath.Join(staging, "chunk.mp3")
 	}
 	for i, pieces := range chunks {
+		preparing := time.Now()
 		if staged {
 			if ranged || len(pieces) > 1 || recognition != nil {
 				inSource := make([]audio.Interval, len(pieces))
@@ -278,13 +290,21 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 			}
 		}
 		mp3, err := readMP3(path)
+		result.PrepareMS += time.Since(preparing).Milliseconds()
 		if err != nil {
 			return result, err
 		}
 		if err := w.Queue.PermitAnalysis(ctx, job); err != nil {
 			return result, err
 		}
+		transcribing := time.Now()
 		chunk, err := w.Gateway.Transcribe(ctx, mp3)
+		result.TranscribeMS += time.Since(transcribing).Milliseconds()
+		if mayHaveRunInference(err) {
+			for _, piece := range pieces {
+				result.SentAudioMS += (piece.End - piece.Start).Milliseconds()
+			}
+		}
 		*dispatched = *dispatched || mayHaveRunInference(err)
 		if err != nil {
 			return result, err
