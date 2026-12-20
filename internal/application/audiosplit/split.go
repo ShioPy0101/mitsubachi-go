@@ -25,11 +25,17 @@ type Settings struct {
 	MaximumDuration        time.Duration
 	MaximumSegments        int
 	MaximumSegmentDuration time.Duration
+	// Recognition is how the audio for recognition is cut down from each
+	// material. It never changes the materials.
+	Recognition audio.Recognition
 }
 
+// Segment is a material. Recognition holds its ranges to send for
+// recognition, relative to its start.
 type Segment struct {
-	Interval audio.Interval
-	Path     string
+	Interval    audio.Interval
+	Recognition []audio.Interval
+	Path        string
 }
 
 type Result struct {
@@ -37,12 +43,13 @@ type Result struct {
 	Segments []Segment
 }
 
-// Plan is the material boundaries of a whole recording. They come from one
-// pass of speech detection over the source, so how the work is later sent in
-// parts cannot move them.
+// Plan is the material boundaries of a whole recording, and for each the
+// ranges to send for recognition. They come from one pass of speech detection
+// over the source, so how the work is later sent in parts cannot move them.
 type Plan struct {
-	Source    audio.Metadata
-	Intervals []audio.Interval
+	Source      audio.Metadata
+	Intervals   []audio.Interval
+	Recognition [][]audio.Interval
 }
 
 type Splitter struct {
@@ -61,19 +68,11 @@ func (s Splitter) Plan(ctx context.Context, source string, settings Settings, va
 	if settings.MaximumDuration > 0 && metadata.Duration > settings.MaximumDuration {
 		return Plan{}, fmt.Errorf("source exceeds maximum audio duration")
 	}
-	var intervals []audio.Interval
-	if vad == nil {
-		silence, detectErr := s.Media.DetectSilence(ctx, source, metadata.Duration, settings.NoiseDB, settings.MinimumSilence)
-		if detectErr != nil {
-			return Plan{}, detectErr
-		}
-		intervals, err = audio.SpeechIntervals(metadata.Duration, silence, settings.Padding, settings.MinimumSpeech)
-	} else {
-		intervals, err = vad.Intervals(metadata.Duration, settings.MaximumDuration, settings.MaximumSegments)
-	}
+	speech, err := s.detector(settings, vad).Detect(ctx, source, metadata)
 	if err != nil {
 		return Plan{}, err
 	}
+	intervals := speech.Material
 	if limit := settings.MaximumSegmentDuration; limit > 0 {
 		var bounded []audio.Interval
 		for _, interval := range intervals {
@@ -89,20 +88,25 @@ func (s Splitter) Plan(ctx context.Context, source string, settings Settings, va
 	if settings.MaximumSegments > 0 && len(intervals) > settings.MaximumSegments {
 		return Plan{}, fmt.Errorf("source exceeds maximum segment count")
 	}
-	return Plan{Source: metadata, Intervals: intervals}, nil
+	return Plan{Source: metadata, Intervals: intervals,
+		Recognition: audio.RecognitionIntervals(intervals, speech.Voiced, settings.Recognition)}, nil
 }
 
-// Encode writes the given intervals as MP3 files into the staging directory.
-// first is the number of segments before them, so file names follow the
-// material positions of the whole recording.
-func (s Splitter) Encode(ctx context.Context, source, stagingDir string, intervals []audio.Interval, first, bitrateKbps int) ([]Segment, error) {
-	segments := make([]Segment, 0, len(intervals))
-	for i, interval := range intervals {
-		destination := filepath.Join(stagingDir, fmt.Sprintf("segment_%04d.mp3", first+i+1))
-		if err := s.Media.EncodeMP3(ctx, source, destination, interval, bitrateKbps); err != nil {
+// Encode writes the plan's intervals from first up to end as MP3 files into
+// the staging directory. File names follow the material positions of the
+// whole recording.
+func (s Splitter) Encode(ctx context.Context, source, stagingDir string, plan Plan, first, end, bitrateKbps int) ([]Segment, error) {
+	segments := make([]Segment, 0, end-first)
+	for i := first; i < end; i++ {
+		destination := filepath.Join(stagingDir, fmt.Sprintf("segment_%04d.mp3", i+1))
+		if err := s.Media.EncodeMP3(ctx, source, destination, plan.Intervals[i], bitrateKbps); err != nil {
 			return nil, err
 		}
-		segments = append(segments, Segment{Interval: interval, Path: destination})
+		segment := Segment{Interval: plan.Intervals[i], Path: destination}
+		if i < len(plan.Recognition) {
+			segment.Recognition = plan.Recognition[i]
+		}
+		segments = append(segments, segment)
 	}
 	return segments, nil
 }
@@ -120,7 +124,7 @@ func (s Splitter) Split(ctx context.Context, source, stagingDir string, settings
 			return Result{}, err
 		}
 	}
-	segments, err := s.Encode(ctx, source, stagingDir, plan.Intervals, 0, settings.BitrateKbps)
+	segments, err := s.Encode(ctx, source, stagingDir, plan, 0, len(plan.Intervals), settings.BitrateKbps)
 	if err != nil {
 		return Result{}, err
 	}

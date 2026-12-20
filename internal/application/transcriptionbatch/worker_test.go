@@ -117,6 +117,28 @@ func TestDistributeReportsOnlyThePartsTextWithoutTimingMayBelongTo(t *testing.T)
 	}
 }
 
+func TestDistributeKeepsTextWithoutTimingInTheFileWhoseRangesItSpans(t *testing.T) {
+	// File 1 sent as two ranges for recognition (its pause left out), then
+	// file 2 after the padding between files.
+	parts := []Part{
+		{SegmentID: 1, StartMS: 0, EndMS: 1000, SourceStartMS: 200, SourceEndMS: 1200},
+		{SegmentID: 1, StartMS: 1000, EndMS: 1800, SourceStartMS: 3000, SourceEndMS: 3800},
+		{SegmentID: 2, StartMS: 2050, EndMS: 3000, SourceStartMS: 0, SourceEndMS: 950},
+	}
+	activity := []Activity{{Audible: true}, {Audible: true}, {Audible: true}}
+	got, ambiguous, err := distribute(parts, activity, []Word{
+		{StartMS: 100, EndMS: 700, Text: "次は"},
+		{StartMS: 700, EndMS: 1500, Text: "品川", Estimated: true},
+		{StartMS: 2100, EndMS: 2500, Text: "です"},
+	}, 3000)
+	if err != nil || !reflect.DeepEqual(ambiguous, []bool{false, false, false}) {
+		t.Fatalf("text within one file was reported as ambiguous: %v %v", ambiguous, err)
+	}
+	if got[0].Text+got[1].Text != "次は品川" || got[2].Text != "です" {
+		t.Fatalf("unexpected mapping: %+v", got)
+	}
+}
+
 type fakeQueue struct {
 	jobs     []Job
 	groups   [][]Job

@@ -40,6 +40,7 @@ type sent struct {
 }
 
 type recordingQueue struct {
+	segments   []audiosplit.Segment
 	sent       []sent
 	generating int
 	staged     []string
@@ -58,6 +59,7 @@ func (q *recordingQueue) record(action string, offset *int, segments []audiospli
 	for _, segment := range segments {
 		q.staged = append(q.staged, segment.Path)
 	}
+	q.segments = append(q.segments, segments...)
 	q.sent = append(q.sent, entry)
 }
 func (q *recordingQueue) Append(_ context.Context, _ Job, offset int, segments []audiosplit.Segment) error {
@@ -184,5 +186,33 @@ func TestPartsAreBoundedBySizeAsWellAsCount(t *testing.T) {
 			sizes[i] = len(part)
 		}
 		t.Fatalf("part sizes %v", sizes)
+	}
+}
+
+func TestRubysRecognitionMarginsReachEverySegment(t *testing.T) {
+	queue := &recordingQueue{}
+	worker := newWorker(t, queue, 60)
+	job := Job{SourcePath: "/source.mp3", SplitOptions: options(), Published: &Published{}}
+	before, after := 100, 200
+	job.SplitOptions.RecognitionBeforeMS, job.SplitOptions.RecognitionAfterMS = &before, &after
+	if err := worker.process(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	// The fake detection pads nothing, so each one-second material is its
+	// voiced span: it is sent whole, in parts or not.
+	if len(queue.segments) != 60 {
+		t.Fatalf("sent %d segments", len(queue.segments))
+	}
+	for i, segment := range queue.segments {
+		if len(segment.Recognition) != 1 || segment.Recognition[0] != (audio.Interval{End: time.Second}) {
+			t.Fatalf("segment %d recognition %v", i, segment.Recognition)
+		}
+	}
+	settings := worker.settings(job)
+	if !settings.Recognition.Enabled || settings.Recognition.Before != 100*time.Millisecond || settings.Recognition.After != 200*time.Millisecond {
+		t.Fatalf("recognition %+v", settings.Recognition)
+	}
+	if worker.settings(Job{SplitOptions: options()}).Recognition.Enabled {
+		t.Fatal("a Ruby that sends no margins has materials sent whole")
 	}
 }
