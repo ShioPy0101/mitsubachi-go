@@ -126,7 +126,7 @@ const auditFailedReviews = `
 // readyReview selects waiting reviews whose job finished and whose segments
 // are all transcribed (and summarized, or reserved for two-stage reviews).
 const readyReview = `
-			WHERE review.state='waiting' AND job.state='completed' AND job.output_folder_id IS NOT NULL
+			WHERE review.state='waiting' AND job.state='completed' AND (job.output_folder_id IS NOT NULL OR job.processing_options->>'naming_only' = 'true' OR job.processing_options->>'folder_mode' = 'none')
 			  AND (review.next_attempt_at IS NULL OR review.next_attempt_at <= now())
 			  AND NOT EXISTS (
 			    SELECT 1 FROM ai_browser_audio_runs AS run WHERE run.audio_job_id=job.id

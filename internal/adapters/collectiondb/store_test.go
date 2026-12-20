@@ -482,6 +482,31 @@ func TestCollectionQueue(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT state FROM ai_audio_collection_reviews WHERE audio_job_id=3`).Scan(&empty); err != nil || empty != "skipped" {
 		t.Fatalf("empty collection was not skipped: %s %v", empty, err)
 	}
+	// A review can be applied to the original file or to sibling segments
+	// without a generated directory. Both still require the same analyses.
+	for i, options := range []string{`{"naming_only":true}`, `{"folder_mode":"none"}`} {
+		id := int64(900 + i)
+		execute(fmt.Sprintf(`
+			INSERT INTO ai_audio_jobs(id,state,organization_id,organization_membership_id,source_id,processing_options)
+			VALUES (%d,'completed',7,17,37,'%s');
+			INSERT INTO ai_audio_segments VALUES (%d,%d);
+			INSERT INTO ai_audio_analyses(ai_audio_segment_id,transcription_state,transcription,summary_state,summary)
+			VALUES (%d,'succeeded','音声','succeeded','{}');
+			SELECT enqueue_ai_audio_collection_review(%d);
+		`, id, options, id, id, id, id))
+		leased, err := store.LeaseReviews(ctx, 100, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, review := range leased {
+			found = found || review.ID == id
+		}
+		if !found {
+			t.Fatalf("review without output directory not leased: %s", options)
+		}
+	}
+
 }
 
 func TestPoolConfigUsesUTCSessionsLikeRails(t *testing.T) {
