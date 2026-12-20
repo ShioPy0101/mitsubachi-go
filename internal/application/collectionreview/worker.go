@@ -75,14 +75,15 @@ type Edit struct {
 }
 
 type Result struct {
-	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
-	RequestID     string                       `json:"request_id,omitempty"`
-	Model         string                       `json:"model,omitempty"`
-	DestinationID *int64                       `json:"destination_id,omitempty"`
-	Folder        *string                      `json:"folder_title"`
-	Items         []Edit                       `json:"items"`
-	Context       *GroupContext                `json:"context,omitempty"`
-	Usage         *Usage                       `json:"usage,omitempty"`
+	ProviderPosts   []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
+	RequestID       string                       `json:"request_id,omitempty"`
+	Model           string                       `json:"model,omitempty"`
+	DestinationID   *int64                       `json:"destination_id,omitempty"`
+	Folder          *string                      `json:"folder_title"`
+	DocumentSummary *string                      `json:"document_summary,omitempty"`
+	Items           []Edit                       `json:"items"`
+	Context         *GroupContext                `json:"context,omitempty"`
+	Usage           *Usage                       `json:"usage,omitempty"`
 }
 
 type GroupContext struct {
@@ -147,10 +148,11 @@ type Document struct {
 
 // DocumentResult is one document's part of an integrated response.
 type DocumentResult struct {
-	ID            int64   `json:"document_id"`
-	Folder        *string `json:"folder_title"`
-	DestinationID *int64  `json:"destination_id"`
-	Items         []Edit  `json:"items"`
+	ID              int64   `json:"document_id"`
+	Folder          *string `json:"folder_title"`
+	DocumentSummary *string `json:"document_summary,omitempty"`
+	DestinationID   *int64  `json:"destination_id"`
+	Items           []Edit  `json:"items"`
 }
 
 // Usage is what the provider reported for one request.
