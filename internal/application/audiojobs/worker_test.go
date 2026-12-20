@@ -177,6 +177,27 @@ func TestRubyBoundsApplyWithinTheWorkerSafetyBounds(t *testing.T) {
 	}
 }
 
+func TestRubyControlsCompressionForEachJob(t *testing.T) {
+	worker := newWorker(t, &recordingQueue{}, 1)
+	worker.Settings.Compression = audio.DefaultCompression
+	enabled := false
+	threshold := 25
+	job := Job{SplitOptions: &SplitOptions{CompressionEnabled: &enabled, CompressionThresholdDB: &threshold}}
+	settings := worker.settings(job)
+	if settings.Compression.Active() || settings.Compression.Pauses.BelowSpeechDB != 25 {
+		t.Fatalf("disabled job: %+v", settings.Compression)
+	}
+	enabled, threshold = true, 12
+	settings = worker.settings(job)
+	if !settings.Compression.Pauses.Enabled || !settings.Compression.Stationary.Enabled || settings.Compression.Pauses.BelowSpeechDB != 12 {
+		t.Fatalf("enabled job: %+v", settings.Compression)
+	}
+	settings = worker.settings(Job{SplitOptions: options()})
+	if !settings.Compression.Active() || settings.Compression.Pauses.BelowSpeechDB != 18 {
+		t.Fatalf("defaults changed: %+v", settings.Compression)
+	}
+}
+
 func TestPartsAreBoundedBySizeAsWellAsCount(t *testing.T) {
 	long := make([]audio.Interval, 40)
 	for i := range long {

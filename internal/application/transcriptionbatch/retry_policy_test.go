@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 func gatewayRejection(source, code string, gatewayStatus, providerStatus int, retryAt time.Time) error {
@@ -92,7 +93,7 @@ func TestPermitFailureIsTransient(t *testing.T) {
 
 type failingMedia struct{}
 
-func (failingMedia) RenderTranscriptionBatch(context.Context, []Part) ([]byte, []Activity, error) {
+func (failingMedia) RenderTranscriptionBatch(context.Context, []Part, audio.PlaybackSpeed) ([]byte, []Activity, error) {
 	return nil, nil, errors.New("could not decode batch audio part")
 }
 

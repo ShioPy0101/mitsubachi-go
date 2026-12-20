@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 const MaximumMS = 3_600_000
@@ -28,14 +29,15 @@ type Part struct {
 }
 
 type Job struct {
-	ID             int64  `json:"id"`
-	JobID          int64  `json:"job_id"`
-	OrganizationID int64  `json:"organization_id"`
-	MembershipID   int64  `json:"membership_id"`
-	DurationMS     int64  `json:"duration_ms"`
-	Token          string `json:"lease_token"`
-	Attempt        int    `json:"attempt"`
-	Parts          []Part `json:"parts"`
+	ID             int64               `json:"id"`
+	JobID          int64               `json:"job_id"`
+	OrganizationID int64               `json:"organization_id"`
+	MembershipID   int64               `json:"membership_id"`
+	DurationMS     int64               `json:"duration_ms"`
+	AudioSpeed     audio.PlaybackSpeed `json:"audio_speed"`
+	Token          string              `json:"lease_token"`
+	Attempt        int                 `json:"attempt"`
+	Parts          []Part              `json:"parts"`
 }
 
 type Activity struct {
@@ -56,6 +58,7 @@ type Word struct {
 }
 
 type Metrics struct {
+	audio.PlaybackMetrics
 	GatewayRequestID string `json:"gateway_request_id,omitempty"`
 	// Model is the model the Gateway sent the audio to.
 	Model string `json:"model,omitempty"`
@@ -178,7 +181,7 @@ type Queue interface {
 }
 
 type Media interface {
-	RenderTranscriptionBatch(context.Context, []Part) ([]byte, []Activity, error)
+	RenderTranscriptionBatch(context.Context, []Part, audio.PlaybackSpeed) ([]byte, []Activity, error)
 }
 
 type Gateway interface {
@@ -299,12 +302,12 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	// Ask before rendering and uploading the audio. A batch that has to wait
 	// goes back to the queue with its recovery time, and other jobs run.
 	if checker, ok := w.Gateway.(QuotaChecker); ok {
-		if err := checker.CheckBatchQuota(ctx, job.DurationMS); err != nil {
-			return Result{}, gatewayFailure(err, job.Attempt), err
+		if err := checker.CheckBatchQuota(ctx, job.AudioSpeed.SentMS(job.DurationMS)); err != nil {
+			return Result{}, job.gatewayFailure(err), err
 		}
 	}
 	rendering := time.Now()
-	audio, activity, err := w.Media.RenderTranscriptionBatch(ctx, job.Parts)
+	audio, activity, err := w.Media.RenderTranscriptionBatch(ctx, job.Parts, job.AudioSpeed)
 	renderMS := time.Since(rendering).Milliseconds()
 	if err != nil {
 		// Decoding the same stored sources fails the same way again. Only an
@@ -331,13 +334,16 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	}
 	if hasAudio {
 		transcribing := time.Now()
-		transcript, err = w.Gateway.TranscribeBatch(ctx, audio, job.Parts, activity)
+		transcript, err = w.transcribeAtSpeed(ctx, audio, job.Parts, activity, job.AudioSpeed)
 		transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
-		transcript.sent(err, job.DurationMS, job.DurationMS)
+		sentMS := job.AudioSpeed.SentMS(job.DurationMS)
+		transcript.sent(err, sentMS, sentMS)
+		transcript.PlaybackMetrics.Add(job.AudioSpeed, job.DurationMS, sentMS)
 		if err != nil {
-			fail := gatewayFailure(err, job.Attempt)
+			fail := job.gatewayFailure(err)
 			fail.RenderMS, fail.TranscribeMS = renderMS, transcript.TranscribeMS
 			fail.SentAudioMS, fail.RequestAudioMS = transcript.SentAudioMS, transcript.RequestAudioMS
+			fail.PlaybackMetrics = transcript.PlaybackMetrics
 			return Result{}, fail, err
 		}
 	}
@@ -358,7 +364,7 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 }
 
 func validateJob(job Job) error {
-	if job.DurationMS <= 0 || job.DurationMS >= MaximumMS || len(job.Parts) == 0 {
+	if !job.AudioSpeed.Valid() || job.DurationMS <= 0 || job.DurationMS >= MaximumMS || len(job.Parts) == 0 {
 		return errors.New("invalid transcription batch duration")
 	}
 	var end int64

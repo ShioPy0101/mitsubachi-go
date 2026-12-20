@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 // recordingGateway answers with one word at the start of every audible part
@@ -44,6 +45,34 @@ func groupOf() []Job {
 		{ID: 2, JobID: 20, OrganizationID: 3, DurationMS: 1500, Attempt: 1, Parts: []Part{
 			{SegmentID: 201, EndMS: 1500, SourceStartMS: 400, SourceEndMS: 1900},
 		}},
+	}
+}
+
+func TestDispatchAcceleratesCombinedRequestsAndSeparatesDifferentSpeeds(t *testing.T) {
+	jobs := groupOf()
+	jobs[0].AudioSpeed, jobs[1].AudioSpeed = 2, 2
+	queue := &fakeQueue{groups: [][]Job{jobs}}
+	gateway := &recordingGateway{}
+	worker := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
+	if claimed, err := worker.RunOne(t.Context()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	if len(gateway.requests) != 1 || gateway.requests[0][2].StartMS != 1125 {
+		t.Fatalf("sent timeline: %+v", gateway.requests)
+	}
+	first, second := queue.results[1], queue.results[2]
+	if first.SpeedInputMS != 2000 || first.SpeedOutputMS != 1000 || second.SpeedInputMS != 1500 || second.SpeedOutputMS != 750 || second.RequestAudioMS != 1875 || second.Parts[0].Timestamps[0].Start != 0.02 {
+		t.Fatalf("restored results: %+v %+v", first, second)
+	}
+	jobs[1].AudioSpeed = 1.25
+	queue = &fakeQueue{groups: [][]Job{jobs}}
+	gateway = &recordingGateway{}
+	worker = Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
+	if claimed, err := worker.RunOne(t.Context()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	if len(gateway.requests) != 2 || queue.results[2].SpeedOutputMS != 1200 {
+		t.Fatalf("mixed speeds: %+v %+v", gateway.requests, queue.results)
 	}
 }
 
@@ -111,14 +140,14 @@ type selectiveMedia struct {
 	calls  [][]Part
 }
 
-func (m *selectiveMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part) ([]byte, []Activity, error) {
+func (m *selectiveMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
 	m.calls = append(m.calls, parts)
 	for _, part := range parts {
 		if part.SegmentID == m.broken {
 			return nil, nil, errors.New("decode failed")
 		}
 	}
-	return fakeMedia{}.RenderTranscriptionBatch(ctx, parts)
+	return fakeMedia{}.RenderTranscriptionBatch(ctx, parts, speed)
 }
 
 func TestDispatchSendsTheOtherBatchesAloneWhenOneSourceCannotBeDecoded(t *testing.T) {
@@ -198,7 +227,7 @@ func TestDispatchStoresSilentMaterialsAsSilenceWithoutCallingTheProvider(t *test
 
 type silentMedia struct{}
 
-func (silentMedia) RenderTranscriptionBatch(_ context.Context, parts []Part) ([]byte, []Activity, error) {
+func (silentMedia) RenderTranscriptionBatch(_ context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
 	return []byte("mp3"), make([]Activity, len(parts)), nil
 }
 

@@ -21,17 +21,19 @@ const (
 )
 
 type Job struct {
-	ID            int64           `json:"id"`
-	Operation     string          `json:"operation"`
-	Token         string          `json:"lease_token"`
-	SourcePath    string          `json:"source_path"`
-	DurationMS    int64           `json:"duration_ms"`
-	Transcription string          `json:"transcription"`
-	Segments      []SpeechSegment `json:"segments,omitempty"`
+	ID            int64               `json:"id"`
+	Operation     string              `json:"operation"`
+	Token         string              `json:"lease_token"`
+	SourcePath    string              `json:"source_path"`
+	DurationMS    int64               `json:"duration_ms"`
+	AudioSpeed    audio.PlaybackSpeed `json:"audio_speed"`
+	Transcription string              `json:"transcription"`
+	Segments      []SpeechSegment     `json:"segments,omitempty"`
 	// SourceStartMS is where the segment starts in SourcePath. A segment of a
 	// job that keeps its source is a range of that source; a material file
 	// starts at 0.
-	SourceStartMS int64 `json:"source_start_ms"`
+	SourceStartMS    int64 `json:"source_start_ms"`
+	SourceIsOriginal bool  `json:"source_is_original,omitempty"`
 	// RecognitionRanges are the parts of the segment sent for recognition,
 	// in ms from the segment's start. Without them the whole segment is sent.
 	RecognitionRanges [][2]int64 `json:"recognition_ranges,omitempty"`
@@ -44,6 +46,7 @@ type SpeechSegment struct {
 }
 
 type Transcript struct {
+	audio.PlaybackMetrics
 	RequestID     string          `json:"-"`
 	RequestIDs    []string        `json:"gateway_request_ids,omitempty"`
 	Transcription string          `json:"transcription"`
@@ -85,6 +88,7 @@ type ProviderPost struct {
 }
 
 type Failure struct {
+	audio.PlaybackMetrics
 	LimitScope     string         `json:"limit_scope,omitempty"`
 	LimitPeriod    string         `json:"limit_period,omitempty"`
 	LimitUnit      string         `json:"limit_unit,omitempty"`
@@ -146,7 +150,7 @@ type Media interface {
 	CopyMP3(ctx context.Context, source, destination string, interval audio.Interval) error
 	// EncodeRangesMP3 joins the ranges of source, in order and without gaps,
 	// into one MP3.
-	EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int) error
+	EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) error
 }
 
 // rangeBitrateKbps encodes the chunks read from a range of a source, which may
@@ -206,6 +210,7 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	}
 	if transcript, ok := result.(Transcript); ok {
 		failure.SentAudioMS = transcript.SentAudioMS
+		failure.PlaybackMetrics = transcript.PlaybackMetrics
 	}
 	slog.Warn("audio analysis failed", "analysis_id", job.ID, "operation", job.Operation,
 		"dispatched", dispatched, "elapsed_ms", time.Since(started).Milliseconds())
@@ -237,12 +242,16 @@ func (w Worker) process(ctx context.Context, job Job, dispatched *bool) (any, er
 
 func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Transcript, error) {
 	var result Transcript
+	speed := job.AudioSpeed
+	if !speed.Valid() {
+		return result, errors.New("invalid recognition playback speed")
+	}
 	metadata, err := w.Media.Probe(ctx, job.SourcePath)
 	duration := time.Duration(job.DurationMS) * time.Millisecond
 	offset := time.Duration(job.SourceStartMS) * time.Millisecond
 	// A range of a source is cut and encoded chunk by chunk; a material file
 	// is the whole MP3.
-	ranged := job.SourceStartMS != 0
+	ranged := job.SourceIsOriginal || job.SourceStartMS != 0
 	if ranged {
 		if err != nil || offset < 0 || duration <= 0 || duration > 2*time.Hour || offset+duration > metadata.Duration+500*time.Millisecond {
 			return result, errors.New("the range is outside the registered Drive source")
@@ -261,7 +270,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	// A material file sent whole in one request is read as it is; anything
 	// else is cut (and, for ranges, joined) into a temporary MP3.
 	whole := len(chunks) == 1 && len(chunks[0]) == 1 && chunks[0][0] == audio.Interval{End: duration}
-	staged := !whole || ranged
+	staged := !whole || ranged || speed.Value() != 1
 	var texts []string
 	var timestampBytes int
 	path := job.SourcePath
@@ -276,12 +285,12 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	for i, pieces := range chunks {
 		preparing := time.Now()
 		if staged {
-			if ranged || len(pieces) > 1 || recognition != nil {
+			if ranged || len(pieces) > 1 || recognition != nil || speed.Value() != 1 {
 				inSource := make([]audio.Interval, len(pieces))
 				for j, piece := range pieces {
 					inSource[j] = audio.Interval{Start: offset + piece.Start, End: offset + piece.End}
 				}
-				err = w.Media.EncodeRangesMP3(ctx, job.SourcePath, path, inSource, rangeBitrateKbps)
+				err = w.Media.EncodeRangesMP3(ctx, job.SourcePath, path, inSource, rangeBitrateKbps, speed)
 			} else {
 				err = w.Media.CopyMP3(ctx, job.SourcePath, path, pieces[0])
 			}
@@ -301,9 +310,13 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		chunk, err := w.Gateway.Transcribe(ctx, mp3)
 		result.TranscribeMS += time.Since(transcribing).Milliseconds()
 		if mayHaveRunInference(err) {
+			var originalMS int64
 			for _, piece := range pieces {
-				result.SentAudioMS += (piece.End - piece.Start).Milliseconds()
+				originalMS += (piece.End - piece.Start).Milliseconds()
 			}
+			sentMS := speed.SentMS(originalMS)
+			result.SentAudioMS += sentMS
+			result.PlaybackMetrics.Add(speed, originalMS, sentMS)
 		}
 		*dispatched = *dispatched || mayHaveRunInference(err)
 		if err != nil {
@@ -330,8 +343,8 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		}
 		for _, segment := range chunk.Segments {
 			// Times in the request are mapped back to the segment's timeline.
-			startSeconds := segmentTime(pieces, segment.Start).Seconds()
-			endSeconds := min(segmentTime(pieces, segment.End), duration).Seconds()
+			startSeconds := segmentTime(pieces, segment.Start*speed.Value()).Seconds()
+			endSeconds := min(segmentTime(pieces, segment.End*speed.Value()), duration).Seconds()
 			if startSeconds >= 0 && startSeconds < endSeconds && strings.TrimSpace(segment.Text) != "" {
 				entry := SpeechSegment{Start: startSeconds, End: endSeconds, Text: segment.Text}
 				body, err := json.Marshal(entry)

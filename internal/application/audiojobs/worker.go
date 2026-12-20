@@ -15,14 +15,16 @@ import (
 // Ruby's current bounds on the source. Ruby decides the values; the worker
 // keeps its own safety bounds and uses the smaller.
 type SplitOptions struct {
-	BitrateKbps          int     `json:"bitrate_kbps"`
-	MinimumSilenceMS     int     `json:"minimum_silence_ms"`
-	NoiseDB              float64 `json:"noise_db"`
-	PaddingMS            int     `json:"padding_ms"`
-	BrowserTranscription bool    `json:"browser_transcription"`
-	MaximumDurationMS    int64   `json:"maximum_duration_ms"`
-	MaximumSegments      int     `json:"maximum_segments"`
-	MaximumSegmentMS     int64   `json:"maximum_segment_ms"`
+	BitrateKbps            int     `json:"bitrate_kbps"`
+	MinimumSilenceMS       int     `json:"minimum_silence_ms"`
+	NoiseDB                float64 `json:"noise_db"`
+	PaddingMS              int     `json:"padding_ms"`
+	BrowserTranscription   bool    `json:"browser_transcription"`
+	MaximumDurationMS      int64   `json:"maximum_duration_ms"`
+	MaximumSegments        int     `json:"maximum_segments"`
+	MaximumSegmentMS       int64   `json:"maximum_segment_ms"`
+	CompressionEnabled     *bool   `json:"compression_enabled"`
+	CompressionThresholdDB *int    `json:"compression_threshold_db"`
 	// The speech kept before and after voiced spans in the audio sent for
 	// recognition. A Ruby that sends neither has every material sent whole.
 	RecognitionBeforeMS *int `json:"recognition_before_ms"`
@@ -158,6 +160,13 @@ func (w Worker) settings(job Job) audiosplit.Settings {
 		settings.MaximumSegmentDuration = time.Duration(options.MaximumSegmentMS) * time.Millisecond
 	} else if options.BrowserTranscription {
 		settings.MaximumSegmentDuration = 299 * time.Second
+	}
+	if options.CompressionEnabled != nil {
+		settings.Compression.Pauses.Enabled = *options.CompressionEnabled
+		settings.Compression.Stationary.Enabled = *options.CompressionEnabled
+	}
+	if threshold := options.CompressionThresholdDB; threshold != nil && *threshold >= 0 && *threshold <= 80 {
+		settings.Compression.Pauses.BelowSpeechDB = float64(*threshold)
 	}
 	before, after := options.RecognitionBeforeMS, options.RecognitionAfterMS
 	if before != nil && after != nil && *before >= 0 && *after >= 0 {

@@ -124,15 +124,17 @@ func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, i
 // EncodeRangesMP3 decodes source once from shortly before the first range and
 // joins the ranges, in order and without gaps, into one mono MP3. The preroll
 // keeps the decoder's start-up out of the first range (see seekPreroll).
-func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int) error {
-	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || len(ranges) == 0 || bitrateKbps < 8 || bitrateKbps > 320 {
+func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) error {
+	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || len(ranges) == 0 || !speed.Valid() || bitrateKbps < 8 || bitrateKbps > 320 {
 		return fmt.Errorf("invalid MP3 encoding settings")
 	}
 	cursor := time.Duration(0)
+	var length time.Duration
 	for _, interval := range ranges {
 		if interval.Start < cursor || interval.End <= interval.Start {
 			return fmt.Errorf("invalid MP3 encoding ranges")
 		}
+		length += interval.End - interval.Start
 		cursor = interval.End
 	}
 	from := max(ranges[0].Start-seekPreroll*time.Millisecond, 0)
@@ -148,7 +150,11 @@ func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination str
 	for i := range ranges {
 		fmt.Fprintf(&filter, "[a%d]", i)
 	}
-	fmt.Fprintf(&filter, "concat=n=%d:v=0:a=1[out]", len(ranges))
+	fmt.Fprintf(&filter, "concat=n=%d:v=0:a=1", len(ranges))
+	if speed.Value() != 1 {
+		fmt.Fprintf(&filter, ",%s", tempoFilter(speed, length.Milliseconds()))
+	}
+	filter.WriteString("[out]")
 	cmd := exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
 		"-n", "-xerror", "-protocol_whitelist", "file", "-ss", secondsArg(from), "-t", secondsArg(cursor-from), "-i", source,
 		"-filter_complex", filter.String(), "-map", "[out]", "-map_metadata", "-1", "-ac", "1",

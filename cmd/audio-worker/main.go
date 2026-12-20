@@ -163,7 +163,7 @@ func main() {
 // recognitionCompression reads the stages that cut the audio sent for
 // recognition down further than the speech detection's ranges (only when
 // Ruby enables recognition ranges; materials are never affected). Each stage
-// is switched off with 0 in its *_ENABLED setting.
+// uses its built-in enabled default. Ruby controls the enabled state and threshold per job.
 func recognitionCompression() audio.Compression {
 	defaults := audio.DefaultCompression
 	ms := func(name string, fallback time.Duration, high int) time.Duration {
@@ -172,14 +172,14 @@ func recognitionCompression() audio.Compression {
 	pauses, stationary := defaults.Pauses, defaults.Stationary
 	return audio.Compression{
 		Pauses: audio.PauseCompression{
-			Enabled:       envInt("MITSUBACHI_AI_COMPRESS_PAUSES_ENABLED", 1, 0, 1) == 1,
+			Enabled:       pauses.Enabled,
 			Minimum:       ms("MITSUBACHI_AI_COMPRESS_PAUSES_MIN_MS", pauses.Minimum, 5000),
 			Keep:          ms("MITSUBACHI_AI_COMPRESS_PAUSES_KEEP_MS", pauses.Keep, 1000),
 			AboveFloorDB:  float64(envInt("MITSUBACHI_AI_COMPRESS_PAUSES_ABOVE_FLOOR_DB", int(pauses.AboveFloorDB), 0, 60)),
-			BelowSpeechDB: float64(envInt("MITSUBACHI_AI_COMPRESS_PAUSES_BELOW_SPEECH_DB", int(pauses.BelowSpeechDB), 0, 80)),
+			BelowSpeechDB: pauses.BelowSpeechDB,
 		},
 		Stationary: audio.StationaryCompression{
-			Enabled: envInt("MITSUBACHI_AI_COMPRESS_STATIONARY_ENABLED", 1, 0, 1) == 1,
+			Enabled: stationary.Enabled,
 			// In tenths of a decibel (25 = 2.5 dB).
 			FluxDB:      float64(envInt("MITSUBACHI_AI_COMPRESS_STATIONARY_FLUX_DECIDB", int(stationary.FluxDB*10), 0, 200)) / 10,
 			Minimum:     ms("MITSUBACHI_AI_COMPRESS_STATIONARY_MIN_MS", stationary.Minimum, 2000),

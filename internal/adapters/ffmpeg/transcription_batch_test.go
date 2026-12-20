@@ -34,7 +34,7 @@ func TestRenderBatchEncodesOneFileWithPaddingAndKeepsSources(t *testing.T) {
 	combined, activity, err := media.RenderTranscriptionBatch(context.Background(), []transcriptionbatch.Part{
 		{SegmentID: 1, SourcePath: tone, EndMS: 400, SourceEndMS: 400},
 		{SegmentID: 2, SourcePath: silence, StartMS: 650, EndMS: 1050, SourceEndMS: 400},
-	})
+	}, 1)
 	if err != nil || len(activity) != 2 || !activity[0].Audible || activity[1].Audible {
 		t.Fatalf("bad rendered activity: %+v %v", activity, err)
 	}
@@ -74,7 +74,7 @@ func TestRenderBatchReadsTheRangesOfOneFileInOneDecodeAndLeavesThePauseOut(t *te
 	combined, activity, err := media.RenderTranscriptionBatch(context.Background(), []transcriptionbatch.Part{
 		{SegmentID: 1, SourcePath: material, StartMS: 0, EndMS: 500, SourceStartMS: 150, SourceEndMS: 650},
 		{SegmentID: 1, SourcePath: material, StartMS: 500, EndMS: 1000, SourceStartMS: 1550, SourceEndMS: 2050},
-	})
+	}, 1)
 	if err != nil || len(activity) != 2 {
 		t.Fatalf("render: %+v %v", activity, err)
 	}
@@ -112,7 +112,7 @@ func TestRenderBatchReadsARangeOfASourceInAnyFormat(t *testing.T) {
 	media := MediaTools{FFmpeg: ffmpeg, FFprobe: ffprobe}
 	_, activity, err := media.RenderTranscriptionBatch(context.Background(), []transcriptionbatch.Part{
 		{SegmentID: 1, SourcePath: source, EndMS: 600, SourceStartMS: 4900, SourceEndMS: 5500},
-	})
+	}, 1)
 	if err != nil || !activity[0].Audible || activity[0].FirstMS < 80 || activity[0].FirstMS > 120 || activity[0].LastMS > 520 {
 		t.Fatalf("activity %+v, error %v", activity, err)
 	}

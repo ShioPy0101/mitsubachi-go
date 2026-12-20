@@ -13,12 +13,16 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/transcriptionbatch"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 const pcmSamplesPerMS = 16
 const pcmBytesPerMS = pcmSamplesPerMS * 2
 
-func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transcriptionbatch.Part) ([]byte, []transcriptionbatch.Activity, error) {
+func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transcriptionbatch.Part, speed audio.PlaybackSpeed) ([]byte, []transcriptionbatch.Activity, error) {
+	if !speed.Valid() {
+		return nil, nil, errors.New("invalid recognition playback speed")
+	}
 	dir, err := os.MkdirTemp("", "mitsubachi-batch-transcription-")
 	if err != nil {
 		return nil, nil, err
@@ -65,9 +69,12 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 		return nil, nil, err
 	}
 	encoded := filepath.Join(dir, "batch.mp3")
-	cmd := exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-v", "error", "-n", "-xerror",
-		"-f", "s16le", "-ar", "16000", "-ac", "1", "-i", pcmPath,
-		"-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", "32k", "-write_xing", "1", "-f", "mp3", encoded)
+	args := []string{"-nostdin", "-v", "error", "-n", "-xerror", "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", pcmPath}
+	if speed.Value() != 1 {
+		args = append(args, "-af", tempoFilter(speed, end))
+	}
+	args = append(args, "-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", "32k", "-write_xing", "1", "-f", "mp3", encoded)
+	cmd := exec.CommandContext(ctx, t.FFmpeg, args...)
 	if err := cmd.Run(); err != nil {
 		return nil, nil, errors.New("could not encode batch audio")
 	}

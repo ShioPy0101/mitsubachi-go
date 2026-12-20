@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 func TestDistributeUsesOffsetsAndNeverAssignsPaddingButKeepsWordsInQuietParts(t *testing.T) {
@@ -232,7 +233,7 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 
 type fakeMedia struct{}
 
-func (fakeMedia) RenderTranscriptionBatch(_ context.Context, parts []Part) ([]byte, []Activity, error) {
+func (fakeMedia) RenderTranscriptionBatch(_ context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
 	activity := make([]Activity, len(parts))
 	for i := range activity {
 		activity[i].Audible = true
@@ -391,9 +392,9 @@ type countingMedia struct {
 	renders int
 }
 
-func (m *countingMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part) ([]byte, []Activity, error) {
+func (m *countingMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
 	m.renders++
-	return m.fakeMedia.RenderTranscriptionBatch(ctx, parts)
+	return m.fakeMedia.RenderTranscriptionBatch(ctx, parts, speed)
 }
 
 func TestQuotaWaitIsDecidedBeforeRenderingAndLetsOtherBatchesRun(t *testing.T) {
