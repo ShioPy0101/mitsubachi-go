@@ -64,3 +64,47 @@ func TestRecognitionKeepsTheMaterialsOfTheRealSilenceDetection(t *testing.T) {
 		t.Fatalf("recognition %v sends %v of %v", cut.Recognition, sent, material)
 	}
 }
+
+func TestEncodeRangesJoinsOnlyTheRangesInOrder(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.wav")
+	// Tones at 2.0-2.4 s and 6.0-6.4 s of an otherwise silent 8 s recording.
+	filter := `aevalsrc=if(between(t\,2\,2.4)+between(t\,6\,6.4)\,0.3*sin(600*2*PI*t)\,0):s=44100:d=8`
+	if data, err := exec.Command(ffmpegPath, "-v", "error", "-f", "lavfi", "-i", filter, source).CombinedOutput(); err != nil {
+		t.Fatalf("create fixture: %v %s", err, data)
+	}
+	destination := filepath.Join(dir, "ranges.mp3")
+	media := ffmpeg.MediaTools{FFmpeg: ffmpegPath}
+	ranges := []audio.Interval{{Start: 1900 * time.Millisecond, End: 2500 * time.Millisecond}, {Start: 5900 * time.Millisecond, End: 6500 * time.Millisecond}}
+	if err := media.EncodeRangesMP3(t.Context(), source, destination, ranges, 64); err != nil {
+		t.Fatal(err)
+	}
+	pcm, err := exec.Command(ffmpegPath, "-v", "error", "-i", destination, "-f", "s16le", "-ac", "1", "-ar", "8000", "-").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 8 kHz samples: loud at 100-500 ms and 700-1100 ms, quiet between.
+	level := func(fromMS, toMS int) (peak int) {
+		for i := fromMS * 8; i < toMS*8 && 2*i+1 < len(pcm); i++ {
+			peak = max(peak, abs(int(int16(uint16(pcm[2*i])|uint16(pcm[2*i+1])<<8))))
+		}
+		return peak
+	}
+	if n := len(pcm) / 16; n < 1150 || n > 1300 {
+		t.Fatalf("joined length %d ms, want about 1200 ms", n)
+	}
+	if level(150, 450) < 3000 || level(750, 1050) < 3000 || level(550, 650) > 300 {
+		t.Fatalf("levels: first %d, second %d, between %d", level(150, 450), level(750, 1050), level(550, 650))
+	}
+}
+
+func abs(value int) int {
+	if value < 0 {
+		return -value
+	}
+	return value
+}

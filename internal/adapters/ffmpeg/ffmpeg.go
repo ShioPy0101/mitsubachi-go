@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
@@ -116,6 +117,40 @@ func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, i
 		"-c:a", "libmp3lame", "-b:a", strconv.Itoa(bitrateKbps)+"k", "-f", "mp3", destination)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("encode MP3: %w", err)
+	}
+	return nil
+}
+
+// EncodeRangesMP3 decodes source once from shortly before the first range and
+// joins the ranges, in order and without gaps, into one mono MP3. The preroll
+// keeps the decoder's start-up out of the first range (see seekPreroll).
+func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int) error {
+	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || len(ranges) == 0 || bitrateKbps < 8 || bitrateKbps > 320 {
+		return fmt.Errorf("invalid MP3 encoding settings")
+	}
+	cursor := time.Duration(0)
+	for _, interval := range ranges {
+		if interval.Start < cursor || interval.End <= interval.Start {
+			return fmt.Errorf("invalid MP3 encoding ranges")
+		}
+		cursor = interval.End
+	}
+	from := max(ranges[0].Start-seekPreroll*time.Millisecond, 0)
+	var filter strings.Builder
+	for i, interval := range ranges {
+		fmt.Fprintf(&filter, "[0:a:0]atrim=start=%s:end=%s,asetpts=PTS-STARTPTS[a%d];",
+			secondsArg(interval.Start-from), secondsArg(interval.End-from), i)
+	}
+	for i := range ranges {
+		fmt.Fprintf(&filter, "[a%d]", i)
+	}
+	fmt.Fprintf(&filter, "concat=n=%d:v=0:a=1[out]", len(ranges))
+	cmd := exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+		"-n", "-xerror", "-protocol_whitelist", "file", "-ss", secondsArg(from), "-t", secondsArg(cursor-from), "-i", source,
+		"-filter_complex", filter.String(), "-map", "[out]", "-map_metadata", "-1", "-ac", "1",
+		"-c:a", "libmp3lame", "-b:a", strconv.Itoa(bitrateKbps)+"k", "-f", "mp3", destination)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("encode MP3 ranges: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 	return nil
 }
