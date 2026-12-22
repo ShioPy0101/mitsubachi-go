@@ -63,8 +63,8 @@ func TestSilenceDetectionKeepsTheMaterialsAndCutsPausesForRecognition(t *testing
 	if err != nil || asked != 500*time.Millisecond {
 		t.Fatalf("without recognition the detection is unchanged: asked %v, error %v", asked, err)
 	}
-	if len(before.Recognition) != 2 || before.Recognition[0][0] != (audio.Interval{End: 3300 * time.Millisecond}) {
-		t.Fatalf("without recognition each material is sent whole: %v", before.Recognition)
+	if !slices.Equal(before.Recognition, before.Intervals) {
+		t.Fatalf("without recognition the speech regions are sent whole: %v", before.Recognition)
 	}
 
 	settings.Recognition = audio.Recognition{Enabled: true, Before: 50 * time.Millisecond, After: 50 * time.Millisecond}
@@ -75,11 +75,12 @@ func TestSilenceDetectionKeepsTheMaterialsAndCutsPausesForRecognition(t *testing
 	if !slices.Equal(after.Intervals, before.Intervals) {
 		t.Fatalf("materials changed: %v, was %v", after.Intervals, before.Intervals)
 	}
-	// Material 850..4150: speech 1000..2000 and 2300..4000, 50 ms around each.
-	want := []audio.Interval{{Start: 100 * time.Millisecond, End: 1200 * time.Millisecond},
-		{Start: 1400 * time.Millisecond, End: 3200 * time.Millisecond}}
-	if !slices.Equal(after.Recognition[0], want) {
-		t.Fatalf("recognition %v, want %v", after.Recognition[0], want)
+	// Material 850..4150: speech 1000..2000 and 2300..4000, 50 ms around
+	// each, on the source timeline.
+	want := []audio.Interval{{Start: 950 * time.Millisecond, End: 2050 * time.Millisecond},
+		{Start: 2250 * time.Millisecond, End: 4050 * time.Millisecond}}
+	if !slices.Equal(after.Recognition[:2], want) {
+		t.Fatalf("recognition %v, want %v", after.Recognition, want)
 	}
 }
 
@@ -95,7 +96,7 @@ func TestBrowserDetectionUsesTheBrowsersMaterialsAndVoicedFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.Equal(plan.Intervals, []audio.Interval{{End: 768 * time.Millisecond}}) ||
-		!slices.Equal(plan.Recognition[0], []audio.Interval{{End: 292 * time.Millisecond}}) {
+		!slices.Equal(plan.Recognition, []audio.Interval{{End: 292 * time.Millisecond}}) {
 		t.Fatalf("plan %+v", plan)
 	}
 }
@@ -140,9 +141,7 @@ func TestCompressionRunsOnlyForRecognitionAndFallsBackToTheDetectionsRanges(t *t
 		t.Fatalf("a failed feature read keeps the detection's ranges: %+v, %v", fallback.Compressed, err)
 	}
 	plain, _ := Splitter{Media: pausedMedia{asked: &asked}}.Plan(t.Context(), "source", settings, nil)
-	for i := range plain.Recognition {
-		if !slices.Equal(fallback.Recognition[i], plain.Recognition[i]) {
-			t.Fatalf("fallback ranges %v, want %v", fallback.Recognition, plain.Recognition)
-		}
+	if !slices.Equal(fallback.Recognition, plain.Recognition) {
+		t.Fatalf("fallback ranges %v, want %v", fallback.Recognition, plain.Recognition)
 	}
 }

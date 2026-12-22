@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -12,144 +11,16 @@ import (
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
-func TestDistributeUsesOffsetsAndNeverAssignsPaddingButKeepsWordsInQuietParts(t *testing.T) {
-	parts := []Part{
-		{SegmentID: 7, StartMS: 0, EndMS: 1000, SourceStartMS: 500, SourceEndMS: 1500},
-		{SegmentID: 3, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
-		{SegmentID: 4, StartMS: 2250, EndMS: 2700, SourceEndMS: 450},
+// batch is a batch of one recording: its ranges back to back from 0.
+func batch(id int64, sources ...[2]int64) Job {
+	job := Job{ID: id, JobID: id * 10, SourcePath: "/recordings/source.wav"}
+	for _, source := range sources {
+		length := source[1] - source[0]
+		job.Parts = append(job.Parts, audio.RecognitionPart{StartMS: job.DurationMS, EndMS: job.DurationMS + length,
+			SourceStartMS: source[0], SourceEndMS: source[1]})
+		job.DurationMS += length
 	}
-	activity := []Activity{{Audible: true}, {Audible: true}, {}}
-	words := []Word{
-		{StartMS: 750, EndMS: 1100, Text: "東京"},
-		{StartMS: 1120, EndMS: 1200, Text: "雑音"},
-		{StartMS: 1210, EndMS: 1420, Text: "品川"},
-		{StartMS: 2300, EndMS: 2400, Text: "幻聴"},
-	}
-	got, ambiguous, err := distribute(parts, activity, words, 2700)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The local energy check found part 3 quiet, but the provider heard words
-	// there: what the provider answered is kept.
-	if got[0].SegmentID != 7 || got[0].Text != "東京" || got[0].SourceStartMS != 500 ||
-		!reflect.DeepEqual(got[0].Timestamps, []audioanalysis.SpeechSegment{{Start: .75, End: 1, Text: "東京", SourceRanges: [][2]int64{{1250, 1500}}}}) ||
-		got[1].Text != "品川" || got[1].Timestamps[0].Start != 0 ||
-		got[2].Silence || got[2].Text != "幻聴" || !reflect.DeepEqual(ambiguous, []bool{false, false, false}) {
-		t.Fatalf("unexpected mapping: %+v %v", got, ambiguous)
-	}
-}
-
-func TestDistributeDoesNotGuessWhichMaterialOwnsABoundaryWord(t *testing.T) {
-	parts := []Part{
-		{SegmentID: 1, EndMS: 1000, SourceEndMS: 1000},
-		{SegmentID: 2, StartMS: 1250, EndMS: 2250, SourceEndMS: 1000},
-	}
-	got, ambiguous, err := distribute(parts, []Activity{{Audible: true}, {Audible: true}},
-		[]Word{{StartMS: 900, EndMS: 1500, Text: "不明"}}, 2250)
-	if err != nil || !reflect.DeepEqual(ambiguous, []bool{true, true}) || got[0].Text != "" || got[1].Text != "" {
-		t.Fatalf("boundary word was assigned: %+v %v %v", got, ambiguous, err)
-	}
-}
-
-func TestDistributeStoresAudiblePartsWithoutWordsAsEmptyResults(t *testing.T) {
-	// Energy marks a chime or noise as audible. Gemini answered the whole batch,
-	// so a part that received no words has no speech; it is not incomplete.
-	parts := []Part{
-		{SegmentID: 1, StartMS: 0, EndMS: 21_216, SourceEndMS: 21_216},
-		{SegmentID: 2, StartMS: 21_466, EndMS: 23_194, SourceEndMS: 1_728},
-		{SegmentID: 3, StartMS: 23_444, EndMS: 32_276, SourceEndMS: 8_832},
-	}
-	activity := []Activity{
-		{Audible: true, FirstMS: 0, LastMS: 21_000},
-		{Audible: true, FirstMS: 100, LastMS: 1_600},
-		{Audible: true, FirstMS: 200, LastMS: 8_800},
-	}
-	for name, words := range map[string][]Word{
-		"chime between announcements": {
-			{StartMS: 80, EndMS: 600, Text: "まもなく"},
-			{StartMS: 23_700, EndMS: 24_200, Text: "お出口"},
-		},
-		// Speech followed by a long chime in the same part, and an audible
-		// last part without words: neither is judged by length or position.
-		"speech only at the start": {{StartMS: 80, EndMS: 600, Text: "まもなく"}},
-		"no words at all":          {},
-	} {
-		got, _, err := distribute(parts, activity, words, 32_276)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if len(got) != len(parts) {
-			t.Fatalf("%s: every requested part needs a result: %+v", name, got)
-		}
-		for i, result := range got {
-			if result.SegmentID != parts[i].SegmentID || result.Silence != (result.Text == "") ||
-				(result.Silence && len(result.Timestamps) != 0) {
-				t.Fatalf("%s: inconsistent part result: %+v", name, result)
-			}
-		}
-	}
-}
-
-func TestDistributeNormalizesTimingInsteadOfFailing(t *testing.T) {
-	parts := []Part{{SegmentID: 1, EndMS: 10_000}}
-	for name, words := range map[string][]Word{
-		"past the end": {{StartMS: 100, EndMS: 10_300, Text: "範囲外"}},
-		"backwards":    {{StartMS: 500, EndMS: 600, Text: "後"}, {StartMS: 100, EndMS: 200, Text: "前"}},
-		"zero length":  {{StartMS: 300, EndMS: 300, Text: "長さ0"}},
-		"only a blank": {{StartMS: 100, EndMS: 200, Text: " "}, {StartMS: 200, EndMS: 300, Text: "残る"}},
-		"long":         {{StartMS: 0, EndMS: 9_000, Text: strings.Repeat("長", 100_000)}},
-	} {
-		got, ambiguous, err := distribute(parts, []Activity{{Audible: true, LastMS: 9500}}, words, 10_000)
-		if err != nil || ambiguous[0] || got[0].Silence || got[0].Text == "" {
-			t.Fatalf("%s: %v %v %+v", name, err, ambiguous, got)
-		}
-		for _, span := range got[0].Timestamps {
-			if span.Start < 0 || span.End < span.Start || span.End > 10 {
-				t.Fatalf("%s: timing not normalized: %+v", name, got[0].Timestamps)
-			}
-		}
-	}
-}
-
-func TestDistributeReportsOnlyThePartsTextWithoutTimingMayBelongTo(t *testing.T) {
-	parts := []Part{
-		{SegmentID: 1, StartMS: 0, EndMS: 1000},
-		{SegmentID: 2, StartMS: 1250, EndMS: 2000},
-		{SegmentID: 3, StartMS: 2250, EndMS: 3000},
-	}
-	activity := []Activity{{Audible: true}, {Audible: true}, {Audible: true}}
-	got, ambiguous, err := distribute(parts, activity, []Word{
-		{StartMS: 100, EndMS: 400, Text: "一"},
-		// Estimated within part 1 only: placed there.
-		{StartMS: 400, EndMS: 900, Text: "推定", Estimated: true},
-		// Estimated over the gap between parts 2 and 3: either may own it.
-		{StartMS: 1500, EndMS: 2600, Text: "不明", Estimated: true},
-	}, 3000)
-	if err != nil || got[0].Text != "一推定" || !reflect.DeepEqual(ambiguous, []bool{false, true, true}) {
-		t.Fatalf("unexpected: %v %v %+v", err, ambiguous, got)
-	}
-}
-
-func TestDistributeKeepsTextWithoutTimingInTheFileWhoseRangesItSpans(t *testing.T) {
-	// File 1 sent as two ranges for recognition (its pause left out), then
-	// file 2 after the padding between files.
-	parts := []Part{
-		{SegmentID: 1, StartMS: 0, EndMS: 1000, SourceStartMS: 200, SourceEndMS: 1200},
-		{SegmentID: 1, StartMS: 1000, EndMS: 1800, SourceStartMS: 3000, SourceEndMS: 3800},
-		{SegmentID: 2, StartMS: 2050, EndMS: 3000, SourceStartMS: 0, SourceEndMS: 950},
-	}
-	activity := []Activity{{Audible: true}, {Audible: true}, {Audible: true}}
-	got, ambiguous, err := distribute(parts, activity, []Word{
-		{StartMS: 100, EndMS: 700, Text: "次は"},
-		{StartMS: 700, EndMS: 1500, Text: "品川", Estimated: true},
-		{StartMS: 2100, EndMS: 2500, Text: "です"},
-	}, 3000)
-	if err != nil || !reflect.DeepEqual(ambiguous, []bool{false, false, false}) {
-		t.Fatalf("text within one file was reported as ambiguous: %v %v", ambiguous, err)
-	}
-	if got[0].Text+got[1].Text != "次は品川" || got[2].Text != "です" {
-		t.Fatalf("unexpected mapping: %+v", got)
-	}
+	return job
 }
 
 type fakeQueue struct {
@@ -261,7 +132,7 @@ type fakeProvider struct {
 func (p *fakeProvider) TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error) {
 	err := p.results[p.calls]
 	p.calls++
-	return Transcript{Words: []Word{{StartMS: 10, EndMS: 500, Text: "案内"}}}, err
+	return Transcript{Pieces: []Piece{timedPiece("案内", 10, 500)}}, err
 }
 
 func TestWorkerYieldsAfterQuotaAndKeepsTheSameProviderForRetries(t *testing.T) {
@@ -273,7 +144,8 @@ func TestWorkerYieldsAfterQuotaAndKeepsTheSameProviderForRetries(t *testing.T) {
 	temporary := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
 		Source: "gemini", Code: "provider_error", GatewayStatus: 502, ProviderStatus: 500, ProviderRPCStatus: "INTERNAL",
 	}}
-	first := Job{ID: 1, DurationMS: 1000, Parts: []Part{{SegmentID: 11, EndMS: 1000, SourceEndMS: 1000}}, Attempt: 1}
+	first := batch(1, [2]int64{0, 1000})
+	first.Attempt = 1
 	second := first
 	second.ID = 2
 	queue := &fakeQueue{jobs: []Job{first, second}}
@@ -308,77 +180,81 @@ type twoPartGateway struct{ calls int }
 
 func (g *twoPartGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
 	g.calls++
-	if len(parts) != 2 {
-		return Transcript{}, errors.New("parts were not sent together")
+	if len(parts) != 2 || parts[1].StartMS != parts[0].EndMS {
+		return Transcript{}, errors.New("ranges of one recording were not sent back to back")
 	}
-	return Transcript{Words: []Word{
-		{StartMS: 5, EndMS: 300, Text: "東京"},
-		{StartMS: 1255, EndMS: 1500, Text: "品川"},
-	}}, nil
+	return Transcript{Pieces: []Piece{timedPiece("東京", 5, 300), timedPiece("品川", 1005, 1500)}}, nil
 }
 
-func TestWorkerSendsTwoMaterialsInOneRequest(t *testing.T) {
-	queue := &fakeQueue{jobs: []Job{{ID: 5, DurationMS: 2000, Parts: []Part{
-		{SegmentID: 7, EndMS: 1000, SourceEndMS: 1000},
-		{SegmentID: 3, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
-	}}}}
+func TestWorkerSendsARecordingsRangesInOneRequestAndRestoresThemToTheSource(t *testing.T) {
+	// Two ranges of one recording, which may lie in two materials: the
+	// worker neither knows nor cares.
+	queue := &fakeQueue{jobs: []Job{batch(5, [2]int64{3000, 4000}, [2]int64{9000, 10_000})}}
 	provider := &twoPartGateway{}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: provider}
 	claimed, err := w.RunOne(context.Background())
 	if !claimed || err != nil || len(queue.failed) > 0 || provider.calls != 1 {
 		t.Fatalf("batch not completed in one call: %t %v %+v %d", claimed, err, queue.failed, provider.calls)
 	}
-	if len(queue.result.Parts) != 2 || queue.result.Parts[0].Text != "東京" || queue.result.Parts[1].Text != "品川" {
-		t.Fatalf("unexpected transcription: %+v", queue.result.Parts)
+	words := queue.result.Words
+	if len(words) != 2 || *words[0].StartMS != 3005 || *words[1].StartMS != 9005 || *words[1].EndMS != 9500 ||
+		queue.result.ProviderTimes != "provider" || len(queue.result.Timeline) != 2 || queue.result.Timeline[1].SourceStartMS != 9000 {
+		t.Fatalf("unexpected result: %+v", queue.result)
 	}
 }
 
 type noSpeechGateway struct {
-	calls int
-	words []Word
+	calls  int
+	pieces []Piece
 }
 
 func (g *noSpeechGateway) TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error) {
 	g.calls++
-	return Transcript{Words: g.words, NoSpeech: len(g.words) == 0, Metrics: Metrics{RequestCount: 1}}, nil
+	return Transcript{Pieces: g.pieces, NoSpeech: len(g.pieces) == 0, Metrics: Metrics{RequestCount: 1}}, nil
 }
 
-func TestWorkerStoresConfirmedNoSpeechAsSilenceWithoutRetrying(t *testing.T) {
-	job := Job{ID: 9, DurationMS: 2000, Parts: []Part{
-		{SegmentID: 7, EndMS: 1000, SourceEndMS: 1000},
-		{SegmentID: 3, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
-	}}
-	queue := &fakeQueue{jobs: []Job{job}}
+func TestWorkerStoresConfirmedNoSpeechWithoutRetrying(t *testing.T) {
+	queue := &fakeQueue{jobs: []Job{batch(9, [2]int64{0, 1000}, [2]int64{2000, 2750})}}
 	provider := &noSpeechGateway{}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: provider}
 	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
 		t.Fatalf("worker failed: claimed=%t err=%v", claimed, err)
 	}
-	if len(queue.failed) != 0 || provider.calls != 1 || len(queue.result.Parts) != 2 {
-		t.Fatalf("no-speech batch was not completed once: failed=%+v calls=%d", queue.failed, provider.calls)
-	}
-	for _, part := range queue.result.Parts {
-		if !part.Silence || part.Text != "" || part.Timestamps != nil {
-			t.Fatalf("no-speech part was not stored as silence: %+v", part)
-		}
+	if len(queue.failed) != 0 || provider.calls != 1 || !queue.result.NoSpeech || queue.result.Quiet ||
+		queue.result.Words == nil || len(queue.result.Words) != 0 {
+		t.Fatalf("no-speech batch was not completed once: failed=%+v calls=%d result=%+v", queue.failed, provider.calls, queue.result)
 	}
 }
 
-func TestWorkerCompletesAnEmptyTranscriptOnceWithoutRetrying(t *testing.T) {
-	// The Gateway client has already checked the structure of the response,
-	// so an empty word list is a valid result for every requested part.
-	queue := &fakeQueue{jobs: []Job{{ID: 10, DurationMS: 1000, Parts: []Part{{SegmentID: 1, EndMS: 1000, SourceEndMS: 1000}}}}}
-	calls := 0
-	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
-		calls++
-		return Transcript{Words: []Word{}}, nil
-	})}
-	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
-		t.Fatalf("worker failed: claimed=%t err=%v", claimed, err)
+type quietMedia struct{}
+
+func (quietMedia) RenderTranscriptionBatch(_ context.Context, parts []Part, speed audio.PlaybackSpeed) (RenderedBatch, error) {
+	return RenderedBatch{Audio: []byte("mp3"), Activity: make([]Activity, len(parts)), Parts: idealParts(parts, speed)}, nil
+}
+
+func TestWorkerDoesNotSendAudioWithNothingAudibleAndSaysSo(t *testing.T) {
+	queue := &fakeQueue{jobs: []Job{batch(4, [2]int64{0, 1000})}}
+	provider := &noSpeechGateway{}
+	w := Worker{Queue: queue, Media: quietMedia{}, Gateway: provider}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	if len(queue.failed) != 0 || len(queue.finished) != 1 || calls != 1 ||
-		len(queue.result.Parts) != 1 || !queue.result.Parts[0].Silence {
-		t.Fatalf("empty transcript was not completed once: failed=%+v result=%+v calls=%d", queue.failed, queue.result, calls)
+	// Quiet is a local measurement, not the provider's answer.
+	if provider.calls != 0 || !queue.result.Quiet || queue.result.NoSpeech || len(queue.finished) != 1 {
+		t.Fatalf("calls=%d result=%+v", provider.calls, queue.result)
+	}
+}
+
+func TestWorkerKeepsTimesAnOlderGatewayCorrectedApartFromTheProvidersOwn(t *testing.T) {
+	queue := &fakeQueue{jobs: []Job{batch(10, [2]int64{0, 1000})}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
+		return Transcript{Pieces: []Piece{timedPiece("案内", 10, 20)}, Corrected: true}, nil
+	})}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if queue.result.ProviderTimes != "gateway" {
+		t.Fatalf("result: %+v", queue.result)
 	}
 }
 
@@ -386,6 +262,44 @@ type gatewayFunc func() (Transcript, error)
 
 func (f gatewayFunc) TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error) {
 	return f()
+}
+
+func TestValidateJobRequiresGosOwnPlan(t *testing.T) {
+	good := batch(1, [2]int64{0, 1000}, [2]int64{5000, 5500})
+	if err := validateJob(good); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*Job){
+		"padding inside a recording": func(j *Job) { j.Parts[1].StartMS += 250; j.Parts[1].EndMS += 250; j.DurationMS += 250 },
+		"ranges out of order":        func(j *Job) { j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 500, 1000 },
+		"no source":                  func(j *Job) { j.SourcePath = "" },
+		"wrong length":               func(j *Job) { j.DurationMS++ },
+	} {
+		job := batch(1, [2]int64{0, 1000}, [2]int64{5000, 5500})
+		change(&job)
+		if validateJob(job) == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+}
+
+func TestATooLargeBatchIsPlannedAgainFromItsRanges(t *testing.T) {
+	job := batch(1, [2]int64{0, 1500}, [2]int64{4000, 5000})
+	failure := job.renderedTooLong(job.DurationMS * 2)
+	if failure.MaximumAudioMS != (MaximumMS-1000)/2 || len(failure.Replacement) != 0 {
+		// The batch is far below the provider's limit; halving it is still
+		// larger than the batch, so nothing smaller is proposed.
+		t.Fatalf("failure: %+v", failure)
+	}
+	replacement := job.replan(1200)
+	want := []audio.RecognitionBatch{
+		{DurationMS: 1200, Parts: []audio.RecognitionPart{{StartMS: 0, EndMS: 1200, SourceStartMS: 0, SourceEndMS: 1200}}},
+		{DurationMS: 300, Parts: []audio.RecognitionPart{{StartMS: 0, EndMS: 300, SourceStartMS: 1200, SourceEndMS: 1500}}},
+		{DurationMS: 1000, Parts: []audio.RecognitionPart{{StartMS: 0, EndMS: 1000, SourceStartMS: 4000, SourceEndMS: 5000}}},
+	}
+	if !reflect.DeepEqual(replacement, want) {
+		t.Fatalf("replacement: %+v", replacement)
+	}
 }
 
 type checkedProvider struct {
@@ -411,7 +325,8 @@ func (m *countingMedia) RenderTranscriptionBatch(ctx context.Context, parts []Pa
 
 func TestQuotaWaitIsDecidedBeforeRenderingAndLetsOtherBatchesRun(t *testing.T) {
 	recovers := time.Now().Add(20 * time.Minute).Truncate(time.Second)
-	job := Job{ID: 1, DurationMS: 1000, Parts: []Part{{SegmentID: 11, EndMS: 1000, SourceEndMS: 1000}}, Attempt: 2}
+	job := batch(1, [2]int64{0, 1000})
+	job.Attempt = 2
 	other := job
 	other.ID = 2
 	queue := &fakeQueue{jobs: []Job{job, other}}
@@ -461,14 +376,5 @@ func TestBackoffGrowsExponentiallyAndIsCapped(t *testing.T) {
 	}
 	if audioanalysis.Backoff(1) != 15*time.Second || audioanalysis.Backoff(3) != time.Minute || previous != 5*time.Minute {
 		t.Fatalf("unexpected backoff schedule")
-	}
-}
-
-func TestGroupedSourceRangesKeepPausesAndRemovedGaps(t *testing.T) {
-	parts := []Part{{SegmentID: 7, StartMS: 0, EndMS: 1000, SourceStartMS: 1000}, {SegmentID: 7, StartMS: 1250, EndMS: 2250, SourceStartMS: 9000}, {SegmentID: 8, StartMS: 2500, EndMS: 3000, SourceStartMS: 0}}
-	got := groupedSourceRanges(parts, 7, [][2]int64{{1100, 1200}, {1400, 1500}, {9100, 9500}})
-	want := [][2]int64{{1100, 1500}, {9100, 9500}}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %v want %v", got, want)
 	}
 }

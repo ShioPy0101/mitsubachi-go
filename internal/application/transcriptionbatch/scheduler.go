@@ -182,7 +182,9 @@ func (s Scheduler) take(waiting map[owner]*held, key owner) Dispatch {
 	group := waiting[key]
 	taken := group.jobs[:1]
 	for _, job := range group.jobs[1:] {
-		if job.AudioSpeed.Value() != taken[0].AudioSpeed.Value() || len(taken) >= s.MaxBatches || groupDuration(append(taken[:len(taken):len(taken)], job)) >= MaximumMS {
+		// An exclusive batch is only ever sent alone.
+		if taken[0].Exclusive || job.Exclusive ||
+			job.AudioSpeed.Value() != taken[0].AudioSpeed.Value() || len(taken) >= s.MaxBatches || groupDuration(append(taken[:len(taken):len(taken)], job)) >= MaximumMS {
 			break
 		}
 		taken = append(taken, job)

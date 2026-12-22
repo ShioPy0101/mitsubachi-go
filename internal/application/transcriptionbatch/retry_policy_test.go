@@ -98,7 +98,7 @@ func (failingMedia) RenderTranscriptionBatch(context.Context, []Part, audio.Play
 }
 
 func TestUndecodableSourcesFailWithoutCallingGemini(t *testing.T) {
-	queue := &fakeQueue{jobs: []Job{{ID: 1, DurationMS: 1000, Attempt: 1, Parts: []Part{{SegmentID: 1, EndMS: 1000, SourceEndMS: 1000}}}}}
+	queue := &fakeQueue{jobs: []Job{{ID: 1, DurationMS: 1000, Attempt: 1, SourcePath: "/s", Parts: []audio.RecognitionPart{{EndMS: 1000, SourceEndMS: 1000}}}}}
 	provider := &noSpeechGateway{}
 	w := Worker{Queue: queue, Media: failingMedia{}, Gateway: provider}
 	if _, err := w.RunOne(context.Background()); err != nil {
@@ -109,22 +109,26 @@ func TestUndecodableSourcesFailWithoutCallingGemini(t *testing.T) {
 	}
 }
 
-func TestTimingFaultsInAnHTTP200AnswerAreCorrectedNotFailed(t *testing.T) {
-	queue := &fakeQueue{jobs: []Job{{ID: 2, DurationMS: 10_000, Attempt: 1, Parts: []Part{{SegmentID: 1, EndMS: 10_000, SourceEndMS: 10_000}}}}}
+func TestTimingFaultsInAnHTTP200AnswerAreKeptNotFailed(t *testing.T) {
+	queue := &fakeQueue{jobs: []Job{{ID: 2, DurationMS: 10_000, Attempt: 1, SourcePath: "/s", Parts: []audio.RecognitionPart{{EndMS: 10_000, SourceEndMS: 10_000}}}}}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
-		return Transcript{Words: []Word{{StartMS: 500, EndMS: 600, Text: "後"}, {StartMS: 100, EndMS: 200, Text: "前"}},
+		return Transcript{Pieces: []Piece{timedPiece("後", 500, 600), timedPiece("前", 100, 200)},
 			Metrics: Metrics{RequestCount: 1}}, nil
 	})}
 	if _, err := w.RunOne(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(queue.failed) != 0 || len(queue.finished) != 1 || queue.result.Parts[0].Text != "後前" {
+	words := queue.result.Words
+	// Two times that contradict each other: one of them is trusted, the text
+	// and order of both are kept, and so are both times as received.
+	if len(queue.failed) != 0 || len(queue.finished) != 1 || len(words) != 2 || words[0].Text != "後" ||
+		words[0].Timing == words[1].Timing || *words[0].ProviderStartMS != 500 || *words[1].ProviderStartMS != 100 {
 		t.Fatalf("the answer should be kept: %+v %+v", queue.failed, queue.result)
 	}
 }
 
 func TestAProviderAnswerThatCannotBeReadIsSentAgain(t *testing.T) {
-	queue := &fakeQueue{jobs: []Job{{ID: 2, DurationMS: 10_000, Attempt: 1, Parts: []Part{{SegmentID: 1, EndMS: 10_000, SourceEndMS: 10_000}}}}}
+	queue := &fakeQueue{jobs: []Job{{ID: 2, DurationMS: 10_000, Attempt: 1, SourcePath: "/s", Parts: []audio.RecognitionPart{{EndMS: 10_000, SourceEndMS: 10_000}}}}}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
 		return Transcript{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini",
 			Code: "provider_incomplete_transcription", ProviderStatus: 200, GatewayStatus: 502, Class: audioanalysis.ClassProviderContract}}
@@ -139,7 +143,7 @@ func TestAProviderAnswerThatCannotBeReadIsSentAgain(t *testing.T) {
 }
 
 func TestAnUnreadableSuccessfulGatewayResponseIsNotSentAgain(t *testing.T) {
-	queue := &fakeQueue{jobs: []Job{{ID: 3, DurationMS: 10_000, Attempt: 1, Parts: []Part{{SegmentID: 1, EndMS: 10_000, SourceEndMS: 10_000}}}}}
+	queue := &fakeQueue{jobs: []Job{{ID: 3, DurationMS: 10_000, Attempt: 1, SourcePath: "/s", Parts: []audio.RecognitionPart{{EndMS: 10_000, SourceEndMS: 10_000}}}}}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
 		return Transcript{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "invalid_response", GatewayStatus: 200}}
 	})}

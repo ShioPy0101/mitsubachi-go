@@ -123,6 +123,15 @@ func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job
 	if err := form.WriteField("recognition", string(recognitionRaw)); err != nil {
 		return err
 	}
+	if complete && job.Batches != nil {
+		batches, err := json.Marshal(job.Batches)
+		if err != nil {
+			return err
+		}
+		if err := form.WriteField("transcription_batches", string(batches)); err != nil {
+			return err
+		}
+	}
 	var readers []io.Reader
 	var length int64
 	flush := func() {

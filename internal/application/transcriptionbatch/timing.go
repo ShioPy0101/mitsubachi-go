@@ -1,0 +1,280 @@
+package transcriptionbatch
+
+import (
+	"sort"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
+)
+
+// Timing tells what is known of a word's time.
+const (
+	// TimingTimed: the provider gave a start that agrees with the order of
+	// its transcript and lies on a recording's audio; StartMS is it on the
+	// source timeline.
+	TimingTimed = "timed"
+	// TimingUnordered: the provider's start contradicts the order of its
+	// transcript (the order is kept, the time is not trusted).
+	TimingUnordered = "unordered"
+	// TimingOutside: the provider's start lies on no recording's audio (the
+	// silence between recordings, or past the end).
+	TimingOutside = "outside"
+	// TimingUntimed: the provider gave no start that could be read.
+	TimingUntimed = "untimed"
+)
+
+// Word is one piece of the provider's transcript that belongs to a batch.
+// What the provider gave is kept as received (Text, Language and the
+// Provider* offsets on the request's audio); what Mitsubachi made of it is
+// in separate fields and never replaces it:
+//   - Timing, StartMS and EndMS: the provider's own times restored to the
+//     source through the audio actually sent, only where they can be
+//     trusted (EndMS may be missing while StartMS is known, and may equal
+//     it: a point in time);
+//   - BoundStartMS..BoundEndMS: where on the source the word must lie,
+//     between the trusted times around it (for a timed word, its own
+//     times). It is an inference, for choosing audio to play or export.
+type Word struct {
+	Index            int    `json:"index"`
+	Text             string `json:"text"`
+	Language         string `json:"language,omitempty"`
+	ProviderStartMS  *int64 `json:"provider_start_ms,omitempty"`
+	ProviderEndMS    *int64 `json:"provider_end_ms,omitempty"`
+	TimingUnreadable bool   `json:"timing_unreadable,omitempty"`
+	Timing           string `json:"timing"`
+	StartMS          *int64 `json:"start_ms,omitempty"`
+	EndMS            *int64 `json:"end_ms,omitempty"`
+	BoundStartMS     int64  `json:"bound_start_ms"`
+	BoundEndMS       int64  `json:"bound_end_ms"`
+}
+
+// TimelineSegment is where one part of a batch lay in the request: on the
+// audio sent (after any change of speed, as measured) and in the source.
+type TimelineSegment struct {
+	SentStartMS   int64 `json:"sent_start_ms"`
+	SentEndMS     int64 `json:"sent_end_ms"`
+	SourceStartMS int64 `json:"source_start_ms"`
+	SourceEndMS   int64 `json:"source_end_ms"`
+}
+
+// placement is a request's pieces given to the batches (recordings) they
+// belong to. A piece that may belong to more than one recording is not given
+// to any: it is kept in unplaced with the batches it may belong to, and
+// those batches are ambiguous.
+type placement struct {
+	words     [][]Word
+	unplaced  []Word
+	between   [][2]int
+	ambiguous []bool
+}
+
+// place works out, for each piece, its time on the source and its batch.
+// sent are the parts on the audio actually sent, original the same parts
+// before the change of speed (for their sources and batches).
+//
+// A piece's own start is trusted when it agrees with the order of the
+// transcript: the largest set of starts that never goes backwards is kept
+// (so one wrong time does not discredit the others), and a start outside
+// that set is unordered. The batch of a piece is that of its trusted time;
+// a piece without one goes by the order of the transcript, between the
+// trusted pieces around it.
+func place(pieces []Piece, sent, original []Part, batches int) placement {
+	p := placement{words: make([][]Word, batches), ambiguous: make([]bool, batches)}
+	ordered := inOrder(pieces)
+	type known struct {
+		start, end int64
+		batch      int
+		ok         bool
+	}
+	times := make([]known, len(pieces))
+	words := make([]Word, len(pieces))
+	for i, piece := range pieces {
+		word := Word{Text: piece.Text, Language: piece.Language, ProviderStartMS: piece.StartMS,
+			ProviderEndMS: piece.EndMS, TimingUnreadable: piece.TimingUnreadable, Timing: TimingUntimed}
+		if piece.StartMS != nil {
+			word.Timing = TimingUnordered
+			if ordered[i] {
+				word.Timing = TimingOutside
+				if start, batch, ok := mapPoint(sent, original, *piece.StartMS, false); ok {
+					word.Timing = TimingTimed
+					word.StartMS = &start
+					end := start
+					if piece.EndMS != nil && *piece.EndMS >= *piece.StartMS {
+						if mapped, endBatch, ok := mapPoint(sent, original, *piece.EndMS, true); ok && endBatch == batch && mapped >= start {
+							word.EndMS = &mapped
+							end = mapped
+						}
+					}
+					times[i] = known{start: start, end: end, batch: batch, ok: true}
+				}
+			}
+		}
+		words[i] = word
+	}
+	// The trusted pieces before and after each piece, in transcript order.
+	previous, next := make([]int, len(pieces)), make([]int, len(pieces))
+	last := -1
+	for i := range pieces {
+		previous[i] = last
+		if times[i].ok {
+			last = i
+		}
+	}
+	last = -1
+	for i := len(pieces) - 1; i >= 0; i-- {
+		next[i] = last
+		if times[i].ok {
+			last = i
+		}
+	}
+	windows := batchWindows(original, batches)
+	for i, word := range words {
+		batch, from, to := -1, 0, batches-1
+		switch {
+		case times[i].ok:
+			batch = times[i].batch
+		case previous[i] >= 0 && next[i] >= 0:
+			from, to = times[previous[i]].batch, times[next[i]].batch
+		case previous[i] >= 0:
+			from, to = times[previous[i]].batch, times[previous[i]].batch
+		case next[i] >= 0:
+			from, to = times[next[i]].batch, times[next[i]].batch
+		}
+		if batch < 0 && from == to {
+			batch = from
+		}
+		if batch < 0 {
+			for b := from; b <= to; b++ {
+				p.ambiguous[b] = true
+			}
+			p.unplaced = append(p.unplaced, word)
+			p.between = append(p.between, [2]int{from, to})
+			continue
+		}
+		// Bounds: the trusted times around the piece within its batch, or the
+		// batch's own audio where there are none.
+		if times[i].ok {
+			word.BoundStartMS, word.BoundEndMS = times[i].start, times[i].end
+		} else {
+			word.BoundStartMS, word.BoundEndMS = windows[batch][0], windows[batch][1]
+			if k := previous[i]; k >= 0 && times[k].batch == batch {
+				word.BoundStartMS = times[k].end
+			}
+			if k := next[i]; k >= 0 && times[k].batch == batch {
+				word.BoundEndMS = times[k].start
+			}
+			word.BoundStartMS = min(word.BoundStartMS, word.BoundEndMS)
+		}
+		word.Index = len(p.words[batch])
+		p.words[batch] = append(p.words[batch], word)
+	}
+	return p
+}
+
+// inOrder marks the pieces whose starts form the longest run that never
+// goes backwards (ties are in order), among those with a start.
+func inOrder(pieces []Piece) []bool {
+	var indices []int
+	for i, piece := range pieces {
+		if piece.StartMS != nil {
+			indices = append(indices, i)
+		}
+	}
+	// tails[k] is the index (into indices) ending the best run of length k+1.
+	var tails []int
+	parent := make([]int, len(indices))
+	for j, i := range indices {
+		start := *pieces[i].StartMS
+		k := sort.Search(len(tails), func(k int) bool { return *pieces[indices[tails[k]]].StartMS > start })
+		parent[j] = -1
+		if k > 0 {
+			parent[j] = tails[k-1]
+		}
+		if k == len(tails) {
+			tails = append(tails, j)
+		} else {
+			tails[k] = j
+		}
+	}
+	ordered := make([]bool, len(pieces))
+	if len(tails) > 0 {
+		for j := tails[len(tails)-1]; j >= 0; j = parent[j] {
+			ordered[indices[j]] = true
+		}
+	}
+	return ordered
+}
+
+// mapPoint restores a time on the audio sent to the source, through the
+// part it lies in (sent and original parts are the same parts). Where two
+// parts meet, a start belongs to the later and an end to the earlier: the
+// pause between their ranges was not sent. A time in no part (the silence
+// between recordings, or past the end) has no place in a source.
+func mapPoint(sent, original []Part, at int64, end bool) (int64, int, bool) {
+	for i, part := range sent {
+		if at < part.StartMS || at > part.EndMS {
+			continue
+		}
+		if !end && at == part.EndMS && i+1 < len(sent) && sent[i+1].StartMS == at {
+			continue
+		}
+		source := original[i]
+		length := source.SourceEndMS - source.SourceStartMS
+		return source.SourceStartMS + audio.ScaleMS(at-part.StartMS, length, part.EndMS-part.StartMS), source.Batch, true
+	}
+	return 0, -1, false
+}
+
+// batchWindows is, for each batch, the stretch of its source it covers.
+func batchWindows(parts []Part, batches int) [][2]int64 {
+	windows := make([][2]int64, batches)
+	seen := make([]bool, batches)
+	for _, part := range parts {
+		if !seen[part.Batch] {
+			windows[part.Batch][0], seen[part.Batch] = part.SourceStartMS, true
+		}
+		windows[part.Batch][1] = part.SourceEndMS
+	}
+	return windows
+}
+
+// timeline is where the parts of one batch lay in the request.
+func timeline(sent, original []Part, batch int) []TimelineSegment {
+	var segments []TimelineSegment
+	for i, part := range sent {
+		if original[i].Batch != batch {
+			continue
+		}
+		segments = append(segments, TimelineSegment{SentStartMS: part.StartMS, SentEndMS: part.EndMS,
+			SourceStartMS: original[i].SourceStartMS, SourceEndMS: original[i].SourceEndMS})
+	}
+	return segments
+}
+
+// result is batch's share of a request's answer.
+func (p placement) result(batch int, transcript Transcript, rendered RenderedBatch, original []Part) Result {
+	words := p.words[batch]
+	if words == nil {
+		words = []Word{}
+	}
+	times := "provider"
+	if transcript.Corrected {
+		times = "gateway"
+	}
+	return Result{Words: words, Timeline: timeline(rendered.Parts, original, batch), RequestMS: rendered.DurationMS(),
+		NoSpeech: transcript.NoSpeech, ProviderTimes: times, Metrics: transcript.Metrics}
+}
+
+// superseded is what the request answered for batch, kept when the batch is
+// sent again alone.
+func (p placement) superseded(batch int, requestID string) *Superseded {
+	kept := &Superseded{RequestID: requestID, Words: p.words[batch], Unplaced: []Word{}}
+	if kept.Words == nil {
+		kept.Words = []Word{}
+	}
+	for i, word := range p.unplaced {
+		if p.between[i][0] <= batch && batch <= p.between[i][1] {
+			kept.Unplaced = append(kept.Unplaced, word)
+		}
+	}
+	return kept
+}

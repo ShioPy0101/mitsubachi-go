@@ -36,6 +36,12 @@ func (w Worker) runDispatch(ctx context.Context, dispatch Dispatch) (time.Time, 
 	return r.quotaUntil, err
 }
 
+// Dispatch sends one dispatch and saves its outcomes, as a Scheduler worker
+// does; it returns when a provider quota recovers, if one was reported.
+func (w Worker) Dispatch(ctx context.Context, dispatch Dispatch) (time.Time, error) {
+	return w.runDispatch(ctx, dispatch)
+}
+
 func (w Worker) send(ctx context.Context, dispatch Dispatch, r *reports) string {
 	jobs := make([]Job, 0, len(dispatch.Batches))
 	for _, job := range dispatch.Batches {
@@ -114,7 +120,6 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 		return "failed:" + failure(jobs[0]).Reason
 	}
 	parts, owners := combine(jobs)
-	duration := groupDuration(jobs)
 	rendering := time.Now()
 	rendered, err := w.Media.RenderTranscriptionBatch(work, parts, jobs[0].AudioSpeed)
 	renderMS := time.Since(rendering).Milliseconds()
@@ -141,15 +146,11 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 		return failAll(func(job Job) Failure { return job.renderedTooLong(rendered.DurationMS()) }, errors.New("rendered recognition audio exceeds batch limit"))
 	}
 	var transcript Transcript
-	sending := false
-	for _, part := range rendered.Activity {
-		if part.Audible {
-			sending = true
-			transcribing := time.Now()
-			transcript, err = w.transcribeRendered(work, parts, rendered)
-			transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
-			break
-		}
+	sending := audible(rendered.Activity)
+	if sending {
+		transcribing := time.Now()
+		transcript, err = w.transcribeRendered(work, parts, rendered)
+		transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
 	}
 	// The request's timing and size, on every batch it carried.
 	measured := func(job Job) Metrics {
@@ -186,56 +187,72 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 			return fail
 		}, err)
 	}
-	results, ambiguous, err := distribute(parts, rendered.Activity, transcript.Words, duration)
-	if err != nil {
-		return failAll(func(job Job) Failure {
-			metrics := measured(job)
-			metrics.GatewayRequestID, metrics.Model = transcript.GatewayRequestID, transcript.Model
-			return Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: metrics}
-		}, err)
+	placed := placement{words: make([][]Word, len(jobs)), ambiguous: make([]bool, len(jobs))}
+	if sending {
+		placed = place(transcript.Pieces, rendered.Parts, parts, len(jobs))
 	}
-	byJob := make([][]PartResult, len(jobs))
-	unsure := make([]bool, len(jobs))
-	for i, result := range results {
-		byJob[owners[i]] = append(byJob[owners[i]], result)
-		unsure[owners[i]] = unsure[owners[i]] || ambiguous[i]
+	// One provider request: its usage is counted once, on a batch that keeps
+	// this answer, or on the first one if every batch is sent again.
+	carrier := 0
+	for i := range jobs {
+		if !placed.ambiguous[i] {
+			carrier = i
+			break
+		}
 	}
+	shared := Metrics{EstimatedInputTokens: transcript.EstimatedInputTokens, InputTokens: transcript.InputTokens,
+		OutputTokens: transcript.OutputTokens, RequestCount: transcript.RequestCount}
 	outcome := "completed"
 	for i, job := range jobs {
-		metrics := measured(job)
-		metrics.GatewayRequestID, metrics.Model = transcript.GatewayRequestID, transcript.Model
-		if len(jobs) > 1 {
-			metrics.DispatchID, metrics.DispatchSize = dispatch.ID, len(jobs)
-		}
-		if i == 0 {
-			// One provider request: count it, and its token usage, once.
-			metrics.EstimatedInputTokens = transcript.EstimatedInputTokens
-			metrics.InputTokens, metrics.OutputTokens = transcript.InputTokens, transcript.OutputTokens
-			metrics.RequestCount = transcript.RequestCount
-		}
-		if unsure[i] {
-			// Only the batches whose text cannot be placed safely are sent
-			// again; the others keep what the provider answered.
-			r.add(job, Result{}, ambiguousFailure(job.Attempt, metrics), errAmbiguous)
-			outcome = "partial:ambiguous_transcription"
+		if placed.ambiguous[i] {
 			continue
 		}
-		r.add(job, Result{Parts: byJob[i], Metrics: metrics}, Failure{}, nil)
+		result := placed.result(i, transcript, rendered, parts)
+		result.Quiet = !sending
+		result.Metrics = measured(job)
+		result.GatewayRequestID, result.Model = transcript.GatewayRequestID, transcript.Model
+		if len(jobs) > 1 {
+			result.DispatchID, result.DispatchSize = dispatch.ID, len(jobs)
+		}
+		if i == carrier {
+			result.Metrics.addUsage(shared)
+		}
+		r.add(job, result, Failure{}, nil)
+	}
+	for i, job := range jobs {
+		if !placed.ambiguous[i] {
+			continue
+		}
+		// Text that may belong to either of two recordings is given to
+		// neither. Each batch is one recording, so sent alone its text cannot
+		// be ambiguous: it goes again at once, keeping its attempt, and is
+		// never shared again (Exclusive), so this happens at most once. What
+		// the shared request answered for it is kept beside the new answer.
+		outcome = "partial:sent_alone"
+		job.Exclusive = true
+		w.runAlone(ctx, job, r)
+		r.amend(job.ID, func(metrics *Metrics, exclusive *bool, superseded **Superseded) {
+			*exclusive = true
+			*superseded = placed.superseded(i, transcript.GatewayRequestID)
+			if i == carrier {
+				metrics.addUsage(shared)
+			}
+		})
 	}
 	return outcome
 }
 
-// combine lays the batches end to end on one timeline. owners maps each
-// combined part back to the batch it came from.
+// combine lays the batches end to end on one request's timeline, with
+// GroupPaddingMS of silence between them (each batch is one recording; its
+// own ranges are back to back). owners maps each part back to its batch.
 func combine(jobs []Job) ([]Part, []int) {
 	var parts []Part
 	var owners []int
 	var offset int64
 	for i, job := range jobs {
 		for _, part := range job.Parts {
-			part.StartMS += offset
-			part.EndMS += offset
-			parts = append(parts, part)
+			parts = append(parts, Part{StartMS: part.StartMS + offset, EndMS: part.EndMS + offset,
+				SourceStartMS: part.SourceStartMS, SourceEndMS: part.SourceEndMS, SourcePath: job.SourcePath, Batch: i})
 			owners = append(owners, i)
 		}
 		offset += job.DurationMS + GroupPaddingMS

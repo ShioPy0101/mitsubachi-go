@@ -9,8 +9,9 @@ import (
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
-// The Gateway sees the timeline actually rendered by FFmpeg. Restore results
-// through the material boundaries before distributing words to sources.
+// transcribeRendered sends the audio as rendered. The Gateway and the
+// provider only see the sent timeline; the pieces come back with the times
+// as the provider gave them, and are restored to the sources by place.
 func (w Worker) transcribeRendered(ctx context.Context, original []Part, rendered RenderedBatch) (Transcript, error) {
 	sentActivity := append([]Activity(nil), rendered.Activity...)
 	for i, part := range original {
@@ -18,38 +19,15 @@ func (w Worker) transcribeRendered(ctx context.Context, original []Part, rendere
 		sentActivity[i].FirstMS = mapTime(rendered.Activity[i].FirstMS, 0, part.EndMS-part.StartMS, 0, sent.EndMS-sent.StartMS)
 		sentActivity[i].LastMS = mapTime(rendered.Activity[i].LastMS, 0, part.EndMS-part.StartMS, 0, sent.EndMS-sent.StartMS)
 	}
-	result, err := w.Gateway.TranscribeBatch(ctx, rendered.Audio, rendered.Parts, sentActivity)
-	for i := range result.Words {
-		result.Words[i].StartMS = rendered.RestoreTime(original, result.Words[i].StartMS)
-		result.Words[i].EndMS = rendered.RestoreTime(original, result.Words[i].EndMS)
-	}
-	return result, err
+	return w.Gateway.TranscribeBatch(ctx, rendered.Audio, rendered.Parts, sentActivity)
 }
 
-// mapTime uses the actual rendered boundaries, rather than a global speed
-// multiplier. Every material boundary and the padding between them stays fixed.
+// mapTime maps a time within one part between two timelines of it.
 func mapTime(at, from, to, start, end int64) int64 {
 	if to <= from {
 		return start
 	}
 	return start + audio.ScaleMS(min(max(at, from), to)-from, end-start, to-from)
-}
-
-// RestoreTime maps one timestamp from the measured request timeline to the original batch.
-func (b RenderedBatch) RestoreTime(parts []Part, at int64) int64 {
-	sent := b.Parts
-	var previous, previousSent int64
-	for i, part := range sent {
-		if at < part.StartMS {
-			return mapTime(at, previousSent, part.StartMS, previous, parts[i].StartMS)
-		}
-		if at <= part.EndMS {
-			return mapTime(at, part.StartMS, part.EndMS, parts[i].StartMS, parts[i].EndMS)
-		}
-		previous, previousSent = parts[i].EndMS, part.EndMS
-	}
-	// Do not collapse padding or out-of-range words onto the last source.
-	return previous + max(at-previousSent, 0)
 }
 
 // Estimate the request before rendering; artificial padding is not speech
@@ -67,8 +45,10 @@ func estimatedSentMS(parts []Part, speed audio.PlaybackSpeed) int64 {
 	return total + speed.SentMS(speech)
 }
 
-// Ruby repacks on the original timeline. Convert the provider's maximum
-// sent duration back to a conservative original-time bound.
+// A request too large for the provider is planned again here, on the
+// original timeline: the provider's maximum sent duration is converted back
+// to a conservative original-time bound, and the batch's ranges are packed
+// into batches of that size for Ruby to store in its place.
 func (job Job) gatewayFailure(err error, measuredMS int64) Failure {
 	failure := gatewayFailure(err, job.Attempt)
 	if failure.MaximumAudioMS > 0 {
@@ -81,14 +61,25 @@ func (job Job) gatewayFailure(err error, measuredMS int64) Failure {
 		if measuredMS > 0 {
 			failure.MaximumAudioMS = min(failure.MaximumAudioMS, maximum*job.DurationMS/measuredMS)
 		}
+		failure.Replacement = job.replan(failure.MaximumAudioMS)
 	}
 	return failure
+}
+
+// replan packs the batch's ranges into batches of at most maximumMS, or
+// gives nothing when that would not make it smaller (the batch then fails).
+func (job Job) replan(maximumMS int64) []audio.RecognitionBatch {
+	if maximumMS < 1000 || maximumMS >= job.DurationMS {
+		return nil
+	}
+	return audio.PlanRecognitionBatches(audio.SourceRanges(job.Parts), maximumMS)
 }
 
 // A real MP3 has frame padding beyond its decoded samples. Use the same
 // one-second allowance as Ruby's batch planner when a measured request is
 // too long, including any tail kept by the tempo filter.
 func (job Job) renderedTooLong(sentMS int64) Failure {
+	maximum := (MaximumMS - 1000) * job.DurationMS / sentMS
 	return Failure{Reason: "gateway_batch_above_quota", Class: audioanalysis.ClassInternal,
-		MaximumAudioMS: (MaximumMS - 1000) * job.DurationMS / sentMS}
+		MaximumAudioMS: maximum, Replacement: job.replan(maximum)}
 }

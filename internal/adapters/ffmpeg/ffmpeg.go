@@ -138,7 +138,7 @@ func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination str
 			return 0, fmt.Errorf("invalid MP3 encoding ranges")
 		}
 		start, end := interval.Start.Milliseconds(), interval.End.Milliseconds()
-		parts = append(parts, transcriptionbatch.Part{SegmentID: 1, SourcePath: source, StartMS: length,
+		parts = append(parts, transcriptionbatch.Part{SourcePath: source, StartMS: length,
 			EndMS: length + end - start, SourceStartMS: start, SourceEndMS: end})
 		length += end - start
 		cursor = interval.End

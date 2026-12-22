@@ -32,7 +32,7 @@ func TestRecognitionPlaybackPreservesPitchAndDuration(t *testing.T) {
 	}
 	media := MediaTools{FFmpeg: encoder, FFprobe: probe}
 	for _, speed := range []audio.PlaybackSpeed{1, 1.25, 2} {
-		batch, err := media.RenderTranscriptionBatch(t.Context(), []transcriptionbatch.Part{{SegmentID: 1, SourcePath: source, EndMS: 2000, SourceEndMS: 2000}}, speed)
+		batch, err := media.RenderTranscriptionBatch(t.Context(), []transcriptionbatch.Part{{SourcePath: source, EndMS: 2000, SourceEndMS: 2000}}, speed)
 		if err != nil {
 			t.Fatal(err)
 		}
