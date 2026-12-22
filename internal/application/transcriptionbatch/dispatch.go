@@ -190,6 +190,17 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 	placed := placement{words: make([][]Word, len(jobs)), ambiguous: make([]bool, len(jobs))}
 	if sending {
 		placed = place(transcript.Pieces, rendered.Parts, parts, len(jobs))
+		// A recording with sound but no text in a shared answer may be
+		// silent, or the provider's answer may not have reached it (it can
+		// stop before the end of a long request). Sent alone, its answer
+		// tells which, so it goes again like ambiguous text.
+		if len(jobs) > 1 {
+			for i := range jobs {
+				if len(placed.words[i]) == 0 && audibleBatch(rendered.Activity, owners, i) {
+					placed.ambiguous[i] = true
+				}
+			}
+		}
 	}
 	// One provider request: its usage is counted once, on a batch that keeps
 	// this answer, or on the first one if every batch is sent again.
@@ -224,9 +235,11 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 			continue
 		}
 		// Text that may belong to either of two recordings is given to
-		// neither. Each batch is one recording, so sent alone its text cannot
-		// be ambiguous: it goes again at once, keeping its attempt, and is
-		// never shared again (Exclusive), so this happens at most once. What
+		// neither, and a recording the shared answer left without text is not
+		// taken as silent. Each batch is one recording, so sent alone its text
+		// cannot be ambiguous and its answer is its own: it goes again at
+		// once, keeping its attempt, and is never shared again (Exclusive), so
+		// this happens at most once. What
 		// the shared request answered for it is kept beside the new answer.
 		outcome = "partial:sent_alone"
 		job.Exclusive = true
@@ -240,6 +253,16 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 		})
 	}
 	return outcome
+}
+
+// audibleBatch reports whether any part of batch i had sound.
+func audibleBatch(activity []Activity, owners []int, i int) bool {
+	for part, owner := range owners {
+		if owner == i && activity[part].Audible {
+			return true
+		}
+	}
+	return false
 }
 
 // combine lays the batches end to end on one request's timeline, with

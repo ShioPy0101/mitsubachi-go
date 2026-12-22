@@ -315,6 +315,37 @@ func TestDispatchSendsAloneAtOnceOnlyTheBatchesWhoseTextMayBelongToAnotherRecord
 	}
 }
 
+// shortGateway answers a shared request only for the first recording, as a
+// provider that stops before the end of a long request, and a request of one
+// batch with one word per part.
+type shortGateway struct{ calls []int }
+
+func (g *shortGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
+	g.calls = append(g.calls, len(parts))
+	pieces := []Piece{timedPiece("語", parts[0].StartMS+10, parts[0].StartMS+100)}
+	if len(parts) != 3 {
+		for _, part := range parts[1:] {
+			pieces = append(pieces, timedPiece("語", part.StartMS+10, part.StartMS+100))
+		}
+	}
+	return Transcript{Pieces: pieces, Metrics: Metrics{RequestCount: 1}}, nil
+}
+
+func TestDispatchSendsAloneARecordingWithSoundTheSharedAnswerLeftWithoutText(t *testing.T) {
+	queue := &fakeQueue{groups: [][]Job{groupOf()}}
+	gateway := &shortGateway{}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The second recording is not taken as silent: sent alone, it is answered.
+	first, second := queue.results[1], queue.results[2]
+	if !reflect.DeepEqual(gateway.calls, []int{3, 1}) || len(queue.failures) != 0 || first.Exclusive || !second.Exclusive ||
+		len(first.Words) != 1 || len(second.Words) != 1 || first.RequestCount+second.RequestCount != 2 {
+		t.Fatalf("calls=%v results=%+v / %+v failures=%+v", gateway.calls, first, second, queue.failures)
+	}
+}
+
 func TestDispatchKeepsTheAnswerWhenTwoBatchesOfOneRecordingShareARequest(t *testing.T) {
 	// Two batches of one long recording: text between them is still that
 	// recording's, but it is not known which batch's; it is not guessed.
