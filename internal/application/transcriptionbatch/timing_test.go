@@ -70,6 +70,32 @@ func TestPlaceKeepsAnEndInThePartOfItsStart(t *testing.T) {
 	}
 }
 
+func TestPlacePutsATimeInAPauseAtTheSeam(t *testing.T) {
+	// One recording, its two ranges sent with the pause between them.
+	original := []Part{
+		{StartMS: 0, EndMS: 1000, SourceStartMS: 0, SourceEndMS: 1000},
+		{StartMS: 1250, EndMS: 2250, SourceStartMS: 5000, SourceEndMS: 6000},
+	}
+	pieces := []Piece{
+		// Ends in the pause: where the earlier range stops.
+		timedPiece("次は", 800, 1100),
+		// Starts in the pause, or where the earlier range stops: there is no
+		// sound before the later range, so the word starts with it.
+		timedPiece("伊", 1100, 1300),
+		timedPiece("川谷", 1300, 1500),
+	}
+	words := place(pieces, original, original, 1).words[0]
+	want := [][2]int64{{800, 1000}, {5000, 5050}, {5050, 5250}}
+	for i, word := range words {
+		if word.Timing != TimingTimed || *word.StartMS != want[i][0] || *word.EndMS != want[i][1] || *word.ProviderStartMS != *pieces[i].StartMS {
+			t.Fatalf("word %d: %+v", i, word)
+		}
+	}
+	if start, part, ok := mapPoint(original, original, 1000, false); !ok || start != 5000 || part != 1 {
+		t.Fatalf("a start where the range stops: %d %d %v", start, part, ok)
+	}
+}
+
 func TestPlaceDoesNotLetOneWrongTimeDiscreditTheOthers(t *testing.T) {
 	original := []Part{{StartMS: 0, EndMS: 10_000, SourceStartMS: 20_000, SourceEndMS: 30_000}}
 	pieces := []Piece{

@@ -217,21 +217,28 @@ func inOrder(pieces []Piece) []bool {
 
 // mapPoint restores a time on the audio sent to the source, through the
 // part it lies in (sent and original parts are the same parts), and gives the
-// index of that part. Where two
-// parts meet, a start belongs to the later and an end to the earlier: the
-// pause between their ranges was not sent. A time in no part (the silence
-// between recordings, or past the end) has no place in a source.
+// index of that part. Where two parts meet, a start belongs to the later and
+// an end to the earlier: what lies between their ranges was not sent. The
+// same holds in the silence put between two parts of one recording (the
+// pause holds no sound, so a word starting in it starts where the next part
+// does). A time in no part otherwise (the silence between recordings, or past
+// the end) has no place in a source.
 func mapPoint(sent, original []Part, at int64, end bool) (int64, int, bool) {
 	for i, part := range sent {
-		if at < part.StartMS || at > part.EndMS {
-			continue
+		joined := i+1 < len(sent) && original[i+1].Batch == original[i].Batch
+		switch {
+		case at < part.StartMS:
+			return 0, -1, false
+		case at < part.EndMS || (at == part.EndMS && (end || !joined)):
+			source := original[i]
+			length := source.SourceEndMS - source.SourceStartMS
+			return source.SourceStartMS + audio.ScaleMS(at-part.StartMS, length, part.EndMS-part.StartMS), i, true
+		case joined && at <= sent[i+1].StartMS:
+			if end {
+				return original[i].SourceEndMS, i, true
+			}
+			return original[i+1].SourceStartMS, i + 1, true
 		}
-		if !end && at == part.EndMS && i+1 < len(sent) && sent[i+1].StartMS == at {
-			continue
-		}
-		source := original[i]
-		length := source.SourceEndMS - source.SourceStartMS
-		return source.SourceStartMS + audio.ScaleMS(at-part.StartMS, length, part.EndMS-part.StartMS), i, true
 	}
 	return 0, -1, false
 }
