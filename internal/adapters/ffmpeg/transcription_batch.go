@@ -29,14 +29,13 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 	}
 	defer os.RemoveAll(dir)
 	pcmPath := filepath.Join(dir, "batch.pcm")
-	pcm, err := os.OpenFile(pcmPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	pcm, err := os.OpenFile(pcmPath, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0600)
 	if err != nil {
 		return transcriptionbatch.RenderedBatch{}, err
 	}
 	defer pcm.Close()
 
 	var end int64
-	activity := make([]transcriptionbatch.Activity, len(parts))
 	for first := 0; first < len(parts); {
 		if gap := parts[first].StartMS - end; gap > 0 {
 			if gap > 1000 {
@@ -59,11 +58,15 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 		if err != nil || run[len(run)-1].SourceEndMS > info.Duration.Milliseconds()+500 {
 			return transcriptionbatch.RenderedBatch{}, errors.New("batch source differs from registered audio")
 		}
-		if err := t.appendBatchRun(ctx, pcm, run, activity[first:last]); err != nil {
+		if err := t.appendBatchRun(ctx, pcm, run); err != nil {
 			return transcriptionbatch.RenderedBatch{}, err
 		}
 		end = run[len(run)-1].EndMS
 		first = last
+	}
+	activity := make([]transcriptionbatch.Activity, len(parts))
+	if err := normalizeRecognition(pcm, parts, activity); err != nil {
+		return transcriptionbatch.RenderedBatch{}, err
 	}
 	if err := pcm.Close(); err != nil {
 		return transcriptionbatch.RenderedBatch{}, err
@@ -152,11 +155,12 @@ const seekPreroll = 500
 
 // appendBatchRun decodes, once, the stretch of one file from the first part's
 // start to the last part's end, and writes only the parts' ranges: what lies
-// between them is read past. Activity is measured per part. The stretch is
-// the recognition audio: compressed (audio.RecognitionDynamics) as one
-// stream from the pre-roll on, so the compressor has settled at the first
-// part.
-func (t MediaTools) appendBatchRun(ctx context.Context, pcm *os.File, run []transcriptionbatch.Part, activity []transcriptionbatch.Activity) error {
+// between them is read past. The stretch is the recognition audio: its quiet
+// sounds raised (audio.RecognitionUpward) as one stream from the pre-roll
+// on, so the compressor's level has settled at the first part. The peak
+// normalization and the activity follow over the file
+// (normalizeRecognition).
+func (t MediaTools) appendBatchRun(ctx context.Context, pcm *os.File, run []transcriptionbatch.Part) error {
 	from := max(run[0].SourceStartMS-seekPreroll, 0)
 	duration := run[len(run)-1].SourceEndMS - from
 	samples := strconv.FormatInt(duration*pcmSamplesPerMS, 10)
@@ -175,13 +179,13 @@ func (t MediaTools) appendBatchRun(ctx context.Context, pcm *os.File, run []tran
 	}
 	stdout := newRecognitionReader(decoded, audio.FeatureSampleRate)
 	cursor := from
-	for i, part := range run {
+	for _, part := range run {
 		if skip := part.SourceStartMS - cursor; skip > 0 {
 			if _, err = io.CopyN(io.Discard, stdout, skip*pcmBytesPerMS); err != nil {
 				break
 			}
 		}
-		if activity[i], err = copyPart(stdout, pcm, part.SourceEndMS-part.SourceStartMS); err != nil {
+		if err = copyPart(stdout, pcm, part.SourceEndMS-part.SourceStartMS); err != nil {
 			break
 		}
 		cursor = part.SourceEndMS
@@ -201,38 +205,25 @@ func (t MediaTools) appendBatchRun(ctx context.Context, pcm *os.File, run []tran
 // speech sound, and the timing does not change.
 const fadeSamples = 3 * pcmSamplesPerMS
 
-// copyPart copies duration ms of PCM, fading its ends, and measures where it
-// is audible (before the fade).
-func copyPart(stdout io.Reader, pcm io.Writer, duration int64) (transcriptionbatch.Activity, error) {
-	var activity transcriptionbatch.Activity
+// copyPart copies duration ms of PCM, fading its ends.
+func copyPart(stdout io.Reader, pcm io.Writer, duration int64) error {
 	var buffer [20 * pcmBytesPerMS]byte
 	total := duration * pcmSamplesPerMS
 	for at := int64(0); at < duration; at += 20 {
-		windowMS := min(duration-at, 20)
-		block := buffer[:windowMS*pcmBytesPerMS]
+		block := buffer[:min(duration-at, 20)*pcmBytesPerMS]
 		if _, err := io.ReadFull(stdout, block); err != nil {
-			return activity, err
+			return err
 		}
-		var energy int64
 		for sample := 0; sample < len(block); sample += 2 {
 			value := int64(int16(binary.LittleEndian.Uint16(block[sample:])))
-			energy += value * value
 			index := at*pcmSamplesPerMS + int64(sample/2)
 			if ramp := min(index, total-1-index); total > 2*fadeSamples && ramp < fadeSamples {
 				binary.LittleEndian.PutUint16(block[sample:], uint16(int16(value*ramp/fadeSamples)))
 			}
 		}
 		if _, err := pcm.Write(block); err != nil {
-			return activity, err
-		}
-		// A conservative low-level silence check. Any sustained or transient
-		// energy above this floor requires a timestamped provider result.
-		if energy > int64(len(block)/2)*130*130 {
-			if !activity.Audible {
-				activity.Audible, activity.FirstMS = true, at
-			}
-			activity.LastMS = at + windowMS
+			return err
 		}
 	}
-	return activity, nil
+	return nil
 }

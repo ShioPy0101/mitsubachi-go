@@ -124,7 +124,8 @@ func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, i
 }
 
 // EncodeRangesMP3 uses the same sample-aligned 16 kHz PCM composition as
-// Gemini, compressed for recognition (appendBatchRun). Whisper sends only one material at a time, so there is one tempo
+// Gemini, prepared for recognition the same way (appendBatchRun,
+// normalizeRecognition). Whisper sends only one material at a time, so there is one tempo
 // conversion. Return the actual decoded duration for timestamp restoration.
 func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) (int64, error) {
 	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || len(ranges) == 0 || !speed.Valid() || bitrateKbps < 8 || bitrateKbps > 320 {
@@ -154,7 +155,10 @@ func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination str
 		return 0, err
 	}
 	defer pcm.Close()
-	if err := t.appendBatchRun(ctx, pcm, parts, make([]transcriptionbatch.Activity, len(parts))); err != nil {
+	if err := t.appendBatchRun(ctx, pcm, parts); err != nil {
+		return 0, err
+	}
+	if err := normalizeRecognition(pcm, parts, make([]transcriptionbatch.Activity, len(parts))); err != nil {
 		return 0, err
 	}
 	sentMS := length
