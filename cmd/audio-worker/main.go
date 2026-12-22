@@ -83,6 +83,7 @@ func main() {
 			dir, err := os.MkdirTemp("", "mitsubachi-audio-")
 			return dir, func() { _ = os.RemoveAll(dir) }, err
 		},
+		BatchMS: int64(envInt("MITSUBACHI_GEMINI_TRANSCRIBE_BATCH_MS", audiojobs.DefaultBatchMS, 1_000, audiojobs.DefaultBatchMS)),
 	}
 	if databaseURL := os.Getenv("MITSUBACHI_AI_DATABASE_URL"); databaseURL != "" {
 		pool := migrateCollectionStore(ctx, databaseURL)

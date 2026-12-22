@@ -44,6 +44,7 @@ type sent struct {
 
 type recordingQueue struct {
 	metrics    *SplitMetrics
+	batches    []audio.RecognitionBatch
 	segments   []audiosplit.Segment
 	sent       []sent
 	generating int
@@ -71,7 +72,7 @@ func (q *recordingQueue) Append(_ context.Context, _ Job, offset int, segments [
 	return nil
 }
 func (q *recordingQueue) Complete(_ context.Context, job Job, offset *int, segments []audiosplit.Segment) error {
-	q.metrics = job.Metrics
+	q.metrics, q.batches = job.Metrics, job.Batches
 	q.record("complete", offset, segments)
 	return nil
 }
@@ -318,5 +319,40 @@ func TestCompletionReportsTheCompressionOnlyWhenItRan(t *testing.T) {
 		compression.InputMS, compression.AnalysisMS)
 	if string(data) != want {
 		t.Fatalf("json %s, want %s", data, want)
+	}
+}
+
+func TestTheSplitPlansTheTranscriptionRequestsOnTheSourceWhenAsked(t *testing.T) {
+	queue := &recordingQueue{}
+	worker := newWorker(t, queue, 60)
+	worker.BatchMS = 25_000
+	job := Job{SourcePath: "/source.wav", SplitOptions: options(), Published: &Published{}}
+	if err := worker.process(t.Context(), job); err != nil || queue.batches != nil {
+		t.Fatalf("not asked: %+v %v", queue.batches, err)
+	}
+	job.SplitOptions.PlanTranscription = true
+	if err := worker.process(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	// 60 one-second ranges at 3 s intervals, 20 to a request (with a pause
+	// between them): no range is cut, each request starts at 0, and its parts
+	// point at the source where the ranges are.
+	if len(queue.batches) != 3 || queue.batches[0].DurationMS != 24_750 || queue.batches[2].DurationMS != 24_750 {
+		t.Fatalf("batches %+v", queue.batches)
+	}
+	var next int64
+	for i, part := range queue.batches[1].Parts {
+		if i > 0 {
+			next += audio.PauseMS
+		}
+		if part.StartMS != next || part.EndMS-part.StartMS != 1000 || part.SourceStartMS != int64(20+i)*3000 {
+			t.Fatalf("part %d %+v", i, part)
+		}
+		next = part.EndMS
+	}
+
+	// A recording without speech plans no request at all, but says so.
+	if batches := planBatches(nil, 0); batches == nil || len(batches) != 0 {
+		t.Fatalf("silent recording: %+v", batches)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
@@ -18,25 +17,36 @@ const MaximumAudioBytes = 15_000_000
 // batch. Ruby enforces the same ceiling only as a backstop for crashed workers.
 const MaximumAttempts = 3
 
-type Part struct {
-	SegmentID     int64  `json:"segment_id"`
-	StartMS       int64  `json:"start_ms"`
-	EndMS         int64  `json:"end_ms"`
-	SourceStartMS int64  `json:"source_start_ms"`
-	SourceEndMS   int64  `json:"source_end_ms"`
-	SourcePath    string `json:"source_path"`
+// Job is one batch: ranges of one recording (its job's source), sent back
+// to back in one request unless the Scheduler groups it with others. Ruby
+// stores what Go planned; Go decides how it is rendered and sent.
+type Job struct {
+	ID             int64                   `json:"id"`
+	JobID          int64                   `json:"job_id"`
+	OrganizationID int64                   `json:"organization_id"`
+	MembershipID   int64                   `json:"membership_id"`
+	DurationMS     int64                   `json:"duration_ms"`
+	AudioSpeed     audio.PlaybackSpeed     `json:"audio_speed"`
+	Token          string                  `json:"lease_token"`
+	Attempt        int                     `json:"attempt"`
+	SourcePath     string                  `json:"source_path"`
+	Parts          []audio.RecognitionPart `json:"parts"`
+	// Exclusive keeps the batch out of shared requests: once text could not
+	// be told apart from another recording's, it is only ever sent alone.
+	Exclusive bool `json:"exclusive"`
 }
 
-type Job struct {
-	ID             int64               `json:"id"`
-	JobID          int64               `json:"job_id"`
-	OrganizationID int64               `json:"organization_id"`
-	MembershipID   int64               `json:"membership_id"`
-	DurationMS     int64               `json:"duration_ms"`
-	AudioSpeed     audio.PlaybackSpeed `json:"audio_speed"`
-	Token          string              `json:"lease_token"`
-	Attempt        int                 `json:"attempt"`
-	Parts          []Part              `json:"parts"`
+// Part is a range of a source on a request's timeline: StartMS..EndMS in
+// the request (before or after the change of speed, as the context says),
+// SourceStartMS..SourceEndMS in the source. Batch is the batch it belongs to
+// within the request. Parts back to back (no silence) are one stream.
+type Part struct {
+	StartMS       int64
+	EndMS         int64
+	SourceStartMS int64
+	SourceEndMS   int64
+	SourcePath    string
+	Batch         int
 }
 
 type Activity struct {
@@ -46,15 +56,14 @@ type Activity struct {
 	LastMS  int64
 }
 
-type Word struct {
-	StartMS  int64  `json:"start_ms"`
-	EndMS    int64  `json:"end_ms"`
-	Text     string `json:"text"`
-	Language string `json:"language,omitempty"`
-	// Estimated marks text the provider gave no usable timing: StartMS..EndMS
-	// is the gap between its timed neighbours, not where it was spoken.
-	Estimated    bool       `json:"estimated,omitempty"`
-	SourceRanges [][2]int64 `json:"-"`
+// Piece is a piece of the provider's transcript as received, in the
+// provider's order, with the offsets it gave on the request's audio.
+type Piece struct {
+	Text             string `json:"text"`
+	StartMS          *int64 `json:"start_ms,omitempty"`
+	EndMS            *int64 `json:"end_ms,omitempty"`
+	Language         string `json:"language,omitempty"`
+	TimingUnreadable bool   `json:"timing_unreadable,omitempty"`
 }
 
 type Metrics struct {
@@ -95,26 +104,47 @@ func (m *Metrics) sent(err error, own, request int64) {
 }
 
 type Transcript struct {
-	Words []Word `json:"words"`
-	// NoSpeech reports that Gemini completed the request and found no speech
-	// in the whole batch. The Gateway client sets it from the checked words.
-	NoSpeech bool `json:"no_speech"`
+	Pieces []Piece
+	// NoSpeech reports that the provider completed the request and found no
+	// speech in it.
+	NoSpeech bool
+	// Corrected tells that the Gateway answered with times it had corrected
+	// (an older Gateway): they are not the provider's own.
+	Corrected bool
 	Metrics
 }
 
-type PartResult struct {
-	TimedSpansComplete bool                          `json:"timed_spans_complete,omitempty"`
-	SegmentID          int64                         `json:"segment_id"`
-	SourceStartMS      int64                         `json:"source_start_ms"`
-	Text               string                        `json:"text"`
-	Language           *string                       `json:"language"`
-	Silence            bool                          `json:"silence"`
-	Timestamps         []audioanalysis.SpeechSegment `json:"timestamps"`
-}
-
+// Result is what one batch got from the provider. Words are the provider's
+// pieces that belong to this batch's recording, in the provider's order,
+// each with the times as received and what Mitsubachi made of them (see
+// Word). Timeline is how the batch's audio lay in the request, so that the
+// times can be worked out again from the stored values.
 type Result struct {
-	Parts []PartResult `json:"parts"`
+	Words    []Word            `json:"words"`
+	Timeline []TimelineSegment `json:"timeline"`
+	// RequestMS is the length of the whole request's audio.
+	RequestMS int64 `json:"request_ms"`
+	// Quiet tells that nothing audible was found locally, so nothing was
+	// sent; NoSpeech that the provider heard no speech.
+	Quiet    bool `json:"quiet,omitempty"`
+	NoSpeech bool `json:"no_speech,omitempty"`
+	// ProviderTimes is "provider" when the times are the provider's own,
+	// "gateway" when an older Gateway corrected them first.
+	ProviderTimes string `json:"provider_times,omitempty"`
+	Exclusive     bool   `json:"exclusive,omitempty"`
+	// Superseded is what a shared request answered for this batch before it
+	// was sent alone; kept, not used for the transcript.
+	Superseded *Superseded `json:"superseded,omitempty"`
 	Metrics
+}
+
+// Superseded keeps a shared request's answer for a batch whose text could
+// not be told apart from another recording's.
+type Superseded struct {
+	RequestID string `json:"gateway_request_id,omitempty"`
+	Words     []Word `json:"words"`
+	// Unplaced are the words that may belong to this or another recording.
+	Unplaced []Word `json:"unplaced"`
 }
 
 type Failure struct {
@@ -128,6 +158,11 @@ type Failure struct {
 	GatewayStatus     int        `json:"gateway_status,omitempty"`
 	ProviderStatus    int        `json:"provider_status,omitempty"`
 	ProviderRPCStatus string     `json:"provider_rpc_status,omitempty"`
+	// Replacement is set when the request was too large: the batch's ranges
+	// planned again into batches of the size that fits.
+	Replacement []audio.RecognitionBatch `json:"replacement,omitempty"`
+	Exclusive   bool                     `json:"exclusive,omitempty"`
+	Superseded  *Superseded              `json:"superseded,omitempty"`
 	Metrics
 }
 
@@ -181,11 +216,24 @@ type Queue interface {
 	ReportBatches(context.Context, []Report) error
 }
 
+// RenderedBatch carries the sent timeline as measured alongside the PCM
+// activity measured on the original timeline. Parts keep their sources.
+type RenderedBatch struct {
+	Audio    []byte
+	Parts    []Part
+	Activity []Activity
+}
+
+func (b RenderedBatch) DurationMS() int64 {
+	return b.Parts[len(b.Parts)-1].EndMS
+}
+
 type Media interface {
-	RenderTranscriptionBatch(context.Context, []Part, audio.PlaybackSpeed) ([]byte, []Activity, error)
+	RenderTranscriptionBatch(context.Context, []Part, audio.PlaybackSpeed) (RenderedBatch, error)
 }
 
 type Gateway interface {
+	// TranscribeBatch sends the rendered audio; parts are on its timeline.
 	TranscribeBatch(context.Context, []byte, []Part, []Activity) (Transcript, error)
 }
 
@@ -237,6 +285,43 @@ func (r *reports) add(job Job, result Result, failure Failure, runErr error) {
 		"audio_job_id", job.JobID, "batch_id", job.ID, "provider", "gemini_transcribe",
 		"dispatch_id", failure.DispatchID, "reason", failure.Reason, "quota_wait", failure.Quota,
 		"retry_scheduled", failure.RetryAt != nil)
+}
+
+// amend changes the outcome reported last for a batch: its usage, whether
+// it is exclusive, and what an earlier request answered for it.
+func (r *reports) amend(id int64, change func(*Metrics, *bool, **Superseded)) {
+	for i := len(r.list) - 1; i >= 0; i-- {
+		if r.list[i].ID != id {
+			continue
+		}
+		switch payload := r.list[i].Payload.(type) {
+		case Result:
+			change(&payload.Metrics, &payload.Exclusive, &payload.Superseded)
+			r.list[i].Payload = payload
+		case Failure:
+			change(&payload.Metrics, &payload.Exclusive, &payload.Superseded)
+			r.list[i].Payload = payload
+		}
+		return
+	}
+}
+
+func (m *Metrics) addUsage(usage Metrics) {
+	m.RequestCount += usage.RequestCount
+	m.EstimatedInputTokens = sumTokens(m.EstimatedInputTokens, usage.EstimatedInputTokens)
+	m.InputTokens = sumTokens(m.InputTokens, usage.InputTokens)
+	m.OutputTokens = sumTokens(m.OutputTokens, usage.OutputTokens)
+}
+
+func sumTokens(a, b *int) *int {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	total := *a + *b
+	return &total
 }
 
 // save stores every outcome of a dispatch in one call. A transport timeout
@@ -300,20 +385,24 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	if err := validateJob(job); err != nil {
 		return Result{}, Failure{Reason: "invalid_batch"}, err
 	}
+	parts, _ := combine([]Job{job})
 	// Ask before rendering and uploading the audio. A batch that has to wait
 	// goes back to the queue with its recovery time, and other jobs run.
 	if checker, ok := w.Gateway.(QuotaChecker); ok {
-		if err := checker.CheckBatchQuota(ctx, job.AudioSpeed.SentMS(job.DurationMS)); err != nil {
-			return Result{}, job.gatewayFailure(err), err
+		if err := checker.CheckBatchQuota(ctx, estimatedSentMS(parts, job.AudioSpeed)); err != nil {
+			return Result{}, job.gatewayFailure(err, 0), err
 		}
 	}
 	rendering := time.Now()
-	audio, activity, err := w.Media.RenderTranscriptionBatch(ctx, job.Parts, job.AudioSpeed)
+	rendered, err := w.Media.RenderTranscriptionBatch(ctx, parts, job.AudioSpeed)
 	renderMS := time.Since(rendering).Milliseconds()
 	if err != nil {
 		// Decoding the same stored sources fails the same way again. Only an
 		// interrupted worker (shutdown or timeout) is worth another attempt.
 		return Result{}, Failure{Reason: "prepare_failed", Class: audioanalysis.ClassInternal, Retryable: ctx.Err() != nil, RetryAt: backoff(job.Attempt), Metrics: Metrics{RenderMS: renderMS}}, err
+	}
+	if rendered.DurationMS() > MaximumMS-1000 {
+		return Result{}, job.renderedTooLong(rendered.DurationMS()), errors.New("rendered recognition audio exceeds batch limit")
 	}
 	answers, err := w.Queue.PermitBatches(ctx, []Job{job})
 	if err == nil && (len(answers) != 1 || answers[0].ID != job.ID) {
@@ -328,67 +417,57 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	if answers[0].Status != "permitted" {
 		return Result{}, Failure{}, errFinished
 	}
-	var transcript Transcript
-	hasAudio := false
-	for _, part := range activity {
-		hasAudio = hasAudio || part.Audible
+	if !audible(rendered.Activity) {
+		return Result{Quiet: true, Timeline: timeline(rendered.Parts, parts, 0), RequestMS: rendered.DurationMS(),
+			Metrics: Metrics{RenderMS: renderMS}}, Failure{}, nil
 	}
-	if hasAudio {
-		transcribing := time.Now()
-		transcript, err = w.transcribeAtSpeed(ctx, audio, job.Parts, activity, job.AudioSpeed)
-		transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
-		sentMS := job.AudioSpeed.SentMS(job.DurationMS)
-		transcript.sent(err, sentMS, sentMS)
-		transcript.PlaybackMetrics.Add(job.AudioSpeed, job.DurationMS, sentMS)
-		if err != nil {
-			fail := job.gatewayFailure(err)
-			fail.RenderMS, fail.TranscribeMS = renderMS, transcript.TranscribeMS
-			fail.SentAudioMS, fail.RequestAudioMS = transcript.SentAudioMS, transcript.RequestAudioMS
-			fail.PlaybackMetrics = transcript.PlaybackMetrics
-			return Result{}, fail, err
-		}
-	}
+	transcribing := time.Now()
+	transcript, err := w.transcribeRendered(ctx, parts, rendered)
+	transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
+	sentMS := rendered.DurationMS()
+	transcript.sent(err, sentMS, sentMS)
+	transcript.PlaybackMetrics.Add(job.AudioSpeed, job.DurationMS, sentMS)
 	transcript.RenderMS = renderMS
-	parts, ambiguous, err := distribute(job.Parts, activity, transcript.Words, job.DurationMS)
 	if err != nil {
-		return Result{}, Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: transcript.Metrics}, err
+		fail := job.gatewayFailure(err, sentMS)
+		fail.RenderMS, fail.TranscribeMS = renderMS, transcript.TranscribeMS
+		fail.SentAudioMS, fail.RequestAudioMS = transcript.SentAudioMS, transcript.RequestAudioMS
+		fail.PlaybackMetrics = transcript.PlaybackMetrics
+		return Result{}, fail, err
 	}
-	for _, unsure := range ambiguous {
-		if unsure {
-			// Text whose timing the provider did not give may belong to either
-			// of two files: rather than risk putting it in the wrong one, the
-			// batch is transcribed again.
-			return Result{}, ambiguousFailure(job.Attempt, transcript.Metrics), errAmbiguous
-		}
-	}
-	return Result{Parts: parts, Metrics: transcript.Metrics}, Failure{}, nil
+	// One batch is one recording: every piece is its own.
+	placed := place(transcript.Pieces, rendered.Parts, parts, 1)
+	return placed.result(0, transcript, rendered, parts), Failure{}, nil
 }
 
+func audible(activity []Activity) bool {
+	for _, part := range activity {
+		if part.Audible {
+			return true
+		}
+	}
+	return false
+}
+
+// validateJob checks Go's own plan as Ruby stored it: ranges of one source,
+// in order on the batch's timeline from 0, back to back or audio.PauseMS
+// apart.
 func validateJob(job Job) error {
-	if !job.AudioSpeed.Valid() || job.DurationMS <= 0 || job.DurationMS >= MaximumMS || len(job.Parts) == 0 {
+	if !job.AudioSpeed.Valid() || job.DurationMS <= 0 || job.DurationMS >= MaximumMS || len(job.Parts) == 0 || job.SourcePath == "" {
 		return errors.New("invalid transcription batch duration")
 	}
-	var end int64
+	var end, source int64
 	for _, part := range job.Parts {
-		if part.SegmentID <= 0 || part.StartMS < end || part.EndMS <= part.StartMS || part.EndMS > job.DurationMS ||
-			part.SourceStartMS < 0 || part.SourceEndMS-part.SourceStartMS != part.EndMS-part.StartMS {
+		if gap := part.StartMS - end; (gap != 0 && (gap != audio.PauseMS || end == 0 || part.SourceStartMS-source < audio.PauseMS)) || part.EndMS <= part.StartMS || part.SourceStartMS < source ||
+			part.SourceEndMS-part.SourceStartMS != part.EndMS-part.StartMS {
 			return errors.New("invalid transcription batch part")
 		}
-		end = part.EndMS
+		end, source = part.EndMS, part.SourceEndMS
 	}
 	if end != job.DurationMS {
 		return errors.New("invalid transcription batch end")
 	}
 	return nil
-}
-
-var errAmbiguous = errors.New("text without timing may belong to more than one file")
-
-// ambiguousFailure is Mitsubachi declining to place text it cannot place
-// safely. The provider answered; the batch is tried again.
-func ambiguousFailure(attempt int, metrics Metrics) Failure {
-	return Failure{Reason: "ambiguous_transcription", Class: audioanalysis.ClassRejected, Retryable: true,
-		RetryAt: backoff(attempt), Metrics: metrics}
 }
 
 // gatewayFailure applies the shared classes (audioanalysis.QuotaWait,
@@ -466,168 +545,3 @@ func schedule(fail Failure, attempt int) Failure {
 // falls in). An estimated word is placed only when its gap lies within parts
 // of one file: otherwise the parts it may belong to are reported as
 // ambiguous, and nothing of the provider's text is dropped silently.
-// neighbours are the parts on either side of a time in the padding.
-func neighbours(parts []Part, at int64) []int {
-	var found []int
-	for i, part := range parts {
-		if part.EndMS <= at && (i+1 == len(parts) || parts[i+1].StartMS > at) {
-			found = append(found, i)
-			if i+1 < len(parts) {
-				found = append(found, i+1)
-			}
-		}
-	}
-	if len(found) == 0 && len(parts) > 0 {
-		found = append(found, 0)
-	}
-	return found
-}
-
-// oneSegment reports whether the given parts are all ranges of one file.
-func oneSegment(parts []Part, indices []int) bool {
-	for _, i := range indices {
-		if parts[i].SegmentID != parts[indices[0]].SegmentID {
-			return false
-		}
-	}
-	return len(indices) > 0
-}
-
-// Keep natural pauses between words in a recognition piece while retaining
-// the discontinuities between separately encoded pieces.
-func groupedSourceRanges(parts []Part, segmentID int64, ranges [][2]int64) [][2]int64 {
-	var grouped [][2]int64
-	for _, part := range parts {
-		if part.SegmentID != segmentID {
-			continue
-		}
-		var bounds [2]int64
-		for _, r := range ranges {
-			left, right := max(r[0], part.SourceStartMS), min(r[1], part.SourceStartMS+part.EndMS-part.StartMS)
-			if right <= left {
-				continue
-			}
-			if bounds[1] == 0 {
-				bounds = [2]int64{left, right}
-			} else {
-				bounds[0] = min(bounds[0], left)
-				bounds[1] = max(bounds[1], right)
-			}
-		}
-		if bounds[1] > bounds[0] {
-			grouped = append(grouped, bounds)
-		}
-	}
-	return audio.MergeSourceRanges(grouped)
-}
-
-func distribute(parts []Part, activity []Activity, words []Word, duration int64) ([]PartResult, []bool, error) {
-	if len(parts) != len(activity) {
-		return nil, nil, errors.New("missing audio activity")
-	}
-	perPart := make([][]Word, len(parts))
-	ambiguous := make([]bool, len(parts))
-	var previous int64
-	blank, unowned, quiet := 0, 0, 0
-	for _, word := range words {
-		if strings.TrimSpace(word.Text) == "" {
-			blank++
-			continue
-		}
-		word.StartMS = min(max(word.StartMS, previous, 0), duration)
-		word.EndMS = min(max(word.EndMS, word.StartMS), duration)
-		previous = word.StartMS
-		var touched []int
-		owner, overlap := -1, int64(-1)
-		for i, part := range parts {
-			start, end := max(word.StartMS, part.StartMS), min(word.EndMS, part.EndMS)
-			inside := end > start || (word.StartMS == word.EndMS && word.StartMS >= part.StartMS &&
-				(word.StartMS < part.EndMS || (i == len(parts)-1 && word.StartMS == part.EndMS)))
-			if !inside {
-				continue
-			}
-			touched = append(touched, i)
-			// A boundary word belongs to the part with the greatest overlap.
-			// Exact ties stay with the earlier part.
-			if end-start > overlap {
-				owner, overlap = i, end-start
-			}
-		}
-		if word.Estimated && len(touched) != 1 {
-			if len(touched) == 0 {
-				// Only padding between parts: either neighbour may own it.
-				touched = neighbours(parts, word.StartMS)
-			}
-			if !oneSegment(parts, touched) {
-				for _, i := range touched {
-					ambiguous[i] = true
-				}
-				continue
-			}
-			// Every part it may belong to is a range of the same file, so the
-			// file's text is the same whichever takes it.
-			if owner < 0 {
-				owner = touched[0]
-			}
-		}
-		if owner < 0 {
-			// Timed text in the padding between parts belongs to no file.
-			unowned++
-			continue
-		}
-		if !activity[owner].Audible {
-			// The local energy check only skips sending all-quiet audio; it
-			// does not overrule words the provider heard.
-			quiet++
-		}
-		for _, i := range touched {
-			part := parts[i]
-			if part.SegmentID != parts[owner].SegmentID {
-				continue
-			}
-			start, end := max(word.StartMS, part.StartMS), min(word.EndMS, part.EndMS)
-			if end > start {
-				word.SourceRanges = append(word.SourceRanges, [2]int64{part.SourceStartMS + start - part.StartMS, part.SourceStartMS + end - part.StartMS})
-			}
-		}
-		word.StartMS = min(max(word.StartMS, parts[owner].StartMS), parts[owner].EndMS) - parts[owner].StartMS
-		word.EndMS = max(min(word.EndMS, parts[owner].EndMS)-parts[owner].StartMS, word.StartMS)
-		perPart[owner] = append(perPart[owner], word)
-	}
-	if blank > 0 || unowned > 0 || quiet > 0 {
-		slog.Info("transcription words normalized", "blank_words", blank, "padding_words", unowned, "words_in_quiet_parts", quiet)
-	}
-	results := make([]PartResult, len(parts))
-	for i, part := range parts {
-		result := PartResult{SegmentID: part.SegmentID, SourceStartMS: part.SourceStartMS, TimedSpansComplete: true}
-		selected := perPart[i]
-		// The Gateway client has checked that the response is structurally
-		// complete. Local activity only measures energy, so an audible part
-		// without words (a chime, noise, music) is a valid empty result, not an
-		// incomplete one. Neither the number of words nor where they fall
-		// within the part decides completeness.
-		result.Silence = result.Silence || len(selected) == 0
-		if !result.Silence {
-			var text strings.Builder
-			for _, word := range selected {
-				text.WriteString(word.Text)
-				if result.Language == nil && word.Language != "" {
-					language := word.Language
-					result.Language = &language
-				}
-			}
-			result.Text = strings.TrimSpace(text.String())
-			// Preserve provider word times and piece mappings. Sentence grouping is
-			// a presentation operation and must not erase individual timestamps.
-			for _, word := range selected {
-				result.Timestamps = append(result.Timestamps, audioanalysis.SpeechSegment{
-					Start: float64(word.StartMS) / 1000, End: float64(word.EndMS) / 1000, Text: word.Text,
-					SourceRanges: groupedSourceRanges(parts, part.SegmentID, word.SourceRanges), Estimated: word.Estimated,
-				})
-			}
-
-		}
-		results[i] = result
-	}
-	return results, ambiguous, nil
-}

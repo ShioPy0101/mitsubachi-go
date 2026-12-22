@@ -51,16 +51,16 @@ func TestRecognitionKeepsTheMaterialsOfTheRealSilenceDetection(t *testing.T) {
 		t.Fatalf("materials %v, without recognition %v", cut.Intervals, whole.Intervals)
 	}
 	var sent, material time.Duration
-	for i, interval := range cut.Intervals {
+	for _, interval := range cut.Intervals {
 		material += interval.End - interval.Start
-		for _, span := range cut.Recognition[i] {
-			sent += span.End - span.Start
-		}
 	}
-	// Each material keeps 100 of its 150 ms padding at either end, and the 300
-	// ms pause inside the first is cut down to 200 ms.
-	if len(cut.Recognition[0]) != 2 || len(cut.Recognition[1]) != 1 || len(cut.Recognition[2]) != 1 ||
-		(material-sent-400*time.Millisecond).Abs() > 20*time.Millisecond {
+	for _, span := range cut.Recognition {
+		sent += span.End - span.Start
+	}
+	// The ranges keep 100 of each material's 150 ms padding at either end,
+	// and the 300 ms pause inside the first is cut down to 200 ms: two ranges
+	// in the first material, one in each of the others.
+	if len(cut.Recognition) != 4 || (material-sent-400*time.Millisecond).Abs() > 20*time.Millisecond {
 		t.Fatalf("recognition %v sends %v of %v", cut.Recognition, sent, material)
 	}
 }
@@ -80,7 +80,7 @@ func TestEncodeRangesJoinsOnlyTheRangesInOrder(t *testing.T) {
 	destination := filepath.Join(dir, "ranges.mp3")
 	media := ffmpeg.MediaTools{FFmpeg: ffmpegPath}
 	ranges := []audio.Interval{{Start: 1900 * time.Millisecond, End: 2500 * time.Millisecond}, {Start: 5900 * time.Millisecond, End: 6500 * time.Millisecond}}
-	if err := media.EncodeRangesMP3(t.Context(), source, destination, ranges, 64, 1); err != nil {
+	if _, err := media.EncodeRangesMP3(t.Context(), source, destination, ranges, 64, 1); err != nil {
 		t.Fatal(err)
 	}
 	pcm, err := exec.Command(ffmpegPath, "-v", "error", "-i", destination, "-f", "s16le", "-ac", "1", "-ar", "8000", "-").Output()
@@ -133,7 +133,7 @@ func TestCompressionCutsTheRecognitionRangesOfARealRecordingOnly(t *testing.T) {
 		MinimumSpeech: 250 * time.Millisecond, MaximumDuration: time.Minute, MaximumSegments: 10,
 		Recognition: audio.Recognition{Enabled: true, Before: 150 * time.Millisecond, After: 250 * time.Millisecond}}
 	plain, err := audiosplit.Splitter{Media: media}.Plan(t.Context(), source, settings, nil)
-	if err != nil || len(plain.Intervals) != 1 || len(plain.Recognition[0]) != 1 || plain.Compressed != nil {
+	if err != nil || len(plain.Intervals) != 1 || len(plain.Recognition) != 1 || plain.Compressed != nil {
 		t.Fatalf("plan without compression: %+v %v", plain, err)
 	}
 
@@ -147,11 +147,11 @@ func TestCompressionCutsTheRecognitionRangesOfARealRecordingOnly(t *testing.T) {
 	stats := paused.Compressed
 	// The pause keeps 60 ms on each side; the speech detection's margins
 	// around the tones (150 ms here) are cut to 60 ms as well: 90 + 180 + 90.
-	if len(paused.Recognition[0]) != 2 || stats == nil || stats.PausesRemovedMS < 330 || stats.PausesRemovedMS > 390 || stats.StationaryRemovedMS != 0 ||
+	if len(paused.Recognition) != 2 || stats == nil || stats.PausesRemovedMS < 330 || stats.PausesRemovedMS > 390 || stats.StationaryRemovedMS != 0 ||
 		!slices.Equal(stats.Stages, []string{"pauses"}) {
 		t.Fatalf("recognition %v, stats %+v", paused.Recognition, stats)
 	}
-	gap := paused.Recognition[0][1].Start - paused.Recognition[0][0].End
+	gap := paused.Recognition[1].Start - paused.Recognition[0].End
 	if gap < 150*time.Millisecond || gap > 210*time.Millisecond {
 		t.Fatalf("pause cut by %v, want about 180 ms", gap)
 	}
@@ -161,9 +161,10 @@ func TestCompressionCutsTheRecognitionRangesOfARealRecordingOnly(t *testing.T) {
 	if err != nil || both.Compressed.PausesRemovedMS != stats.PausesRemovedMS || both.Compressed.StationaryRemovedMS < 400 {
 		t.Fatalf("held tones keep about half: %+v %v", both.Compressed, err)
 	}
-	for _, span := range both.Recognition[0] {
-		if span.Start < 0 || span.End <= span.Start || span.End > both.Intervals[0].End-both.Intervals[0].Start {
-			t.Fatalf("range outside its material: %v", both.Recognition[0])
+	// The ranges are on the source timeline, within the speech regions.
+	for _, span := range both.Recognition {
+		if span.Start < both.Intervals[0].Start || span.End <= span.Start || span.End > both.Intervals[0].End {
+			t.Fatalf("range outside the speech: %v", both.Recognition)
 		}
 	}
 }

@@ -72,7 +72,7 @@ func (c *Client) Transcribe(ctx context.Context, data []byte) (audioanalysis.Tra
 		ID         string `json:"request_id"`
 	}
 	err := c.request(ctx, "/v1/transcriptions", "audio/mpeg", data, &wire)
-	c.capture("whisper", data, nil, wire.ID, err)
+	c.capture("whisper", data, nil, nil, wire.ID, err)
 	wire.AudioMS = wire.DurationMS
 	if requestIDPattern.MatchString(wire.ID) {
 		wire.RequestID = wire.ID
@@ -138,11 +138,17 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 	var result struct {
 		transcriptionbatch.Transcript
 		// Pointers tell a missing or null field apart from an empty value.
-		Words     *[]transcriptionbatch.Word `json:"words"`
-		NoSpeech  *bool                      `json:"no_speech"`
-		RequestID string                     `json:"request_id"`
+		Pieces *[]transcriptionbatch.Piece `json:"pieces"`
+		// Words come from an older Gateway, which corrects the times first.
+		Words     *[]legacyWord `json:"words"`
+		NoSpeech  *bool         `json:"no_speech"`
+		RequestID string        `json:"request_id"`
 	}
-	var headers http.Header
+	headers := http.Header{}
+	headers.Set("X-Transcript-Format", "pieces")
+	if len(parts) > 0 {
+		headers.Set("X-Recognition-Duration-Ms", strconv.FormatInt(parts[len(parts)-1].EndMS, 10))
+	}
 	if c.devkit {
 		// Only the loopback mock uses the hints to return synthetic words at
 		// the expected locations. Real inference never consumes these hints.
@@ -155,7 +161,7 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 				continue
 			}
 			mark := [2]int64{part.StartMS + activity[i].FirstMS, part.StartMS + activity[i].LastMS}
-			if n := len(marks); n > 0 && i > 0 && parts[i-1].SegmentID == part.SegmentID && parts[i-1].EndMS == part.StartMS {
+			if n := len(marks); n > 0 && i > 0 && parts[i-1].Batch == part.Batch && parts[i-1].EndMS == part.StartMS {
 				marks[n-1][1] = mark[1]
 				continue
 			}
@@ -164,29 +170,65 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 		for _, mark := range marks {
 			positions = append(positions, strconv.FormatInt(mark[0], 10)+":"+strconv.FormatInt(mark[1], 10))
 		}
-		headers = http.Header{"X-Devkit-Batch-Marks": []string{strings.Join(positions, ",")}}
+		headers.Set("X-Devkit-Batch-Marks", strings.Join(positions, ","))
 	}
 	err := c.requestWithHeaders(ctx, batchPath, "audio/mpeg", data, headers, &result)
-	c.capture("batch", data, parts, result.RequestID, err)
 	if requestIDPattern.MatchString(result.RequestID) {
 		result.GatewayRequestID = result.RequestID
 	}
 	result.Transcript.Model = audioanalysis.CleanModel(result.Transcript.Model)
+	if err == nil && result.Pieces == nil && result.Words != nil {
+		converted := fromLegacyWords(*result.Words)
+		result.Pieces, result.Transcript.Corrected = &converted, true
+	}
+	var pieces []transcriptionbatch.Piece
+	if result.Pieces != nil {
+		pieces = *result.Pieces
+	}
+	c.capture("batch", data, parts, pieces, result.RequestID, err)
 	if err != nil {
 		return result.Transcript, err
 	}
 	// Structure, not content, decides whether the response is complete. An
-	// empty word list is a valid result (no speech in any part); a missing
-	// list, or no_speech contradicting the words, breaks the contract.
-	if result.Words == nil || (result.NoSpeech != nil && *result.NoSpeech != (len(*result.Words) == 0)) {
+	// empty list is a valid result (no speech in any part); a missing list,
+	// or no_speech contradicting the text, breaks the contract.
+	spoken := false
+	for _, piece := range pieces {
+		spoken = spoken || strings.TrimSpace(piece.Text) != ""
+	}
+	if result.Pieces == nil || (result.NoSpeech != nil && *result.NoSpeech == spoken) {
 		return result.Transcript, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{
 			Source: "gateway", Code: "invalid_response", GatewayStatus: http.StatusOK, RequestID: result.GatewayRequestID,
 			Class: audioanalysis.ClassInternal,
 		}}
 	}
-	result.Transcript.Words = *result.Words
-	result.Transcript.NoSpeech = len(*result.Words) == 0
+	result.Transcript.Pieces = pieces
+	result.Transcript.NoSpeech = !spoken
 	return result.Transcript, nil
+}
+
+// legacyWord is a word as an older Gateway sends it: times it corrected,
+// and a gap between timed neighbours for text it marked estimated.
+type legacyWord struct {
+	StartMS   int64  `json:"start_ms"`
+	EndMS     int64  `json:"end_ms"`
+	Text      string `json:"text"`
+	Language  string `json:"language,omitempty"`
+	Estimated bool   `json:"estimated,omitempty"`
+}
+
+// fromLegacyWords keeps the times an older Gateway gave, and none for text
+// it estimated (its gap is not a time the provider gave).
+func fromLegacyWords(words []legacyWord) []transcriptionbatch.Piece {
+	pieces := make([]transcriptionbatch.Piece, len(words))
+	for i, word := range words {
+		pieces[i] = transcriptionbatch.Piece{Text: word.Text, Language: word.Language}
+		if !word.Estimated {
+			start, end := word.StartMS, word.EndMS
+			pieces[i].StartMS, pieces[i].EndMS = &start, &end
+		}
+	}
+	return pieces
 }
 
 // CheckBatchQuota asks the Gateway whether a batch of this length would be

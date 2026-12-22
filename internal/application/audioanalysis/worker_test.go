@@ -81,9 +81,13 @@ func (rangeMedia) Probe(context.Context, string) (audio.Metadata, error) {
 func (rangeMedia) CopyMP3(context.Context, string, string, audio.Interval) error {
 	return errors.New("a range of a source is encoded, not copied")
 }
-func (m rangeMedia) EncodeRangesMP3(_ context.Context, _, destination string, ranges []audio.Interval, _ int, _ audio.PlaybackSpeed) error {
+func (m rangeMedia) EncodeRangesMP3(_ context.Context, _, destination string, ranges []audio.Interval, _ int, speed audio.PlaybackSpeed) (int64, error) {
 	*m.encoded = append(*m.encoded, ranges...)
-	return os.WriteFile(destination, []byte("mp3"), 0o600)
+	var duration int64
+	for _, span := range ranges {
+		duration += (span.End - span.Start).Milliseconds()
+	}
+	return speed.SentMS(duration), os.WriteFile(destination, []byte("mp3"), 0o600)
 }
 
 type chunkGateway struct{ fakeSummaryGateway }

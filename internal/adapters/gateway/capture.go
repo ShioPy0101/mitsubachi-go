@@ -34,7 +34,7 @@ var captureCount atomic.Int64
 
 // capturedPart is where a part is in the sent audio and in its source.
 type capturedPart struct {
-	SegmentID     int64  `json:"segment_id"`
+	Batch         int    `json:"batch"`
 	SentStartMS   int64  `json:"sent_start_ms"`
 	SentEndMS     int64  `json:"sent_end_ms"`
 	Source        string `json:"source"`
@@ -45,7 +45,7 @@ type capturedPart struct {
 // capture writes data as <time>-<kind>-<n>.mp3 and, beside it, a JSON file
 // with the request's outcome and, for a batch, its parts. Failing to write
 // only logs: capture never changes what is sent.
-func (c *Client) capture(kind string, data []byte, parts []transcriptionbatch.Part, requestID string, sendErr error) {
+func (c *Client) capture(kind string, data []byte, parts []transcriptionbatch.Part, pieces []transcriptionbatch.Piece, requestID string, sendErr error) {
 	if c.captureDir == "" {
 		return
 	}
@@ -56,12 +56,15 @@ func (c *Client) capture(kind string, data []byte, parts []transcriptionbatch.Pa
 		Error     string         `json:"error,omitempty"`
 		Bytes     int            `json:"bytes"`
 		Parts     []capturedPart `json:"parts,omitempty"`
-	}{Kind: kind, RequestID: requestID, Bytes: len(data)}
+		// The provider's pieces as the Gateway passed them on: local
+		// debugging only, like the audio beside them.
+		Pieces []transcriptionbatch.Piece `json:"pieces,omitempty"`
+	}{Kind: kind, RequestID: requestID, Bytes: len(data), Pieces: pieces}
 	if sendErr != nil {
 		record.Error = sendErr.Error()
 	}
 	for _, part := range parts {
-		record.Parts = append(record.Parts, capturedPart{SegmentID: part.SegmentID, SentStartMS: part.StartMS, SentEndMS: part.EndMS,
+		record.Parts = append(record.Parts, capturedPart{Batch: part.Batch, SentStartMS: part.StartMS, SentEndMS: part.EndMS,
 			Source: filepath.Base(part.SourcePath), SourceStartMS: part.SourceStartMS, SourceEndMS: part.SourceEndMS})
 	}
 	meta, _ := json.MarshalIndent(record, "", "  ")

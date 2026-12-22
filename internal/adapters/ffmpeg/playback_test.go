@@ -32,16 +32,17 @@ func TestRecognitionPlaybackPreservesPitchAndDuration(t *testing.T) {
 	}
 	media := MediaTools{FFmpeg: encoder, FFprobe: probe}
 	for _, speed := range []audio.PlaybackSpeed{1, 1.25, 2} {
-		batch, _, err := media.RenderTranscriptionBatch(t.Context(), []transcriptionbatch.Part{{SegmentID: 1, SourcePath: source, EndMS: 2000, SourceEndMS: 2000}}, speed)
+		batch, err := media.RenderTranscriptionBatch(t.Context(), []transcriptionbatch.Part{{SourcePath: source, EndMS: 2000, SourceEndMS: 2000}}, speed)
 		if err != nil {
 			t.Fatal(err)
 		}
 		batchPath := filepath.Join(t.TempDir(), "batch.mp3")
-		if err := os.WriteFile(batchPath, batch, 0600); err != nil {
+		if err := os.WriteFile(batchPath, batch.Audio, 0600); err != nil {
 			t.Fatal(err)
 		}
 		whisperPath := filepath.Join(t.TempDir(), "whisper.mp3")
-		if err := media.EncodeRangesMP3(t.Context(), source, whisperPath, []audio.Interval{{End: 2 * time.Second}}, 64, speed); err != nil {
+		whisperDuration, err := media.EncodeRangesMP3(t.Context(), source, whisperPath, []audio.Interval{{End: 2 * time.Second}}, 64, speed)
+		if err != nil {
 			t.Fatal(err)
 		}
 		for _, path := range []string{batchPath, whisperPath} {
@@ -49,7 +50,14 @@ func TestRecognitionPlaybackPreservesPitchAndDuration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := speed.SentMS(2000) * pcmBytesPerMS
+			duration := whisperDuration
+			if path == batchPath {
+				duration = batch.DurationMS()
+			}
+			if delta := duration - speed.SentMS(2000); delta < 0 || delta > 150 {
+				t.Fatalf("speed %v actual duration %dms", speed, duration)
+			}
+			want := duration * pcmBytesPerMS
 			if delta := int64(len(pcm)) - want; delta < -32 || delta > 32 {
 				t.Fatalf("speed %v duration %d samples, want %d", speed, len(pcm)/2, want/2)
 			}

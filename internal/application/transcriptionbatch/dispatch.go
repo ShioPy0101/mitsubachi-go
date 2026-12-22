@@ -36,6 +36,12 @@ func (w Worker) runDispatch(ctx context.Context, dispatch Dispatch) (time.Time, 
 	return r.quotaUntil, err
 }
 
+// Dispatch sends one dispatch and saves its outcomes, as a Scheduler worker
+// does; it returns when a provider quota recovers, if one was reported.
+func (w Worker) Dispatch(ctx context.Context, dispatch Dispatch) (time.Time, error) {
+	return w.runDispatch(ctx, dispatch)
+}
+
 func (w Worker) send(ctx context.Context, dispatch Dispatch, r *reports) string {
 	jobs := make([]Job, 0, len(dispatch.Batches))
 	for _, job := range dispatch.Batches {
@@ -79,11 +85,12 @@ func (w Worker) send(ctx context.Context, dispatch Dispatch, r *reports) string 
 		return alone("too_long", jobs)
 	}
 	if checker, ok := w.Gateway.(QuotaChecker); ok {
-		if err := checker.CheckBatchQuota(work, jobs[0].AudioSpeed.SentMS(groupDuration(jobs))); err != nil {
+		parts, _ := combine(jobs)
+		if err := checker.CheckBatchQuota(work, estimatedSentMS(parts, jobs[0].AudioSpeed)); err != nil {
 			if splitOnRejection(err) {
 				return alone("above_quota", jobs)
 			}
-			return failAll(jobs, func(job Job) Failure { return job.gatewayFailure(err) }, err)
+			return failAll(jobs, func(job Job) Failure { return job.gatewayFailure(err, 0) }, err)
 		}
 	}
 	// Permit before rendering: audio of a batch whose job was withdrawn or
@@ -113,9 +120,8 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 		return "failed:" + failure(jobs[0]).Reason
 	}
 	parts, owners := combine(jobs)
-	duration := groupDuration(jobs)
 	rendering := time.Now()
-	audio, activity, err := w.Media.RenderTranscriptionBatch(work, parts, jobs[0].AudioSpeed)
+	rendered, err := w.Media.RenderTranscriptionBatch(work, parts, jobs[0].AudioSpeed)
 	renderMS := time.Since(rendering).Milliseconds()
 	if err != nil {
 		if ctx.Err() != nil || work.Err() != nil || len(jobs) == 1 {
@@ -130,23 +136,38 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 		}
 		return "split:prepare_failed"
 	}
-	var transcript Transcript
-	sending := false
-	for _, part := range activity {
-		if part.Audible {
-			sending = true
-			transcribing := time.Now()
-			transcript, err = w.transcribeAtSpeed(work, audio, parts, activity, jobs[0].AudioSpeed)
-			transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
-			break
+	if rendered.DurationMS() > MaximumMS-1000 {
+		if len(jobs) > 1 {
+			for _, job := range jobs {
+				w.runAlone(ctx, job, r)
+			}
+			return "split:rendered_too_long"
 		}
+		return failAll(func(job Job) Failure { return job.renderedTooLong(rendered.DurationMS()) }, errors.New("rendered recognition audio exceeds batch limit"))
+	}
+	var transcript Transcript
+	sending := audible(rendered.Activity)
+	if sending {
+		transcribing := time.Now()
+		transcript, err = w.transcribeRendered(work, parts, rendered)
+		transcript.TranscribeMS = time.Since(transcribing).Milliseconds()
 	}
 	// The request's timing and size, on every batch it carried.
 	measured := func(job Job) Metrics {
 		metrics := Metrics{RenderMS: renderMS, TranscribeMS: transcript.TranscribeMS}
 		if sending {
-			sentMS := job.AudioSpeed.SentMS(job.DurationMS)
-			metrics.sent(err, sentMS, job.AudioSpeed.SentMS(duration))
+			var first, last int64
+			for i, owner := range owners {
+				if jobs[owner].ID != job.ID {
+					continue
+				}
+				if last == 0 {
+					first = rendered.Parts[i].StartMS
+				}
+				last = rendered.Parts[i].EndMS
+			}
+			sentMS := last - first
+			metrics.sent(err, sentMS, rendered.DurationMS())
 			metrics.PlaybackMetrics.Add(job.AudioSpeed, job.DurationMS, sentMS)
 		}
 		return metrics
@@ -159,63 +180,103 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 			return "split:above_quota"
 		}
 		return failAll(func(job Job) Failure {
-			fail := job.gatewayFailure(err)
 			m := measured(job)
+			fail := job.gatewayFailure(err, m.SpeedOutputMS)
 			fail.RenderMS, fail.TranscribeMS, fail.SentAudioMS, fail.RequestAudioMS = m.RenderMS, m.TranscribeMS, m.SentAudioMS, m.RequestAudioMS
 			fail.PlaybackMetrics = m.PlaybackMetrics
 			return fail
 		}, err)
 	}
-	results, ambiguous, err := distribute(parts, activity, transcript.Words, duration)
-	if err != nil {
-		return failAll(func(job Job) Failure {
-			metrics := measured(job)
-			metrics.GatewayRequestID, metrics.Model = transcript.GatewayRequestID, transcript.Model
-			return Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: metrics}
-		}, err)
+	placed := placement{words: make([][]Word, len(jobs)), ambiguous: make([]bool, len(jobs))}
+	if sending {
+		placed = place(transcript.Pieces, rendered.Parts, parts, len(jobs))
+		// A recording with sound but no text in a shared answer may be
+		// silent, or the provider's answer may not have reached it (it can
+		// stop before the end of a long request). Sent alone, its answer
+		// tells which, so it goes again like ambiguous text.
+		if len(jobs) > 1 {
+			for i := range jobs {
+				if len(placed.words[i]) == 0 && audibleBatch(rendered.Activity, owners, i) {
+					placed.ambiguous[i] = true
+				}
+			}
+		}
 	}
-	byJob := make([][]PartResult, len(jobs))
-	unsure := make([]bool, len(jobs))
-	for i, result := range results {
-		byJob[owners[i]] = append(byJob[owners[i]], result)
-		unsure[owners[i]] = unsure[owners[i]] || ambiguous[i]
+	// One provider request: its usage is counted once, on a batch that keeps
+	// this answer, or on the first one if every batch is sent again.
+	carrier := 0
+	for i := range jobs {
+		if !placed.ambiguous[i] {
+			carrier = i
+			break
+		}
 	}
+	shared := Metrics{EstimatedInputTokens: transcript.EstimatedInputTokens, InputTokens: transcript.InputTokens,
+		OutputTokens: transcript.OutputTokens, RequestCount: transcript.RequestCount}
 	outcome := "completed"
 	for i, job := range jobs {
-		metrics := measured(job)
-		metrics.GatewayRequestID, metrics.Model = transcript.GatewayRequestID, transcript.Model
-		if len(jobs) > 1 {
-			metrics.DispatchID, metrics.DispatchSize = dispatch.ID, len(jobs)
-		}
-		if i == 0 {
-			// One provider request: count it, and its token usage, once.
-			metrics.EstimatedInputTokens = transcript.EstimatedInputTokens
-			metrics.InputTokens, metrics.OutputTokens = transcript.InputTokens, transcript.OutputTokens
-			metrics.RequestCount = transcript.RequestCount
-		}
-		if unsure[i] {
-			// Only the batches whose text cannot be placed safely are sent
-			// again; the others keep what the provider answered.
-			r.add(job, Result{}, ambiguousFailure(job.Attempt, metrics), errAmbiguous)
-			outcome = "partial:ambiguous_transcription"
+		if placed.ambiguous[i] {
 			continue
 		}
-		r.add(job, Result{Parts: byJob[i], Metrics: metrics}, Failure{}, nil)
+		result := placed.result(i, transcript, rendered, parts)
+		result.Quiet = !sending
+		result.Metrics = measured(job)
+		result.GatewayRequestID, result.Model = transcript.GatewayRequestID, transcript.Model
+		if len(jobs) > 1 {
+			result.DispatchID, result.DispatchSize = dispatch.ID, len(jobs)
+		}
+		if i == carrier {
+			result.Metrics.addUsage(shared)
+		}
+		r.add(job, result, Failure{}, nil)
+	}
+	for i, job := range jobs {
+		if !placed.ambiguous[i] {
+			continue
+		}
+		// Text that may belong to either of two recordings is given to
+		// neither, and a recording the shared answer left without text is not
+		// taken as silent. Each batch is one recording, so sent alone its text
+		// cannot be ambiguous and its answer is its own: it goes again at
+		// once, keeping its attempt, and is never shared again (Exclusive), so
+		// this happens at most once. What
+		// the shared request answered for it is kept beside the new answer.
+		outcome = "partial:sent_alone"
+		job.Exclusive = true
+		w.runAlone(ctx, job, r)
+		r.amend(job.ID, func(metrics *Metrics, exclusive *bool, superseded **Superseded) {
+			*exclusive = true
+			*superseded = placed.superseded(i, transcript.GatewayRequestID)
+			if i == carrier {
+				metrics.addUsage(shared)
+			}
+		})
 	}
 	return outcome
 }
 
-// combine lays the batches end to end on one timeline. owners maps each
-// combined part back to the batch it came from.
+// audibleBatch reports whether any part of batch i had sound.
+func audibleBatch(activity []Activity, owners []int, i int) bool {
+	for part, owner := range owners {
+		if owner == i && activity[part].Audible {
+			return true
+		}
+	}
+	return false
+}
+
+// combine lays the batches end to end on one request's timeline, with
+// GroupPaddingMS of silence between them (each batch is one recording; its
+// own ranges keep their places within it). owners maps each part back to its
+// batch.
 func combine(jobs []Job) ([]Part, []int) {
 	var parts []Part
 	var owners []int
 	var offset int64
 	for i, job := range jobs {
 		for _, part := range job.Parts {
-			part.StartMS += offset
-			part.EndMS += offset
-			parts = append(parts, part)
+			parts = append(parts, Part{StartMS: part.StartMS + offset, EndMS: part.EndMS + offset,
+				SourceStartMS: part.SourceStartMS, SourceEndMS: part.SourceEndMS, SourcePath: job.SourcePath, Batch: i})
 			owners = append(owners, i)
 		}
 		offset += job.DurationMS + GroupPaddingMS

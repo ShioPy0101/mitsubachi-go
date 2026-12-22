@@ -120,6 +120,10 @@ func (m mockChunks) CopyMP3(_ context.Context, _, destination string, _ audio.In
 	return os.WriteFile(destination, []byte("chunk"), 0600)
 }
 
-func (m mockChunks) EncodeRangesMP3(_ context.Context, _, destination string, _ []audio.Interval, _ int, _ audio.PlaybackSpeed) error {
-	return os.WriteFile(destination, []byte("chunk"), 0600)
+func (m mockChunks) EncodeRangesMP3(_ context.Context, _, destination string, ranges []audio.Interval, _ int, speed audio.PlaybackSpeed) (int64, error) {
+	var duration int64
+	for _, span := range ranges {
+		duration += (span.End - span.Start).Milliseconds()
+	}
+	return speed.SentMS(duration), os.WriteFile(destination, []byte("chunk"), 0600)
 }

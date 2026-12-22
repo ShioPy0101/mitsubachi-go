@@ -25,27 +25,27 @@ func (g *recordingGateway) TranscribeBatch(_ context.Context, _ []byte, parts []
 			return Transcript{}, err
 		}
 	}
-	var words []Word
+	var pieces []Piece
 	for i, part := range parts {
 		if activity[i].Audible {
-			words = append(words, Word{StartMS: part.StartMS + 10, EndMS: part.StartMS + 200, Text: "語"})
+			pieces = append(pieces, timedPiece("語", part.StartMS+10, part.StartMS+200))
 		}
 	}
 	tokens := 1200
-	return Transcript{Words: words, Metrics: Metrics{GatewayRequestID: "0b6c7c43-6f0e-4b8e-9c1a-6a8f2d8b1e11",
+	return Transcript{Pieces: pieces, Metrics: Metrics{GatewayRequestID: "0b6c7c43-6f0e-4b8e-9c1a-6a8f2d8b1e11",
 		InputTokens: &tokens, RequestCount: 1}}, nil
 }
 
+// groupOf is two recordings of one member: the first sent as two ranges,
+// the second as one.
 func groupOf() []Job {
-	return []Job{
-		{ID: 1, JobID: 10, OrganizationID: 3, DurationMS: 2000, Attempt: 1, Parts: []Part{
-			{SegmentID: 101, EndMS: 1000, SourceEndMS: 1000},
-			{SegmentID: 102, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
-		}},
-		{ID: 2, JobID: 20, OrganizationID: 3, DurationMS: 1500, Attempt: 1, Parts: []Part{
-			{SegmentID: 201, EndMS: 1500, SourceStartMS: 400, SourceEndMS: 1900},
-		}},
+	first := batch(1, [2]int64{0, 1000}, [2]int64{3000, 4000})
+	second := batch(2, [2]int64{400, 1900})
+	second.SourcePath = "/recordings/other.wav"
+	for _, job := range []*Job{&first, &second} {
+		job.OrganizationID, job.Attempt = 3, 1
 	}
+	return []Job{first, second}
 }
 
 func TestDispatchAcceleratesCombinedRequestsAndSeparatesDifferentSpeeds(t *testing.T) {
@@ -57,11 +57,12 @@ func TestDispatchAcceleratesCombinedRequestsAndSeparatesDifferentSpeeds(t *testi
 	if claimed, err := worker.RunOne(t.Context()); !claimed || err != nil {
 		t.Fatalf("claimed=%t err=%v", claimed, err)
 	}
-	if len(gateway.requests) != 1 || gateway.requests[0][2].StartMS != 1125 {
+	if len(gateway.requests) != 1 || gateway.requests[0][2].StartMS != 1250 {
 		t.Fatalf("sent timeline: %+v", gateway.requests)
 	}
 	first, second := queue.results[1], queue.results[2]
-	if first.SpeedInputMS != 2000 || first.SpeedOutputMS != 1000 || second.SpeedInputMS != 1500 || second.SpeedOutputMS != 750 || second.RequestAudioMS != 1875 || second.Parts[0].Timestamps[0].Start != 0.02 {
+	if first.SpeedInputMS != 2000 || first.SpeedOutputMS != 1000 || second.SpeedInputMS != 1500 || second.SpeedOutputMS != 750 ||
+		second.RequestAudioMS != 2000 || *second.Words[0].StartMS != 420 || *second.Words[0].ProviderStartMS != 1260 {
 		t.Fatalf("restored results: %+v %+v", first, second)
 	}
 	jobs[1].AudioSpeed = 1.25
@@ -86,25 +87,24 @@ func TestDispatchSendsSeveralMaterialsInOneRequestAndStoresEachBatchApart(t *tes
 	if len(gateway.requests) != 1 {
 		t.Fatalf("expected one provider request, got %d", len(gateway.requests))
 	}
-	// The second material follows the first after the usual padding.
+	// A recording's ranges are back to back; the second recording follows
+	// after the padding between recordings.
 	starts := []int64{}
 	for _, part := range gateway.requests[0] {
 		starts = append(starts, part.StartMS)
 	}
-	if !reflect.DeepEqual(starts, []int64{0, 1250, 2250}) {
+	if !reflect.DeepEqual(starts, []int64{0, 1000, 2250}) {
 		t.Fatalf("unexpected shared timeline: %v", starts)
 	}
 	if len(queue.failures) != 0 || !reflect.DeepEqual(queue.finished, []int64{1, 2}) {
 		t.Fatalf("each batch must be completed on its own: finished=%v failed=%v", queue.finished, queue.failures)
 	}
 	first, second := queue.results[1], queue.results[2]
-	if len(first.Parts) != 2 || first.Parts[0].SegmentID != 101 || first.Parts[1].SegmentID != 102 ||
-		len(second.Parts) != 1 || second.Parts[0].SegmentID != 201 || second.Parts[0].SourceStartMS != 400 {
-		t.Fatalf("results were not returned to their batches: %+v %+v", first.Parts, second.Parts)
-	}
-	// Times are relative to each part again, not to the shared request.
-	if second.Parts[0].Text != "語" || second.Parts[0].Timestamps[0].Start != 0.01 {
-		t.Fatalf("unexpected part result: %+v", second.Parts[0])
+	// Times are on each recording's source again, not on the shared request.
+	if len(first.Words) != 2 || *first.Words[0].StartMS != 10 || *first.Words[1].StartMS != 3010 ||
+		len(second.Words) != 1 || *second.Words[0].StartMS != 410 || second.Words[0].Index != 0 ||
+		len(second.Timeline) != 1 || second.Timeline[0].SentStartMS != 2250 {
+		t.Fatalf("results were not returned to their recordings: %+v %+v", first, second)
 	}
 	if first.RequestCount != 1 || second.RequestCount != 0 || first.InputTokens == nil || second.InputTokens != nil ||
 		first.DispatchID == "" || first.DispatchID != second.DispatchID || first.DispatchSize != 2 || second.DispatchSize != 2 {
@@ -136,15 +136,15 @@ func TestDispatchQuotaWaitDefersEveryBatchToTheSameTimeWithoutRendering(t *testi
 }
 
 type selectiveMedia struct {
-	broken int64
+	broken string
 	calls  [][]Part
 }
 
-func (m *selectiveMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
+func (m *selectiveMedia) RenderTranscriptionBatch(ctx context.Context, parts []Part, speed audio.PlaybackSpeed) (RenderedBatch, error) {
 	m.calls = append(m.calls, parts)
 	for _, part := range parts {
-		if part.SegmentID == m.broken {
-			return nil, nil, errors.New("decode failed")
+		if m.broken != "" && part.SourcePath == m.broken {
+			return RenderedBatch{}, errors.New("decode failed")
 		}
 	}
 	return fakeMedia{}.RenderTranscriptionBatch(ctx, parts, speed)
@@ -152,7 +152,7 @@ func (m *selectiveMedia) RenderTranscriptionBatch(ctx context.Context, parts []P
 
 func TestDispatchSendsTheOtherBatchesAloneWhenOneSourceCannotBeDecoded(t *testing.T) {
 	queue := &fakeQueue{groups: [][]Job{groupOf()}}
-	media := &selectiveMedia{broken: 201}
+	media := &selectiveMedia{broken: "/recordings/other.wav"}
 	gateway := &recordingGateway{}
 	w := Worker{Queue: queue, Media: media, Gateway: gateway}
 	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
@@ -175,7 +175,7 @@ func TestDispatchNeverSendsAudioOfABatchThatIsNoLongerPermitted(t *testing.T) {
 	}
 	for _, request := range append(media.calls, gateway.requests...) {
 		for _, part := range request {
-			if part.SegmentID == 201 {
+			if part.SourcePath == "/recordings/other.wav" {
 				t.Fatalf("withdrawn audio was rendered or sent: %+v", request)
 			}
 		}
@@ -217,18 +217,16 @@ func TestDispatchStoresSilentMaterialsAsSilenceWithoutCallingTheProvider(t *test
 		t.Fatalf("silent audio needs no request: requests=%d finished=%v", len(gateway.requests), queue.finished)
 	}
 	for _, id := range []int64{1, 2} {
-		for _, part := range queue.results[id].Parts {
-			if !part.Silence || part.Text != "" {
-				t.Fatalf("expected silence: %+v", part)
-			}
+		if result := queue.results[id]; !result.Quiet || len(result.Words) != 0 || result.NoSpeech {
+			t.Fatalf("expected a quiet result: %+v", result)
 		}
 	}
 }
 
 type silentMedia struct{}
 
-func (silentMedia) RenderTranscriptionBatch(_ context.Context, parts []Part, speed audio.PlaybackSpeed) ([]byte, []Activity, error) {
-	return []byte("mp3"), make([]Activity, len(parts)), nil
+func (silentMedia) RenderTranscriptionBatch(_ context.Context, parts []Part, speed audio.PlaybackSpeed) (RenderedBatch, error) {
+	return RenderedBatch{Audio: []byte("mp3"), Activity: make([]Activity, len(parts)), Parts: idealParts(parts, speed)}, nil
 }
 
 func TestCombineKeepsEveryBatchInsideTheProviderLimit(t *testing.T) {
@@ -238,8 +236,7 @@ func TestCombineKeepsEveryBatchInsideTheProviderLimit(t *testing.T) {
 		groupDuration(jobs) != 2000+GroupPaddingMS+1500 {
 		t.Fatalf("unexpected combination: %+v %v", parts, owners)
 	}
-	long := []Job{{ID: 1, DurationMS: MaximumMS - 1, Parts: []Part{{SegmentID: 1, EndMS: MaximumMS - 1, SourceEndMS: MaximumMS - 1}}},
-		{ID: 2, DurationMS: 1000, Parts: []Part{{SegmentID: 2, EndMS: 1000, SourceEndMS: 1000}}}}
+	long := []Job{batch(1, [2]int64{0, MaximumMS - 1}), batch(2, [2]int64{0, 1000})}
 	queue := &fakeQueue{groups: [][]Job{long}}
 	gateway := &recordingGateway{}
 	if _, err := (Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}).RunOne(context.Background()); err != nil {
@@ -272,33 +269,109 @@ func TestDispatchReportsAnAllocationWaitWithoutStoppingOtherOrganizations(t *tes
 	}
 }
 
-type untimedGateway struct{}
+// untimedGateway answers the shared request with a word on each recording
+// and one word without time between them, and a request of one batch with
+// one timed word per part.
+type untimedGateway struct{ calls []int }
 
-// It answers with timed words and one word without timing spread over the
-// padding between the two materials.
-func (untimedGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
-	return Transcript{Words: []Word{
-		{StartMS: parts[0].StartMS + 10, EndMS: parts[0].StartMS + 200, Text: "一"},
-		{StartMS: parts[1].EndMS - 100, EndMS: parts[2].StartMS + 100, Text: "どちら", Estimated: true},
-	}, Metrics: Metrics{RequestCount: 1}}, nil
+func (g *untimedGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
+	g.calls = append(g.calls, len(parts))
+	if len(parts) == 3 {
+		return Transcript{Pieces: []Piece{
+			timedPiece("一", parts[0].StartMS+10, parts[0].StartMS+200),
+			{Text: "どちら"},
+			timedPiece("三", parts[2].StartMS+10, parts[2].StartMS+200),
+		}, Metrics: Metrics{RequestCount: 1, GatewayRequestID: "shared"}}, nil
+	}
+	var pieces []Piece
+	for _, part := range parts {
+		pieces = append(pieces, timedPiece("語", part.StartMS+10, part.StartMS+100))
+	}
+	return Transcript{Pieces: pieces, Metrics: Metrics{RequestCount: 1}}, nil
 }
 
-func TestDispatchSendsAgainOnlyTheBatchesWhoseTextCannotBePlacedSafely(t *testing.T) {
+func TestDispatchSendsAloneAtOnceOnlyTheBatchesWhoseTextMayBelongToAnotherRecording(t *testing.T) {
 	queue := &fakeQueue{groups: [][]Job{groupOf()}}
-	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: untimedGateway{}}
+	gateway := &untimedGateway{}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
 	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
 		t.Fatalf("claimed=%t err=%v", claimed, err)
 	}
-	// The word may belong to the last part of batch 1 or to batch 2: both are
-	// sent again; nothing is put in a file it may not belong to.
-	if len(queue.finished) != 0 || len(queue.failures) != 2 {
-		t.Fatalf("finished=%v failures=%+v", queue.finished, queue.failures)
+	// The word may belong to either recording: it is given to neither, and
+	// each batch is sent again alone at once, without a failure.
+	if !reflect.DeepEqual(gateway.calls, []int{3, 2, 1}) || len(queue.failures) != 0 ||
+		!reflect.DeepEqual(queue.finished, []int64{1, 2}) {
+		t.Fatalf("calls=%v finished=%v failures=%+v", gateway.calls, queue.finished, queue.failures)
 	}
-	for id, failure := range queue.failures {
-		if failure.Reason != "ambiguous_transcription" || !failure.Retryable || failure.RetryAt == nil ||
-			failure.Class != audioanalysis.ClassRejected {
-			t.Fatalf("batch %d: %+v", id, failure)
+	first, second := queue.results[1], queue.results[2]
+	// Never shared again, and the shared answer is kept beside the new one.
+	if !first.Exclusive || !second.Exclusive || first.Superseded == nil || first.Superseded.RequestID != "shared" ||
+		len(first.Superseded.Words) != 1 || len(first.Superseded.Unplaced) != 1 || first.Superseded.Unplaced[0].Text != "どちら" {
+		t.Fatalf("results: %+v / %+v", first, second)
+	}
+	// Every provider request is counted once.
+	if first.RequestCount+second.RequestCount != 3 {
+		t.Fatalf("requests counted: %d + %d", first.RequestCount, second.RequestCount)
+	}
+}
+
+// shortGateway answers a shared request only for the first recording, as a
+// provider that stops before the end of a long request, and a request of one
+// batch with one word per part.
+type shortGateway struct{ calls []int }
+
+func (g *shortGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
+	g.calls = append(g.calls, len(parts))
+	pieces := []Piece{timedPiece("語", parts[0].StartMS+10, parts[0].StartMS+100)}
+	if len(parts) != 3 {
+		for _, part := range parts[1:] {
+			pieces = append(pieces, timedPiece("語", part.StartMS+10, part.StartMS+100))
 		}
+	}
+	return Transcript{Pieces: pieces, Metrics: Metrics{RequestCount: 1}}, nil
+}
+
+func TestDispatchSendsAloneARecordingWithSoundTheSharedAnswerLeftWithoutText(t *testing.T) {
+	queue := &fakeQueue{groups: [][]Job{groupOf()}}
+	gateway := &shortGateway{}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The second recording is not taken as silent: sent alone, it is answered.
+	first, second := queue.results[1], queue.results[2]
+	if !reflect.DeepEqual(gateway.calls, []int{3, 1}) || len(queue.failures) != 0 || first.Exclusive || !second.Exclusive ||
+		len(first.Words) != 1 || len(second.Words) != 1 || first.RequestCount+second.RequestCount != 2 {
+		t.Fatalf("calls=%v results=%+v / %+v failures=%+v", gateway.calls, first, second, queue.failures)
+	}
+}
+
+func TestDispatchKeepsTheAnswerWhenTwoBatchesOfOneRecordingShareARequest(t *testing.T) {
+	// Two batches of one long recording: text between them is still that
+	// recording's, but it is not known which batch's; it is not guessed.
+	jobs := groupOf()
+	jobs[1].JobID, jobs[1].SourcePath = jobs[0].JobID, jobs[0].SourcePath
+	queue := &fakeQueue{groups: [][]Job{jobs}}
+	gateway := &untimedGateway{}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gateway.calls, []int{3, 2, 1}) || len(queue.failures) != 0 || len(queue.finished) != 2 {
+		t.Fatalf("calls=%v finished=%v failures=%+v", gateway.calls, queue.finished, queue.failures)
+	}
+}
+
+func TestSchedulerNeverGroupsAnExclusiveBatch(t *testing.T) {
+	jobs := groupOf()
+	jobs[1].Exclusive = true
+	s := Scheduler{MaxBatches: 10}
+	waiting := map[owner]*held{{3, 0}: {jobs: jobs}}
+	if first := s.take(waiting, owner{3, 0}); len(first.Batches) != 1 || first.Batches[0].ID != 1 {
+		t.Fatalf("first: %+v", first)
+	}
+	if second := s.take(waiting, owner{3, 0}); len(second.Batches) != 1 || second.Batches[0].ID != 2 {
+		t.Fatalf("second: %+v", second)
 	}
 }
 
