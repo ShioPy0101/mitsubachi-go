@@ -334,15 +334,18 @@ func TestTheSplitPlansTheTranscriptionRequestsOnTheSourceWhenAsked(t *testing.T)
 	if err := worker.process(t.Context(), job); err != nil {
 		t.Fatal(err)
 	}
-	// 60 one-second ranges at 3 s intervals, 25 to a request: no range is
-	// cut, each request is back to back from 0, and its parts point at the
-	// source where the ranges are.
-	if len(queue.batches) != 3 || queue.batches[0].DurationMS != 25_000 || queue.batches[2].DurationMS != 10_000 {
+	// 60 one-second ranges at 3 s intervals, 20 to a request (with a pause
+	// between them): no range is cut, each request starts at 0, and its parts
+	// point at the source where the ranges are.
+	if len(queue.batches) != 3 || queue.batches[0].DurationMS != 24_750 || queue.batches[2].DurationMS != 24_750 {
 		t.Fatalf("batches %+v", queue.batches)
 	}
 	var next int64
 	for i, part := range queue.batches[1].Parts {
-		if part.StartMS != next || part.EndMS-part.StartMS != 1000 || part.SourceStartMS != int64(25+i)*3000 {
+		if i > 0 {
+			next += audio.PauseMS
+		}
+		if part.StartMS != next || part.EndMS-part.StartMS != 1000 || part.SourceStartMS != int64(20+i)*3000 {
 			t.Fatalf("part %d %+v", i, part)
 		}
 		next = part.EndMS

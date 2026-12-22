@@ -39,7 +39,7 @@ type Job struct {
 // Part is a range of a source on a request's timeline: StartMS..EndMS in
 // the request (before or after the change of speed, as the context says),
 // SourceStartMS..SourceEndMS in the source. Batch is the batch it belongs to
-// within the request. Parts back to back (no padding) are one stream.
+// within the request. Parts back to back (no silence) are one stream.
 type Part struct {
 	StartMS       int64
 	EndMS         int64
@@ -450,14 +450,15 @@ func audible(activity []Activity) bool {
 }
 
 // validateJob checks Go's own plan as Ruby stored it: ranges of one source,
-// in order, back to back on the batch's timeline from 0.
+// in order on the batch's timeline from 0, back to back or audio.PauseMS
+// apart.
 func validateJob(job Job) error {
 	if !job.AudioSpeed.Valid() || job.DurationMS <= 0 || job.DurationMS >= MaximumMS || len(job.Parts) == 0 || job.SourcePath == "" {
 		return errors.New("invalid transcription batch duration")
 	}
 	var end, source int64
 	for _, part := range job.Parts {
-		if part.StartMS != end || part.EndMS <= part.StartMS || part.SourceStartMS < source ||
+		if gap := part.StartMS - end; (gap != 0 && (gap != audio.PauseMS || end == 0 || part.SourceStartMS-source < audio.PauseMS)) || part.EndMS <= part.StartMS || part.SourceStartMS < source ||
 			part.SourceEndMS-part.SourceStartMS != part.EndMS-part.StartMS {
 			return errors.New("invalid transcription batch part")
 		}

@@ -269,11 +269,25 @@ func TestValidateJobRequiresGosOwnPlan(t *testing.T) {
 	if err := validateJob(good); err != nil {
 		t.Fatal(err)
 	}
+	// The pause put where the source pauses.
+	paused := batch(1, [2]int64{0, 1000}, [2]int64{5000, 5500})
+	paused.Parts[1].StartMS += audio.PauseMS
+	paused.Parts[1].EndMS += audio.PauseMS
+	paused.DurationMS += audio.PauseMS
+	if err := validateJob(paused); err != nil {
+		t.Fatal(err)
+	}
 	for name, change := range map[string]func(*Job){
-		"padding inside a recording": func(j *Job) { j.Parts[1].StartMS += 250; j.Parts[1].EndMS += 250; j.DurationMS += 250 },
-		"ranges out of order":        func(j *Job) { j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 500, 1000 },
-		"no source":                  func(j *Job) { j.SourcePath = "" },
-		"wrong length":               func(j *Job) { j.DurationMS++ },
+		"other padding inside a recording": func(j *Job) { j.Parts[1].StartMS += 100; j.Parts[1].EndMS += 100; j.DurationMS += 100 },
+		"a pause where the source has none": func(j *Job) {
+			j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 1100, 1600
+			j.Parts[1].StartMS += audio.PauseMS
+			j.Parts[1].EndMS += audio.PauseMS
+			j.DurationMS += audio.PauseMS
+		},
+		"ranges out of order": func(j *Job) { j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 500, 1000 },
+		"no source":           func(j *Job) { j.SourcePath = "" },
+		"wrong length":        func(j *Job) { j.DurationMS++ },
 	} {
 		job := batch(1, [2]int64{0, 1000}, [2]int64{5000, 5500})
 		change(&job)

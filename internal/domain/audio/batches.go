@@ -10,9 +10,16 @@ type RecognitionPart struct {
 	SourceEndMS   int64 `json:"source_end_ms"`
 }
 
+// PauseMS is the silence put between two ranges of a batch where the source
+// pauses between them for at least as long. Ranges sent back to back would
+// sound as one utterance: the provider then hears words across the join and
+// times the start of a range's first word at the end of the range before.
+// The pause is not the source's audio, so a time in it is in no range.
+const PauseMS = 250
+
 // RecognitionBatch is the audio of one recording sent in one request: its
-// ranges back to back, with nothing between them (the pauses left out are
-// simply not sent).
+// ranges in order, back to back where the source pauses for less than
+// PauseMS between them and PauseMS apart elsewhere.
 type RecognitionBatch struct {
 	DurationMS int64             `json:"duration_ms"`
 	Parts      []RecognitionPart `json:"parts"`
@@ -32,11 +39,19 @@ func PlanRecognitionBatches(ranges [][2]int64, maximumMS int64) []RecognitionBat
 		}
 		current = RecognitionBatch{}
 	}
+	var previous int64
 	for _, r := range ranges {
 		start, end := r[0], r[1]
-		if end-start > maximumMS-current.DurationMS && len(current.Parts) > 0 {
-			flush()
+		var pause int64
+		if len(current.Parts) > 0 && start-previous >= PauseMS {
+			pause = PauseMS
 		}
+		if end-start > maximumMS-current.DurationMS-pause && len(current.Parts) > 0 {
+			flush()
+			pause = 0
+		}
+		current.DurationMS += pause
+		previous = end
 		for start < end {
 			length := min(end-start, maximumMS-current.DurationMS)
 			current.Parts = append(current.Parts, RecognitionPart{StartMS: current.DurationMS, EndMS: current.DurationMS + length,

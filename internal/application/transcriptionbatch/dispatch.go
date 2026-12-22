@@ -244,7 +244,8 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 
 // combine lays the batches end to end on one request's timeline, with
 // GroupPaddingMS of silence between them (each batch is one recording; its
-// own ranges are back to back). owners maps each part back to its batch.
+// own ranges keep their places within it). owners maps each part back to its
+// batch.
 func combine(jobs []Job) ([]Part, []int) {
 	var parts []Part
 	var owners []int
