@@ -151,9 +151,8 @@ type Queue interface {
 
 type Media interface {
 	Probe(ctx context.Context, path string) (audio.Metadata, error)
-	CopyMP3(ctx context.Context, source, destination string, interval audio.Interval) error
 	// EncodeRangesMP3 joins the ranges of source, in order and without gaps,
-	// into one MP3.
+	// into one MP3 of recognition audio (16 kHz mono, compressed).
 	EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) (int64, error)
 }
 
@@ -271,40 +270,29 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		return result, err
 	}
 	chunks := planChunks(recognition, duration, window)
-	// A material file sent whole in one request is read as it is; anything
-	// else is cut (and, for ranges, joined) into a temporary MP3.
-	whole := len(chunks) == 1 && len(chunks[0]) == 1 && chunks[0][0] == audio.Interval{End: duration}
-	staged := !whole || ranged || speed.Value() != 1
+	// Every request is recognition audio: its ranges cut (and joined) from
+	// the source or the material, compressed and encoded into a temporary
+	// MP3. A material file is never sent as it is.
 	var texts []string
-	path := job.SourcePath
-	if staged {
-		staging, err := os.MkdirTemp("", "mitsubachi-inference-")
-		if err != nil {
-			return result, err
-		}
-		defer os.RemoveAll(staging)
-		path = filepath.Join(staging, "chunk.mp3")
+	staging, err := os.MkdirTemp("", "mitsubachi-inference-")
+	if err != nil {
+		return result, err
 	}
+	defer os.RemoveAll(staging)
+	path := filepath.Join(staging, "chunk.mp3")
 	for i, pieces := range chunks {
 		preparing := time.Now()
 		var originalMS int64
 		for _, piece := range pieces {
 			originalMS += (piece.End - piece.Start).Milliseconds()
 		}
-		sentMS := originalMS
-		if staged {
-			if ranged || len(pieces) > 1 || recognition != nil || speed.Value() != 1 {
-				inSource := make([]audio.Interval, len(pieces))
-				for j, piece := range pieces {
-					inSource[j] = audio.Interval{Start: offset + piece.Start, End: offset + piece.End}
-				}
-				sentMS, err = w.Media.EncodeRangesMP3(ctx, job.SourcePath, path, inSource, rangeBitrateKbps, speed)
-			} else {
-				err = w.Media.CopyMP3(ctx, job.SourcePath, path, pieces[0])
-			}
-			if err != nil {
-				return result, err
-			}
+		inSource := make([]audio.Interval, len(pieces))
+		for j, piece := range pieces {
+			inSource[j] = audio.Interval{Start: offset + piece.Start, End: offset + piece.End}
+		}
+		sentMS, err := w.Media.EncodeRangesMP3(ctx, job.SourcePath, path, inSource, rangeBitrateKbps, speed)
+		if err != nil {
+			return result, err
 		}
 		mp3, err := readMP3(path)
 		result.PrepareMS += time.Since(preparing).Milliseconds()
@@ -325,10 +313,8 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		if err != nil {
 			return result, err
 		}
-		if staged {
-			if err := os.Remove(path); err != nil {
-				return result, err
-			}
+		if err := os.Remove(path); err != nil {
+			return result, err
 		}
 		slog.Info("audio analysis inference completed", "analysis_id", job.ID, "operation", job.Operation,
 			"request_id", chunk.RequestID, "model", chunk.Model, "chunk", i+1, "audio_ms", chunk.AudioMS)

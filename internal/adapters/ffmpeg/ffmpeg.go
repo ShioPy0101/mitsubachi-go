@@ -124,7 +124,7 @@ func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, i
 }
 
 // EncodeRangesMP3 uses the same sample-aligned 16 kHz PCM composition as
-// Gemini. Whisper sends only one material at a time, so there is one tempo
+// Gemini, compressed for recognition (appendBatchRun). Whisper sends only one material at a time, so there is one tempo
 // conversion. Return the actual decoded duration for timestamp restoration.
 func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) (int64, error) {
 	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || len(ranges) == 0 || !speed.Valid() || bitrateKbps < 8 || bitrateKbps > 320 {
@@ -187,15 +187,4 @@ func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination str
 
 func secondsArg(duration time.Duration) string {
 	return strconv.FormatFloat(duration.Seconds(), 'f', 6, 64)
-}
-
-// CopyMP3 creates a temporary inference window without re-encoding the Drive asset.
-func (t MediaTools) CopyMP3(ctx context.Context, source, destination string, interval audio.Interval) error {
-	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || interval.Start < 0 || interval.End <= interval.Start {
-		return fmt.Errorf("invalid MP3 chunk")
-	}
-	return exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-loglevel", "error", "-n",
-		"-protocol_whitelist", "file", "-ss", secondsArg(interval.Start), "-i", source,
-		"-t", secondsArg(interval.End-interval.Start), "-map", "0:a:0", "-map_metadata", "-1",
-		"-c:a", "copy", "-f", "mp3", destination).Run()
 }
