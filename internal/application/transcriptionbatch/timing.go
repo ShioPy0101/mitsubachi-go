@@ -103,16 +103,17 @@ func place(pieces []Piece, sent, original []Part, batches int) placement {
 					word.StartMS = &start
 					end, last := start, start
 					if piece.EndMS != nil && *piece.EndMS >= *piece.StartMS {
-						// An end is restored only within the part of the start.
-						// What followed the part in the source was not sent, and
-						// an end past the part is mostly where the provider starts
-						// the next piece: restored, it would span the whole pause.
-						// The word then has no end, and lies within its part.
-						if mapped, endPart, ok := mapPoint(sent, original, *piece.EndMS, true); ok && endPart == part && mapped >= start {
+						// An end is restored only within the stream of the start:
+						// its part and the parts joined to it back to back (their
+						// short pauses left out, the audio sent as one). Past a
+						// pause, an end is mostly where the provider starts the
+						// next piece: restored, it would span the whole pause.
+						// The word then has no end, and lies within its stream.
+						if mapped, endPart, ok := mapPoint(sent, original, *piece.EndMS, true); ok && endPart >= part && joined(sent, original, part, endPart) && mapped >= start {
 							end, last = mapped, mapped
 							word.EndMS = &end
 						} else if *piece.EndMS > sent[part].EndMS {
-							last = original[part].SourceEndMS
+							last = original[streamEnd(sent, original, part)].SourceEndMS
 						}
 					}
 					times[i] = known{start: start, end: end, last: last, batch: batch, ok: true}
@@ -241,6 +242,28 @@ func mapPoint(sent, original []Part, at int64, end bool) (int64, int, bool) {
 		}
 	}
 	return 0, -1, false
+}
+
+// joined reports whether the parts from first to last are one stream: sent
+// back to back from one recording, each pause left out between them shorter
+// than audio.PauseMS (batches planned before the pause was put in may join
+// longer ones).
+func joined(sent, original []Part, first, last int) bool {
+	for i := first; i < last; i++ {
+		if sent[i+1].StartMS != sent[i].EndMS || original[i+1].Batch != original[i].Batch ||
+			original[i+1].SourceStartMS-original[i].SourceEndMS >= audio.PauseMS {
+			return false
+		}
+	}
+	return true
+}
+
+// streamEnd is the last part joined back to back to the given one.
+func streamEnd(sent, original []Part, part int) int {
+	for part+1 < len(sent) && joined(sent, original, part, part+1) {
+		part++
+	}
+	return part
 }
 
 // batchWindows is, for each batch, the stretch of its source it covers.

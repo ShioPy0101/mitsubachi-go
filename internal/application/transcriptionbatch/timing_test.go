@@ -70,6 +70,18 @@ func TestPlaceKeepsAnEndInThePartOfItsStart(t *testing.T) {
 	}
 }
 
+func TestPlaceRestoresAnEndAcrossAShortPauseLeftOut(t *testing.T) {
+	// Two ranges 100 ms apart in the source, sent back to back: one stream.
+	original := []Part{
+		{StartMS: 0, EndMS: 1000, SourceStartMS: 0, SourceEndMS: 1000},
+		{StartMS: 1000, EndMS: 2000, SourceStartMS: 1100, SourceEndMS: 2100},
+	}
+	words := place([]Piece{timedPiece("つづく", 900, 1200)}, original, original, 1).words[0]
+	if *words[0].StartMS != 900 || words[0].EndMS == nil || *words[0].EndMS != 1300 || words[0].BoundEndMS != 1300 {
+		t.Fatalf("word: %+v", words[0])
+	}
+}
+
 func TestPlacePutsATimeInAPauseAtTheSeam(t *testing.T) {
 	// One recording, its two ranges sent with the pause between them.
 	original := []Part{
