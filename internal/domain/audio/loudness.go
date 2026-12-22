@@ -2,6 +2,7 @@ package audio
 
 import (
 	"math"
+	"slices"
 )
 
 // Volume normalization brings a whole recording to one loudness with one
@@ -31,27 +32,40 @@ const (
 	// click or a knock is a few milliseconds, and it should not keep a quiet
 	// recording quiet.
 	PeakShare = 1e-4
+	// FloorCeilingDBFS is where the recording's background may be raised
+	// to: its noise floor (FloorShare of the 100 ms steps are quieter) stays
+	// at or under it, so that speech detection still hears the pauses of a
+	// quiet but noisy recording as pauses.
+	FloorCeilingDBFS = -50.0
+	FloorShare       = 0.1
+	// digitalSilenceDBFS is under any recorded background: steps quieter
+	// than it (digital silence, fades) are not the noise floor.
+	digitalSilenceDBFS = -90.0
 )
 
-// Loudness is a recording's integrated loudness (ITU-R BS.1770-4, gated) and
-// the level PeakShare of its samples lie above. Measured is false when the
-// recording is too short or too quiet to have a loudness.
+// Loudness is a recording's integrated loudness (ITU-R BS.1770-4, gated),
+// the level PeakShare of its samples lie above and its noise floor (the RMS
+// level FloorShare of its 100 ms steps lie under; -inf when every step is
+// digital silence). Measured is false when the recording is too short or too
+// quiet to have a loudness.
 type Loudness struct {
 	Measured       bool
 	IntegratedLUFS float64
 	PeakDBFS       float64
+	FloorDBFS      float64
 }
 
 // NormalizationGain is the gain, in dB rounded to 0.1, that brings the
 // recording to TargetLUFS within the bounds. A boost stops where the loudest
-// samples reach the ceiling; a cut is never limited by the peaks.
+// samples reach their ceiling or the noise floor reaches its own; a cut is
+// never limited.
 func NormalizationGain(l Loudness) float64 {
 	if !l.Measured || math.IsNaN(l.IntegratedLUFS) || math.IsInf(l.IntegratedLUFS, 0) {
 		return 0
 	}
 	gain := min(max(TargetLUFS-l.IntegratedLUFS, -MaximumCutDB), MaximumBoostDB)
 	if gain > 0 {
-		gain = min(gain, max(PeakCeilingDBFS-l.PeakDBFS, 0))
+		gain = min(gain, max(PeakCeilingDBFS-l.PeakDBFS, 0), max(FloorCeilingDBFS-l.FloorDBFS, 0))
 	}
 	return math.Round(gain*10) / 10
 }
@@ -103,11 +117,13 @@ const (
 // memory grows with the length only by a few bytes per 100 ms.
 type LoudnessMeter struct {
 	shelf, high biquad
-	sum         float64
+	sum, raw    float64
 	count       int
 	steps       []float64
-	amplitudes  []uint64
-	samples     uint64
+	// rawSteps is each step's mean square before the K weighting.
+	rawSteps   []float64
+	amplitudes []uint64
+	samples    uint64
 }
 
 func NewLoudnessMeter() *LoudnessMeter {
@@ -124,11 +140,14 @@ func (m *LoudnessMeter) Write(samples []int16) {
 		}
 		m.amplitudes[amplitude]++
 		m.samples++
-		y := m.high.step(m.shelf.step(float64(sample) / fullScaleSample))
+		x := float64(sample) / fullScaleSample
+		y := m.high.step(m.shelf.step(x))
 		m.sum += y * y
+		m.raw += x * x
 		if m.count++; m.count == loudnessStep {
 			m.steps = append(m.steps, m.sum/loudnessStep)
-			m.sum, m.count = 0, 0
+			m.rawSteps = append(m.rawSteps, m.raw/loudnessStep)
+			m.sum, m.raw, m.count = 0, 0, 0
 		}
 	}
 }
@@ -182,5 +201,20 @@ func (m *LoudnessMeter) Loudness() Loudness {
 		return Loudness{}
 	}
 	return Loudness{Measured: true, IntegratedLUFS: blockLoudness(sum / float64(n)),
-		PeakDBFS: 20 * math.Log10(float64(peak)/fullScaleSample)}
+		PeakDBFS: 20 * math.Log10(float64(peak)/fullScaleSample), FloorDBFS: m.floor()}
+}
+
+// floor is the RMS level FloorShare of the recorded steps lie under.
+func (m *LoudnessMeter) floor() float64 {
+	levels := make([]float64, 0, len(m.rawSteps))
+	for _, power := range m.rawSteps {
+		if level := 10 * math.Log10(power); power > 0 && level > digitalSilenceDBFS {
+			levels = append(levels, level)
+		}
+	}
+	if len(levels) == 0 {
+		return math.Inf(-1)
+	}
+	slices.Sort(levels)
+	return levels[int(FloorShare*float64(len(levels)-1))]
 }

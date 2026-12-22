@@ -52,10 +52,43 @@ func TestLoudnessOfSilenceOrTooShortAudioIsNotMeasured(t *testing.T) {
 	}
 }
 
+// hiss writes seconds of a quiet background at amplitude (of full scale).
+func hiss(m *LoudnessMeter, amplitude, seconds float64) {
+	samples := make([]int16, int(seconds*LoudnessSampleRate))
+	state := uint32(1)
+	for i := range samples {
+		state = state*1664525 + 1013904223
+		samples[i] = int16(math.Round(amplitude * 32767 * (float64(state>>8)/float64(1<<24)*2 - 1)))
+	}
+	m.Write(samples)
+}
+
+func TestTheFloorIsTheBackgroundBetweenSounds(t *testing.T) {
+	m := NewLoudnessMeter()
+	for range 10 {
+		sine(m, 997, 0.1, 1)
+		hiss(m, 0.001, 1) // uniform at -60 dBFS: -64.8 dBFS RMS
+		m.Write(make([]int16, LoudnessSampleRate/2))
+	}
+	got := m.Loudness()
+	if math.Abs(got.FloorDBFS+64.8) > 0.5 {
+		t.Fatalf("floor %+v", got)
+	}
+	m = NewLoudnessMeter()
+	m.Write(make([]int16, 5*LoudnessSampleRate))
+	sine(m, 997, 0.1, 5)
+	if got := m.Loudness(); !math.IsInf(got.FloorDBFS, -1) && math.Abs(got.FloorDBFS+23) > 0.5 {
+		t.Fatalf("digital silence counted as the floor: %+v", got)
+	}
+}
+
 func TestPeakIgnoresAFewClicks(t *testing.T) {
 	m := NewLoudnessMeter()
-	sine(m, 997, 0.01, 60)
-	// Two clicks of 2 ms at full scale in a minute: 64 of 976000 samples.
+	for range 30 {
+		sine(m, 997, 0.01, 1)
+		hiss(m, 0.0001, 1)
+	}
+	// Two clicks of 2 ms at full scale in a minute: 64 of 960064 samples.
 	clicks := make([]int16, 32)
 	for i := range clicks {
 		clicks[i] = 32767
@@ -78,12 +111,15 @@ func TestNormalizationGain(t *testing.T) {
 		in   Loudness
 		want float64
 	}{
-		{"quiet speech is raised to the target", Loudness{true, -32.04, -12}, 11.0},
-		{"the boost stops at the ceiling", Loudness{true, -35, -6}, 5},
-		{"a boost is bounded", Loudness{true, -60, -50}, 20},
-		{"loud speech is lowered, whatever its peaks", Loudness{true, -11.8, 2.4}, -8.2},
-		{"a cut is bounded", Loudness{true, 0, 0}, -20},
-		{"peaks over the ceiling never lower a quiet recording", Loudness{true, -34.9, 0}, 0},
+		{"quiet speech is raised to the target", Loudness{true, -32.04, -12, -75}, 11.0},
+		{"the boost stops at the ceiling", Loudness{true, -35, -6, -75}, 5},
+		{"a boost is bounded", Loudness{true, -60, -50, -90}, 20},
+		{"the boost stops where the background reaches its ceiling", Loudness{true, -38, -14, -58}, 8},
+		{"a noisy background is not raised at all", Loudness{true, -37.8, -14, -48.7}, 0},
+		{"loud speech is lowered, whatever its peaks or background", Loudness{true, -11.8, 2.4, -40}, -8.2},
+		{"a cut is bounded", Loudness{true, 0, 0, 0}, -20},
+		{"peaks over the ceiling never lower a quiet recording", Loudness{true, -34.9, 0, -75}, 0},
+		{"a recording of digital silence between its sounds has no floor to bound it", Loudness{true, -30, -10, math.Inf(-1)}, 9},
 		{"no loudness, no gain", Loudness{}, 0},
 	} {
 		if got := NormalizationGain(c.in); got != c.want {

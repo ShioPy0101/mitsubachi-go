@@ -38,7 +38,7 @@ func (r countedLoudness) MeasureLoudness(context.Context, string) (audio.Loudnes
 func normalizingWorker(t *testing.T, queue *recordingQueue, detected, encoded *[]float64, calls *int) Worker {
 	worker := newWorker(t, queue, 60)
 	worker.Splitter = audiosplit.Splitter{Media: gainMedia{speechMedia{count: 60}, detected, encoded},
-		Loudness: countedLoudness{audio.Loudness{Measured: true, IntegratedLUFS: -32.04, PeakDBFS: -15}, calls}}
+		Loudness: countedLoudness{audio.Loudness{Measured: true, IntegratedLUFS: -32.04, PeakDBFS: -15, FloorDBFS: -70.04}, calls}}
 	return worker
 }
 
@@ -65,7 +65,7 @@ func TestTheWholeRecordingIsMeasuredOnceAndEveryStageUsesItsGain(t *testing.T) {
 		t.Fatalf("gains sent %v", queue.gains)
 	}
 	volume := queue.metrics.Volume
-	if volume == nil || volume.GainDB != 12 || !volume.Measured || *volume.IntegratedLUFS != -32 || *volume.PeakDBFS != -15 {
+	if volume == nil || volume.GainDB != 12 || !volume.Measured || *volume.IntegratedLUFS != -32 || *volume.PeakDBFS != -15 || *volume.FloorDBFS != -70 {
 		t.Fatalf("volume metrics %+v", volume)
 	}
 }

@@ -95,6 +95,9 @@ type VolumeMetrics struct {
 	Measured       bool     `json:"measured"`
 	IntegratedLUFS *float64 `json:"integrated_lufs,omitempty"`
 	PeakDBFS       *float64 `json:"peak_dbfs,omitempty"`
+	// FloorDBFS is the background's level (nil when the recording has none
+	// but digital silence).
+	FloorDBFS *float64 `json:"floor_dbfs,omitempty"`
 }
 
 // CompressionMetrics is what each stage after the speech detection took off
@@ -247,6 +250,10 @@ func (w Worker) process(ctx context.Context, job Job) error {
 			if loudness.Measured {
 				lufs, peak := round1(loudness.IntegratedLUFS), round1(loudness.PeakDBFS)
 				metrics.Volume.IntegratedLUFS, metrics.Volume.PeakDBFS = &lufs, &peak
+				if !math.IsInf(loudness.FloorDBFS, 0) {
+					floor := round1(loudness.FloorDBFS)
+					metrics.Volume.FloorDBFS = &floor
+				}
 			}
 		}
 	}
