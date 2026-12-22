@@ -13,7 +13,9 @@ import (
 // boundaries are bounded in length by Plan, and the recognition intervals are
 // cut from the voiced spans by audio.RecognitionIntervals, whatever the method.
 type Detector interface {
-	Detect(ctx context.Context, source string, metadata audio.Metadata) (audio.Speech, error)
+	// gainDB is the recording's normalization gain: detection hears the
+	// normalized audio.
+	Detect(ctx context.Context, source string, metadata audio.Metadata, gainDB float64) (audio.Speech, error)
 }
 
 // SilenceDetector runs FFmpeg's silence detection once. Its materials are
@@ -30,13 +32,13 @@ type SilenceDetector struct {
 // shorter than the speech kept around it would be kept whole anyway.
 const shortestPause = 100 * time.Millisecond
 
-func (d SilenceDetector) Detect(ctx context.Context, source string, metadata audio.Metadata) (audio.Speech, error) {
+func (d SilenceDetector) Detect(ctx context.Context, source string, metadata audio.Metadata, gainDB float64) (audio.Speech, error) {
 	settings := d.Settings
 	minimum := settings.MinimumSilence
 	if recognition := settings.Recognition; recognition.Enabled {
 		minimum = min(minimum, max(recognition.Before+recognition.After, shortestPause))
 	}
-	silence, err := d.Media.DetectSilence(ctx, source, metadata.Duration, settings.NoiseDB, minimum)
+	silence, err := d.Media.DetectSilence(ctx, source, metadata.Duration, settings.NoiseDB, minimum, gainDB)
 	if err != nil {
 		return audio.Speech{}, err
 	}
@@ -49,13 +51,14 @@ func (d SilenceDetector) Detect(ctx context.Context, source string, metadata aud
 }
 
 // BrowserDetector takes the browser's speech detection of the source, checked
-// against the probed audio and the job's bounds.
+// against the probed audio and the job's bounds. The browser detected speech
+// in the audio normalized with the gain it measured, which is the job's gain.
 type BrowserDetector struct {
 	Result   audio.BrowserVAD
 	Settings Settings
 }
 
-func (d BrowserDetector) Detect(_ context.Context, _ string, metadata audio.Metadata) (audio.Speech, error) {
+func (d BrowserDetector) Detect(_ context.Context, _ string, metadata audio.Metadata, _ float64) (audio.Speech, error) {
 	return d.Result.Speech(metadata.Duration, d.Settings.MaximumDuration, d.Settings.MaximumSegments)
 }
 

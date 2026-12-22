@@ -73,7 +73,7 @@ func main() {
 	// defaults only serve jobs from a Ruby that sends none.
 	worker := audiojobs.Worker{
 		Queue:    registry,
-		Splitter: audiosplit.Splitter{Media: media, Features: media},
+		Splitter: audiosplit.Splitter{Media: media, Features: media, Loudness: media},
 		Settings: audiosplit.Settings{
 			NoiseDB: -35, MinimumSilence: 500 * time.Millisecond, Padding: 150 * time.Millisecond,
 			MinimumSpeech: 250 * time.Millisecond, BitrateKbps: 96, MaximumDuration: 2 * time.Hour, MaximumSegments: 100,

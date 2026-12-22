@@ -285,15 +285,26 @@ func TestValidateJobRequiresGosOwnPlan(t *testing.T) {
 			j.Parts[1].EndMS += audio.PauseMS
 			j.DurationMS += audio.PauseMS
 		},
-		"ranges out of order": func(j *Job) { j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 500, 1000 },
-		"no source":           func(j *Job) { j.SourcePath = "" },
-		"wrong length":        func(j *Job) { j.DurationMS++ },
+		"ranges out of order":  func(j *Job) { j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 500, 1000 },
+		"no source":            func(j *Job) { j.SourcePath = "" },
+		"wrong length":         func(j *Job) { j.DurationMS++ },
+		"a gain out of bounds": func(j *Job) { j.VolumeGainDB = 25 },
 	} {
 		job := batch(1, [2]int64{0, 1000}, [2]int64{5000, 5500})
 		change(&job)
 		if validateJob(job) == nil {
 			t.Fatalf("%s was accepted", name)
 		}
+	}
+}
+
+// Recordings sent in one request are each read with their own gain.
+func TestCombinedRecordingsKeepTheirOwnGain(t *testing.T) {
+	first, second := batch(1, [2]int64{0, 1000}), batch(2, [2]int64{0, 2000})
+	first.VolumeGainDB, second.VolumeGainDB = 7.5, -3
+	parts, _ := combine([]Job{first, second})
+	if len(parts) != 2 || parts[0].GainDB != 7.5 || parts[1].GainDB != -3 {
+		t.Fatalf("parts %+v", parts)
 	}
 }
 

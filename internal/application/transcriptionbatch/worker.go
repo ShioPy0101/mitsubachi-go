@@ -34,6 +34,9 @@ type Job struct {
 	// Exclusive keeps the batch out of shared requests: once text could not
 	// be told apart from another recording's, it is only ever sent alone.
 	Exclusive bool `json:"exclusive"`
+	// VolumeGainDB is the recording's normalization gain, applied to its
+	// source as it is read (0 when its volume is not normalized).
+	VolumeGainDB float64 `json:"volume_gain_db"`
 }
 
 // Part is a range of a source on a request's timeline: StartMS..EndMS in
@@ -47,6 +50,8 @@ type Part struct {
 	SourceEndMS   int64
 	SourcePath    string
 	Batch         int
+	// GainDB is the normalization gain of the part's recording.
+	GainDB float64
 }
 
 type Activity struct {
@@ -453,7 +458,8 @@ func audible(activity []Activity) bool {
 // in order on the batch's timeline from 0, back to back or audio.PauseMS
 // apart.
 func validateJob(job Job) error {
-	if !job.AudioSpeed.Valid() || job.DurationMS <= 0 || job.DurationMS >= MaximumMS || len(job.Parts) == 0 || job.SourcePath == "" {
+	if !job.AudioSpeed.Valid() || job.DurationMS <= 0 || job.DurationMS >= MaximumMS || len(job.Parts) == 0 || job.SourcePath == "" ||
+		!audio.ValidGain(job.VolumeGainDB) {
 		return errors.New("invalid transcription batch duration")
 	}
 	var end, source int64
