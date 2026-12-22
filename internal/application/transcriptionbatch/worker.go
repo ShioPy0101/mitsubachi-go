@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
@@ -251,6 +252,43 @@ func (r *reports) add(job Job, result Result, failure Failure, runErr error) {
 		"retry_scheduled", failure.RetryAt != nil)
 }
 
+// addUsage adds the usage of an earlier provider request to the outcome
+// reported last for a batch, so that a request is never left uncounted.
+func (r *reports) addUsage(id int64, usage Metrics) {
+	for i := len(r.list) - 1; i >= 0; i-- {
+		if r.list[i].ID != id {
+			continue
+		}
+		switch payload := r.list[i].Payload.(type) {
+		case Result:
+			payload.Metrics.addUsage(usage)
+			r.list[i].Payload = payload
+		case Failure:
+			payload.Metrics.addUsage(usage)
+			r.list[i].Payload = payload
+		}
+		return
+	}
+}
+
+func (m *Metrics) addUsage(usage Metrics) {
+	m.RequestCount += usage.RequestCount
+	m.EstimatedInputTokens = sumTokens(m.EstimatedInputTokens, usage.EstimatedInputTokens)
+	m.InputTokens = sumTokens(m.InputTokens, usage.InputTokens)
+	m.OutputTokens = sumTokens(m.OutputTokens, usage.OutputTokens)
+}
+
+func sumTokens(a, b *int) *int {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	total := *a + *b
+	return &total
+}
+
 // save stores every outcome of a dispatch in one call. A transport timeout
 // does not tell whether Ruby committed; saving the same outcomes again does
 // not rerun inference, and a lease already finished is simply skipped.
@@ -364,17 +402,11 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 		}
 	}
 	transcript.RenderMS = renderMS
-	parts, ambiguous, err := distribute(job.Parts, rendered.Activity, transcript.Words, job.DurationMS)
+	// Every part of a batch comes from the job's one recording, so no word
+	// can be ambiguous between recordings here.
+	parts, _, err := distribute(job.Parts, oneRecording(job), rendered.Activity, transcript.Words, job.DurationMS)
 	if err != nil {
 		return Result{}, Failure{Reason: "distribute_failed", Class: audioanalysis.ClassInternal, Metrics: transcript.Metrics}, err
-	}
-	for _, unsure := range ambiguous {
-		if unsure {
-			// Text whose timing the provider did not give may belong to either
-			// of two files: rather than risk putting it in the wrong one, the
-			// batch is transcribed again.
-			return Result{}, ambiguousFailure(job.Attempt, transcript.Metrics), errAmbiguous
-		}
 	}
 	return Result{Parts: parts, Metrics: transcript.Metrics}, Failure{}, nil
 }
@@ -397,13 +429,14 @@ func validateJob(job Job) error {
 	return nil
 }
 
-var errAmbiguous = errors.New("text without timing may belong to more than one file")
-
-// ambiguousFailure is Mitsubachi declining to place text it cannot place
-// safely. The provider answered; the batch is tried again.
-func ambiguousFailure(attempt int, metrics Metrics) Failure {
-	return Failure{Reason: "ambiguous_transcription", Class: audioanalysis.ClassRejected, Retryable: true,
-		RetryAt: backoff(attempt), Metrics: metrics}
+// oneRecording gives every part of a single batch the same recording: Ruby
+// plans each batch from one job, and a job transcribes one source.
+func oneRecording(job Job) []int64 {
+	recordings := make([]int64, len(job.Parts))
+	for i := range recordings {
+		recordings[i] = job.JobID
+	}
+	return recordings
 }
 
 // gatewayFailure applies the shared classes (audioanalysis.QuotaWait,
@@ -474,13 +507,6 @@ func schedule(fail Failure, attempt int) Failure {
 	return fail
 }
 
-// distribute gives each word to the file (part) it was spoken in. A file may
-// be sent as several parts, its ranges for recognition. The Gateway has
-// already corrected the provider's timing; this only places words. A timed
-// word belongs to the part it overlaps most (a zero-length one to the part it
-// falls in). An estimated word is placed only when its gap lies within parts
-// of one file: otherwise the parts it may belong to are reported as
-// ambiguous, and nothing of the provider's text is dropped silently.
 // neighbours are the parts on either side of a time in the padding.
 func neighbours(parts []Part, at int64) []int {
 	var found []int
@@ -498,10 +524,58 @@ func neighbours(parts []Part, at int64) []int {
 	return found
 }
 
-// oneSegment reports whether the given parts are all ranges of one file.
-func oneSegment(parts []Part, indices []int) bool {
+// spreadEstimated lays a run of words without timing, which the Gateway
+// gives the same gap between their timed neighbours, over that gap in text
+// order, each by the length of its text. They stay estimated: this only
+// keeps a long run (a response whose timing was lost) from all going to the
+// one material that overlaps the gap most.
+func spreadEstimated(words []Word) []Word {
+	spread := append([]Word(nil), words...)
+	for i := 0; i < len(spread); {
+		if !spread[i].Estimated {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(spread) && spread[j].Estimated &&
+			spread[j].StartMS == spread[i].StartMS && spread[j].EndMS == spread[i].EndMS {
+			j++
+		}
+		var total int64
+		for _, word := range spread[i:j] {
+			total += int64(utf8.RuneCountInString(word.Text))
+		}
+		start, length := spread[i].StartMS, spread[i].EndMS-spread[i].StartMS
+		if total > 0 && length > 0 && j-i > 1 {
+			var seen int64
+			for k := i; k < j; k++ {
+				from := start + length*seen/total
+				seen += int64(utf8.RuneCountInString(spread[k].Text))
+				spread[k].StartMS, spread[k].EndMS = from, start+length*seen/total
+			}
+		}
+		i = j
+	}
+	return spread
+}
+
+// nearest is the part of candidates closest to a word that overlaps none of
+// them (ties go to the earlier part).
+func nearest(parts []Part, candidates []int, word Word) int {
+	best, distance := candidates[0], int64(-1)
+	for _, i := range candidates {
+		d := max(parts[i].StartMS-word.EndMS, word.StartMS-parts[i].EndMS, 0)
+		if distance < 0 || d < distance {
+			best, distance = i, d
+		}
+	}
+	return best
+}
+
+// sameRecording reports whether the given parts all come from one recording.
+func sameRecording(recordings []int64, indices []int) bool {
 	for _, i := range indices {
-		if parts[i].SegmentID != parts[indices[0]].SegmentID {
+		if recordings[i] != recordings[indices[0]] {
 			return false
 		}
 	}
@@ -536,14 +610,28 @@ func groupedSourceRanges(parts []Part, segmentID int64, ranges [][2]int64) [][2]
 	return audio.MergeSourceRanges(grouped)
 }
 
-func distribute(parts []Part, activity []Activity, words []Word, duration int64) ([]PartResult, []bool, error) {
-	if len(parts) != len(activity) {
+// distribute gives each word to the material (file) it was spoken in. A
+// material may be sent as several parts, its ranges for recognition, and
+// recordings[i] names the recording part i comes from. The Gateway has
+// already corrected the provider's timing; this only places words.
+//
+// Material boundaries are where a recording is stored, not where its speech
+// stops, so a word that touches several materials of one recording is not a
+// reason to ask the provider again: a timed word goes to the part it overlaps
+// most (a zero-length one to the part it falls in), and a word without timing
+// to the part its gap overlaps most, keeping its estimated mark so that its
+// time and material are never taken as known. Only a word that may belong to
+// more than one recording is not placed: the parts it touches are reported
+// as ambiguous, and nothing of the provider's text is dropped silently.
+func distribute(parts []Part, recordings []int64, activity []Activity, words []Word, duration int64) ([]PartResult, []bool, error) {
+	if len(parts) != len(activity) || len(parts) != len(recordings) {
 		return nil, nil, errors.New("missing audio activity")
 	}
+	words = spreadEstimated(words)
 	perPart := make([][]Word, len(parts))
 	ambiguous := make([]bool, len(parts))
 	var previous int64
-	blank, unowned, quiet := 0, 0, 0
+	blank, padded, quiet := 0, 0, 0
 	for _, word := range words {
 		if strings.TrimSpace(word.Text) == "" {
 			blank++
@@ -568,36 +656,24 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 				owner, overlap = i, end-start
 			}
 		}
-		// Independent materials are separated in the rendered audio. A word
-		// whose timing overlaps two different materials is not safely placed
-		// by choosing whichever part happens to have the largest overlap.
-		if len(touched) > 1 && !oneSegment(parts, touched) {
+		if len(touched) == 0 {
+			// Only the padding between parts, where nothing was spoken: the
+			// text is kept with a neighbour, but its time is not known.
+			touched = neighbours(parts, word.StartMS)
+			word.Estimated = true
+			padded++
+		}
+		// Different recordings are separated in the rendered audio. A word
+		// that may belong to either is not placed by whichever part happens
+		// to overlap it most: a wrong recording would be a wrong transcript.
+		if len(touched) > 1 && !sameRecording(recordings, touched) {
 			for _, i := range touched {
 				ambiguous[i] = true
 			}
 			continue
 		}
-		if word.Estimated && len(touched) != 1 {
-			if len(touched) == 0 {
-				// Only padding between parts: either neighbour may own it.
-				touched = neighbours(parts, word.StartMS)
-			}
-			if !oneSegment(parts, touched) {
-				for _, i := range touched {
-					ambiguous[i] = true
-				}
-				continue
-			}
-			// Every part it may belong to is a range of the same file, so the
-			// file's text is the same whichever takes it.
-			if owner < 0 {
-				owner = touched[0]
-			}
-		}
 		if owner < 0 {
-			// Timed text in the padding between parts belongs to no file.
-			unowned++
-			continue
+			owner = nearest(parts, touched, word)
 		}
 		if !activity[owner].Audible {
 			// The local energy check only skips sending all-quiet audio; it
@@ -618,8 +694,8 @@ func distribute(parts []Part, activity []Activity, words []Word, duration int64)
 		word.EndMS = max(min(word.EndMS, parts[owner].EndMS)-parts[owner].StartMS, word.StartMS)
 		perPart[owner] = append(perPart[owner], word)
 	}
-	if blank > 0 || unowned > 0 || quiet > 0 {
-		slog.Info("transcription words normalized", "blank_words", blank, "padding_words", unowned, "words_in_quiet_parts", quiet)
+	if blank > 0 || padded > 0 || quiet > 0 {
+		slog.Info("transcription words normalized", "blank_words", blank, "padding_words", padded, "words_in_quiet_parts", quiet)
 	}
 	results := make([]PartResult, len(parts))
 	for i, part := range parts {

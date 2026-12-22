@@ -186,7 +186,11 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 			return fail
 		}, err)
 	}
-	results, ambiguous, err := distribute(parts, rendered.Activity, transcript.Words, duration)
+	recordings := make([]int64, len(parts))
+	for i, owner := range owners {
+		recordings[i] = jobs[owner].JobID
+	}
+	results, ambiguous, err := distribute(parts, recordings, rendered.Activity, transcript.Words, duration)
 	if err != nil {
 		return failAll(func(job Job) Failure {
 			metrics := measured(job)
@@ -200,27 +204,46 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 		byJob[owners[i]] = append(byJob[owners[i]], result)
 		unsure[owners[i]] = unsure[owners[i]] || ambiguous[i]
 	}
+	// One provider request: its usage is counted once, on a batch that keeps
+	// this answer, or on the first one if every batch is sent again.
+	carrier := 0
+	for i := range jobs {
+		if !unsure[i] {
+			carrier = i
+			break
+		}
+	}
+	shared := Metrics{EstimatedInputTokens: transcript.EstimatedInputTokens, InputTokens: transcript.InputTokens,
+		OutputTokens: transcript.OutputTokens, RequestCount: transcript.RequestCount}
 	outcome := "completed"
 	for i, job := range jobs {
+		if unsure[i] {
+			continue
+		}
 		metrics := measured(job)
 		metrics.GatewayRequestID, metrics.Model = transcript.GatewayRequestID, transcript.Model
 		if len(jobs) > 1 {
 			metrics.DispatchID, metrics.DispatchSize = dispatch.ID, len(jobs)
 		}
-		if i == 0 {
-			// One provider request: count it, and its token usage, once.
-			metrics.EstimatedInputTokens = transcript.EstimatedInputTokens
-			metrics.InputTokens, metrics.OutputTokens = transcript.InputTokens, transcript.OutputTokens
-			metrics.RequestCount = transcript.RequestCount
-		}
-		if unsure[i] {
-			// Only the batches whose text cannot be placed safely are sent
-			// again; the others keep what the provider answered.
-			r.add(job, Result{}, ambiguousFailure(job.Attempt, metrics), errAmbiguous)
-			outcome = "partial:ambiguous_transcription"
-			continue
+		if i == carrier {
+			metrics.EstimatedInputTokens, metrics.InputTokens, metrics.OutputTokens = shared.EstimatedInputTokens, shared.InputTokens, shared.OutputTokens
+			metrics.RequestCount = shared.RequestCount
 		}
 		r.add(job, Result{Parts: byJob[i], Metrics: metrics}, Failure{}, nil)
+	}
+	for i, job := range jobs {
+		if !unsure[i] {
+			continue
+		}
+		// Text that may belong to either of two recordings is placed by no
+		// guess. Each batch is one recording, so sent alone it cannot be
+		// ambiguous: it goes again at once, without waiting or using an
+		// attempt, and the others keep what the provider answered.
+		outcome = "partial:sent_alone"
+		w.runAlone(ctx, job, r)
+		if i == carrier {
+			r.addUsage(job.ID, shared)
+		}
 	}
 	return outcome
 }

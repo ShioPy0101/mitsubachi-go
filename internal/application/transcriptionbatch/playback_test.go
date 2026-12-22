@@ -31,7 +31,7 @@ func TestFasterGeminiRestoresTimesAcrossCombinedParts(t *testing.T) {
 	if gateway.parts[1].StartMS != 1583 || gateway.parts[1].EndMS != 2916 || gateway.activity[0].FirstMS != 200 {
 		t.Fatalf("sent timeline: %+v %+v", gateway.parts, gateway.activity)
 	}
-	results, _, err := distribute(parts, activity, transcript.Words, 4250)
+	results, _, err := distribute(parts, oneSource(parts), activity, transcript.Words, 4250)
 	if err != nil || results[0].Text != "" || results[1].SourceStartMS != 4000 || len(results[1].Timestamps) != 1 ||
 		results[1].Timestamps[0].Start != 0.176 || results[1].Timestamps[0].End != 0.326 {
 		t.Fatalf("original timeline: %+v %v", results, err)
@@ -57,7 +57,7 @@ func TestLongSourceWordTimesRestoreThroughEveryPiece(t *testing.T) {
 		words[i].StartMS = (RenderedBatch{Parts: sent}).RestoreTime(parts, words[i].StartMS)
 		words[i].EndMS = (RenderedBatch{Parts: sent}).RestoreTime(parts, words[i].EndMS)
 	}
-	results, _, err := distribute(parts, []Activity{{Audible: true}, {Audible: true}, {Audible: true}}, words, 3250)
+	results, _, err := distribute(parts, oneSource(parts), []Activity{{Audible: true}, {Audible: true}, {Audible: true}}, words, 3250)
 	if err != nil {
 		t.Fatal(err)
 	}

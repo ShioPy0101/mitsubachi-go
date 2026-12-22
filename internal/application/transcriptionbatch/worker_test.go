@@ -12,7 +12,10 @@ import (
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
-func TestDistributeUsesOffsetsAndNeverAssignsPaddingButKeepsWordsInQuietParts(t *testing.T) {
+// oneSource names the same recording for every part, as in a single batch.
+func oneSource(parts []Part) []int64 { return make([]int64, len(parts)) }
+
+func TestDistributeUsesOffsetsAndKeepsPaddingWordsAsEstimatedAndWordsInQuietParts(t *testing.T) {
 	parts := []Part{
 		{SegmentID: 7, StartMS: 0, EndMS: 1000, SourceStartMS: 500, SourceEndMS: 1500},
 		{SegmentID: 3, StartMS: 1250, EndMS: 2000, SourceEndMS: 750},
@@ -25,29 +28,40 @@ func TestDistributeUsesOffsetsAndNeverAssignsPaddingButKeepsWordsInQuietParts(t 
 		{StartMS: 1210, EndMS: 1420, Text: "品川"},
 		{StartMS: 2300, EndMS: 2400, Text: "幻聴"},
 	}
-	got, ambiguous, err := distribute(parts, activity, words, 2700)
+	got, ambiguous, err := distribute(parts, oneSource(parts), activity, words, 2700)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The local energy check found part 3 quiet, but the provider heard words
-	// there: what the provider answered is kept.
+	// there: what the provider answered is kept. Text timed in the padding
+	// (nothing was spoken there) stays with the nearer part, its time unknown.
 	if got[0].SegmentID != 7 || got[0].Text != "東京" || got[0].SourceStartMS != 500 ||
 		!reflect.DeepEqual(got[0].Timestamps, []audioanalysis.SpeechSegment{{Start: .75, End: 1, Text: "東京", SourceRanges: [][2]int64{{1250, 1500}}}}) ||
-		got[1].Text != "品川" || got[1].Timestamps[0].Start != 0 ||
+		got[1].Text != "雑音品川" || !got[1].Timestamps[0].Estimated || got[1].Timestamps[0].Start != 0 ||
+		got[1].Timestamps[1].Estimated ||
 		got[2].Silence || got[2].Text != "幻聴" || !reflect.DeepEqual(ambiguous, []bool{false, false, false}) {
 		t.Fatalf("unexpected mapping: %+v %v", got, ambiguous)
 	}
 }
 
-func TestDistributeDoesNotGuessWhichMaterialOwnsABoundaryWord(t *testing.T) {
+func TestDistributePlacesABoundaryWordWithinARecordingButNotBetweenRecordings(t *testing.T) {
 	parts := []Part{
 		{SegmentID: 1, EndMS: 1000, SourceEndMS: 1000},
 		{SegmentID: 2, StartMS: 1250, EndMS: 2250, SourceEndMS: 1000},
 	}
-	got, ambiguous, err := distribute(parts, []Activity{{Audible: true}, {Audible: true}},
-		[]Word{{StartMS: 900, EndMS: 1500, Text: "不明"}}, 2250)
+	words := []Word{{StartMS: 900, EndMS: 1500, Text: "境界"}}
+	activity := []Activity{{Audible: true}, {Audible: true}}
+	// Two materials of one recording: a material boundary is not where the
+	// speech stops, so the word goes to the part it overlaps most.
+	got, ambiguous, err := distribute(parts, []int64{5, 5}, activity, words, 2250)
+	if err != nil || !reflect.DeepEqual(ambiguous, []bool{false, false}) || got[0].Text != "" || got[1].Text != "境界" ||
+		!reflect.DeepEqual(got[1].Timestamps[0].SourceRanges, [][2]int64{{0, 250}}) {
+		t.Fatalf("boundary word within a recording: %+v %v %v", got, ambiguous, err)
+	}
+	// Two recordings: neither is guessed.
+	got, ambiguous, err = distribute(parts, []int64{5, 6}, activity, words, 2250)
 	if err != nil || !reflect.DeepEqual(ambiguous, []bool{true, true}) || got[0].Text != "" || got[1].Text != "" {
-		t.Fatalf("boundary word was assigned: %+v %v %v", got, ambiguous, err)
+		t.Fatalf("boundary word between recordings was assigned: %+v %v %v", got, ambiguous, err)
 	}
 }
 
@@ -74,7 +88,7 @@ func TestDistributeStoresAudiblePartsWithoutWordsAsEmptyResults(t *testing.T) {
 		"speech only at the start": {{StartMS: 80, EndMS: 600, Text: "まもなく"}},
 		"no words at all":          {},
 	} {
-		got, _, err := distribute(parts, activity, words, 32_276)
+		got, _, err := distribute(parts, oneSource(parts), activity, words, 32_276)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -99,7 +113,7 @@ func TestDistributeNormalizesTimingInsteadOfFailing(t *testing.T) {
 		"only a blank": {{StartMS: 100, EndMS: 200, Text: " "}, {StartMS: 200, EndMS: 300, Text: "残る"}},
 		"long":         {{StartMS: 0, EndMS: 9_000, Text: strings.Repeat("長", 100_000)}},
 	} {
-		got, ambiguous, err := distribute(parts, []Activity{{Audible: true, LastMS: 9500}}, words, 10_000)
+		got, ambiguous, err := distribute(parts, oneSource(parts), []Activity{{Audible: true, LastMS: 9500}}, words, 10_000)
 		if err != nil || ambiguous[0] || got[0].Silence || got[0].Text == "" {
 			t.Fatalf("%s: %v %v %+v", name, err, ambiguous, got)
 		}
@@ -118,14 +132,41 @@ func TestDistributeReportsOnlyThePartsTextWithoutTimingMayBelongTo(t *testing.T)
 		{SegmentID: 3, StartMS: 2250, EndMS: 3000},
 	}
 	activity := []Activity{{Audible: true}, {Audible: true}, {Audible: true}}
-	got, ambiguous, err := distribute(parts, activity, []Word{
+	words := []Word{
 		{StartMS: 100, EndMS: 400, Text: "一"},
 		// Estimated within part 1 only: placed there.
 		{StartMS: 400, EndMS: 900, Text: "推定", Estimated: true},
-		// Estimated over the gap between parts 2 and 3: either may own it.
+		// Estimated over the gap between parts 2 and 3.
 		{StartMS: 1500, EndMS: 2600, Text: "不明", Estimated: true},
-	}, 3000)
+	}
+	// Parts 2 and 3 are different recordings: either may own the text.
+	got, ambiguous, err := distribute(parts, []int64{1, 1, 2}, activity, words, 3000)
 	if err != nil || got[0].Text != "一推定" || !reflect.DeepEqual(ambiguous, []bool{false, true, true}) {
+		t.Fatalf("unexpected: %v %v %+v", err, ambiguous, got)
+	}
+	// One recording: the text goes to the part its gap overlaps most, still
+	// marked as estimated.
+	got, ambiguous, err = distribute(parts, oneSource(parts), activity, words, 3000)
+	if err != nil || !reflect.DeepEqual(ambiguous, []bool{false, false, false}) || got[1].Text != "不明" ||
+		!got[1].Timestamps[0].Estimated || got[2].Text != "" {
+		t.Fatalf("unexpected within one recording: %v %v %+v", err, ambiguous, got)
+	}
+}
+
+func TestDistributeSpreadsARunOfTextWithoutTimingOverItsGap(t *testing.T) {
+	// The provider's timing was lost for the whole answer: every word has the
+	// same gap, the whole request. Each material keeps about its own text.
+	parts := []Part{
+		{SegmentID: 1, StartMS: 0, EndMS: 1000, SourceEndMS: 1000},
+		{SegmentID: 2, StartMS: 1250, EndMS: 3250, SourceEndMS: 2000},
+	}
+	words := []Word{
+		{EndMS: 3250, Text: "あいう", Estimated: true},
+		{EndMS: 3250, Text: "かきくけこさしすせ", Estimated: true},
+	}
+	got, ambiguous, err := distribute(parts, oneSource(parts), []Activity{{Audible: true}, {Audible: true}}, words, 3250)
+	if err != nil || ambiguous[0] || ambiguous[1] || got[0].Text != "あいう" || got[1].Text != "かきくけこさしすせ" ||
+		!got[0].Timestamps[0].Estimated || !got[1].Timestamps[0].Estimated {
 		t.Fatalf("unexpected: %v %v %+v", err, ambiguous, got)
 	}
 }
@@ -139,7 +180,7 @@ func TestDistributeKeepsTextWithoutTimingInTheFileWhoseRangesItSpans(t *testing.
 		{SegmentID: 2, StartMS: 2050, EndMS: 3000, SourceStartMS: 0, SourceEndMS: 950},
 	}
 	activity := []Activity{{Audible: true}, {Audible: true}, {Audible: true}}
-	got, ambiguous, err := distribute(parts, activity, []Word{
+	got, ambiguous, err := distribute(parts, oneSource(parts), activity, []Word{
 		{StartMS: 100, EndMS: 700, Text: "次は"},
 		{StartMS: 700, EndMS: 1500, Text: "品川", Estimated: true},
 		{StartMS: 2100, EndMS: 2500, Text: "です"},

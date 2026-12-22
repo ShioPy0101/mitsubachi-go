@@ -272,33 +272,57 @@ func TestDispatchReportsAnAllocationWaitWithoutStoppingOtherOrganizations(t *tes
 	}
 }
 
-type untimedGateway struct{}
+// untimedGateway answers the combined request with timed words and one word
+// without timing spread over the padding between the two recordings, and a
+// request of one batch with one timed word per part.
+type untimedGateway struct{ calls []int }
 
-// It answers with timed words and one word without timing spread over the
-// padding between the two materials.
-func (untimedGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
-	return Transcript{Words: []Word{
-		{StartMS: parts[0].StartMS + 10, EndMS: parts[0].StartMS + 200, Text: "一"},
-		{StartMS: parts[1].EndMS - 100, EndMS: parts[2].StartMS + 100, Text: "どちら", Estimated: true},
-	}, Metrics: Metrics{RequestCount: 1}}, nil
+func (g *untimedGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
+	g.calls = append(g.calls, len(parts))
+	if len(parts) == 3 {
+		return Transcript{Words: []Word{
+			{StartMS: parts[0].StartMS + 10, EndMS: parts[0].StartMS + 200, Text: "一"},
+			{StartMS: parts[1].EndMS - 100, EndMS: parts[2].StartMS + 100, Text: "どちら", Estimated: true},
+		}, Metrics: Metrics{RequestCount: 1}}, nil
+	}
+	var words []Word
+	for _, part := range parts {
+		words = append(words, Word{StartMS: part.StartMS + 10, EndMS: part.StartMS + 100, Text: "語"})
+	}
+	return Transcript{Words: words, Metrics: Metrics{RequestCount: 1}}, nil
 }
 
-func TestDispatchSendsAgainOnlyTheBatchesWhoseTextCannotBePlacedSafely(t *testing.T) {
+func TestDispatchSendsAloneAtOnceOnlyTheBatchesWhoseTextMayBelongToAnotherRecording(t *testing.T) {
 	queue := &fakeQueue{groups: [][]Job{groupOf()}}
-	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: untimedGateway{}}
+	gateway := &untimedGateway{}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
 	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
 		t.Fatalf("claimed=%t err=%v", claimed, err)
 	}
-	// The word may belong to the last part of batch 1 or to batch 2: both are
-	// sent again; nothing is put in a file it may not belong to.
-	if len(queue.finished) != 0 || len(queue.failures) != 2 {
-		t.Fatalf("finished=%v failures=%+v", queue.finished, queue.failures)
+	// The word may belong to the last part of batch 1 or to batch 2: nothing
+	// is put in a recording it may not belong to. Each batch is sent again
+	// on its own at once, without a retry or a failure.
+	if !reflect.DeepEqual(gateway.calls, []int{3, 2, 1}) || len(queue.failures) != 0 ||
+		!reflect.DeepEqual(queue.finished, []int64{1, 2}) {
+		t.Fatalf("calls=%v finished=%v failures=%+v", gateway.calls, queue.finished, queue.failures)
 	}
-	for id, failure := range queue.failures {
-		if failure.Reason != "ambiguous_transcription" || !failure.Retryable || failure.RetryAt == nil ||
-			failure.Class != audioanalysis.ClassRejected {
-			t.Fatalf("batch %d: %+v", id, failure)
-		}
+	// Every provider request is counted once.
+	if queue.results[1].RequestCount+queue.results[2].RequestCount != 3 {
+		t.Fatalf("requests counted: %d + %d", queue.results[1].RequestCount, queue.results[2].RequestCount)
+	}
+}
+
+func TestDispatchKeepsTheAnswerWhenTwoBatchesOfOneRecordingShareARequest(t *testing.T) {
+	jobs := groupOf()
+	jobs[1].JobID = jobs[0].JobID
+	queue := &fakeQueue{groups: [][]Job{jobs}}
+	gateway := &untimedGateway{}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gateway.calls, []int{3}) || len(queue.failures) != 0 || len(queue.finished) != 2 {
+		t.Fatalf("calls=%v finished=%v failures=%+v", gateway.calls, queue.finished, queue.failures)
 	}
 }
 
