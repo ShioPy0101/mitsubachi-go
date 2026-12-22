@@ -85,6 +85,20 @@ func TestWorkerRetriesStoredPlanWithoutCallingProviderAgain(t *testing.T) {
 	}
 }
 
+func TestASingleRequestReviewKeepsAnUnusableAnswerAndDoesNotAskAgain(t *testing.T) {
+	store := &reviewStub{job: Job{ID: 1}, input: Input{Items: []Item{{ID: 41, Raw: "案内"}}},
+		err: &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_invalid_json",
+			Class: audioanalysis.ClassProviderContract, GatewayStatus: 422, ProviderStatus: 200, ProviderResponse: "not json"}}}
+	worker := Worker{Store: store, Files: store, AI: store}
+	if _, err := worker.Dispatch(context.Background(), []*Job{{ID: 1}}); err == nil {
+		t.Fatal("expected the provider failure")
+	}
+	if store.requests != 1 || store.code != "review_provider_failed" || len(store.answers) != 1 || store.answers[0].ProviderResponse != "not json" ||
+		audioanalysis.Transient(store.err) {
+		t.Fatalf("requests=%d code=%s answers=%+v", store.requests, store.code, store.answers)
+	}
+}
+
 type reviewStub struct {
 	job       Job
 	input     Input
@@ -93,6 +107,8 @@ type reviewStub struct {
 	requests  int
 	applies   int
 	code      string
+	answers   []audioanalysis.Failure
+	err       error
 }
 
 func (s *reviewStub) RenewLease(context.Context, Job) error { return nil }
@@ -111,6 +127,11 @@ func (s *reviewStub) SaveProgress(_ context.Context, _ Job, input Input, progres
 	return err
 }
 
+func (s *reviewStub) RecordProviderResponse(_ context.Context, _ Job, _ string, failure audioanalysis.Failure) error {
+	s.answers = append(s.answers, failure)
+	return nil
+}
+
 func (s *reviewStub) RecordProviderPosts(_ context.Context, _ Job, _ string, _ []audioanalysis.ProviderPost) error {
 	return nil
 }
@@ -124,7 +145,7 @@ func (s *reviewStub) CollectionInput(context.Context, Job) (Input, error) { retu
 
 func (s *reviewStub) ReviewCollection(context.Context, Input) (Result, error) {
 	s.requests++
-	return s.result, nil
+	return s.result, s.err
 }
 
 func (s *reviewStub) ApplyCollection(context.Context, Job) error {

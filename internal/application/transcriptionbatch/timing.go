@@ -58,13 +58,12 @@ type TimelineSegment struct {
 
 // placement is a request's pieces given to the batches (recordings) they
 // belong to. A piece that may belong to more than one recording is not given
-// to any: it is kept in unplaced with the batches it may belong to, and
-// those batches are ambiguous.
+// to any: it is kept in unplaced with the batches it may belong to (between),
+// once for the request.
 type placement struct {
-	words     [][]Word
-	unplaced  []Word
-	between   [][2]int
-	ambiguous []bool
+	words    [][]Word
+	unplaced []Word
+	between  [][2]int
 }
 
 // place works out, for each piece, its time on the source and its batch.
@@ -78,7 +77,7 @@ type placement struct {
 // a piece without one goes by the order of the transcript, between the
 // trusted pieces around it.
 func place(pieces []Piece, sent, original []Part, batches int) placement {
-	p := placement{words: make([][]Word, batches), ambiguous: make([]bool, batches)}
+	p := placement{words: make([][]Word, batches)}
 	ordered := inOrder(pieces)
 	type known struct {
 		start, end int64
@@ -155,9 +154,6 @@ func place(pieces []Piece, sent, original []Part, batches int) placement {
 			batch = from
 		}
 		if batch < 0 {
-			for b := from; b <= to; b++ {
-				p.ambiguous[b] = true
-			}
 			p.unplaced = append(p.unplaced, word)
 			p.between = append(p.between, [2]int{from, to})
 			continue
@@ -292,8 +288,10 @@ func timeline(sent, original []Part, batch int) []TimelineSegment {
 	return segments
 }
 
-// result is batch's share of a request's answer.
-func (p placement) result(batch int, transcript Transcript, rendered RenderedBatch, original []Part) Result {
+// result is batch's share of a request's answer. sent are the parts on the
+// audio sent, original the same parts before the change of speed, and
+// requestMS the length of the audio sent.
+func (p placement) result(batch int, transcript Transcript, sent, original []Part, requestMS int64) Result {
 	words := p.words[batch]
 	if words == nil {
 		words = []Word{}
@@ -302,21 +300,38 @@ func (p placement) result(batch int, transcript Transcript, rendered RenderedBat
 	if transcript.Corrected {
 		times = "gateway"
 	}
-	return Result{Words: words, Timeline: timeline(rendered.Parts, original, batch), RequestMS: rendered.DurationMS(),
+	return Result{Words: words, Timeline: timeline(sent, original, batch), RequestMS: requestMS,
 		NoSpeech: transcript.NoSpeech, ProviderTimes: times, Metrics: transcript.Metrics}
 }
 
-// superseded is what the request answered for batch, kept when the batch is
-// sent again alone.
-func (p placement) superseded(batch int, requestID string) *Superseded {
-	kept := &Superseded{RequestID: requestID, Words: p.words[batch], Unplaced: []Word{}}
-	if kept.Words == nil {
-		kept.Words = []Word{}
-	}
+// unplacedWords is the text no batch could be given, with the batches (places
+// in the request) it may belong to.
+func (p placement) unplacedWords() []UnplacedWord {
+	words := make([]UnplacedWord, len(p.unplaced))
 	for i, word := range p.unplaced {
-		if p.between[i][0] <= batch && batch <= p.between[i][1] {
-			kept.Unplaced = append(kept.Unplaced, word)
-		}
+		words[i] = UnplacedWord{Word: word, Batches: p.between[i]}
 	}
-	return kept
+	return words
+}
+
+// savedParts is how the parts of a request lay, to be saved with its answer.
+func savedParts(sent, original []Part) []SavedPart {
+	parts := make([]SavedPart, len(sent))
+	for i, part := range sent {
+		parts[i] = SavedPart{Batch: original[i].Batch, SentStartMS: part.StartMS, SentEndMS: part.EndMS,
+			SourceStartMS: original[i].SourceStartMS, SourceEndMS: original[i].SourceEndMS}
+	}
+	return parts
+}
+
+// restoredParts are the parts of a saved request as place reads them: on the
+// audio sent, and in their sources with their batches.
+func restoredParts(saved []SavedPart) (sent, original []Part) {
+	sent, original = make([]Part, len(saved)), make([]Part, len(saved))
+	for i, part := range saved {
+		sent[i] = Part{StartMS: part.SentStartMS, EndMS: part.SentEndMS, SourceStartMS: part.SourceStartMS,
+			SourceEndMS: part.SourceEndMS, Batch: part.Batch}
+		original[i] = Part{SourceStartMS: part.SourceStartMS, SourceEndMS: part.SourceEndMS, Batch: part.Batch}
+	}
+	return sent, original
 }

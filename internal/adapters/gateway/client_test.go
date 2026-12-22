@@ -287,3 +287,33 @@ func TestOlderGatewayWordsKeepTheirTimesButNotTheirEstimates(t *testing.T) {
 		t.Fatalf("%+v %v", transcript, err)
 	}
 }
+
+func TestAnUnusableHTTP2xxAnswerIsKeptWholeAndNotRetried(t *testing.T) {
+	client, err := New("http://127.0.0.1:8787", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"status":"completed","steps":[` + strings.Repeat(`{"type":"thought"},`, 2000) + `{}]}`
+	for _, status := range []int{422, 502} {
+		client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body := fmt.Sprintf(`{"error":"provider_output_unusable","failure_source":"gemini","failure_code":"provider_incomplete_transcription",`+
+				`"failure_class":"provider_contract","provider_status":200,"provider_response":%q}`, raw)
+			return response(status, body), nil
+		})
+		var denial *audioanalysis.GatewayError
+		_, err = client.TranscribeBatch(t.Context(), nil, nil, nil)
+		if !errors.As(err, &denial) || denial.Failure.ProviderResponse != raw || denial.Failure.ProviderStatus != 200 ||
+			audioanalysis.Transient(err) {
+			t.Fatalf("status %d: %+v, err=%v", status, denial, err)
+		}
+	}
+	// A provider that did not answer 2xx carries no answer to keep.
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(502, `{"error":"inference_failed","failure_source":"gemini","failure_code":"provider_error","provider_status":503,"provider_response":"x"}`), nil
+	})
+	var denial *audioanalysis.GatewayError
+	_, err = client.TranscribeBatch(t.Context(), nil, nil, nil)
+	if !errors.As(err, &denial) || denial.Failure.ProviderResponse != "" || !audioanalysis.Transient(err) {
+		t.Fatalf("%+v, err=%v", denial, err)
+	}
+}

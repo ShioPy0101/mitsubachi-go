@@ -31,9 +31,10 @@ type Job struct {
 	Attempt        int                     `json:"attempt"`
 	SourcePath     string                  `json:"source_path"`
 	Parts          []audio.RecognitionPart `json:"parts"`
-	// Exclusive keeps the batch out of shared requests: once text could not
-	// be told apart from another recording's, it is only ever sent alone.
-	Exclusive bool `json:"exclusive"`
+	// Saved is the provider's answer to a request that already carried this
+	// batch, saved before it was used. A batch leased again with it takes its
+	// share of that answer: the provider is not asked again.
+	Saved *SavedResponse `json:"saved_response,omitempty"`
 }
 
 // Part is a range of a source on a request's timeline: StartMS..EndMS in
@@ -131,20 +132,84 @@ type Result struct {
 	// ProviderTimes is "provider" when the times are the provider's own,
 	// "gateway" when an older Gateway corrected them first.
 	ProviderTimes string `json:"provider_times,omitempty"`
-	Exclusive     bool   `json:"exclusive,omitempty"`
-	// Superseded is what a shared request answered for this batch before it
-	// was sent alone; kept, not used for the transcript.
-	Superseded *Superseded `json:"superseded,omitempty"`
+	Kept
 	Metrics
 }
 
-// Superseded keeps a shared request's answer for a batch whose text could
-// not be told apart from another recording's.
-type Superseded struct {
-	RequestID string `json:"gateway_request_id,omitempty"`
-	Words     []Word `json:"words"`
-	// Unplaced are the words that may belong to this or another recording.
-	Unplaced []Word `json:"unplaced"`
+// Kept names the saved provider request whose answer an outcome comes from
+// (see ProviderRequest). When Ruby could not save it beforehand, Request
+// carries it on one outcome of the request, to be saved with it.
+type Kept struct {
+	TranscriptionRequestID int64            `json:"transcription_request_id,omitempty"`
+	Request                *ProviderRequest `json:"provider_request,omitempty"`
+}
+
+// ProviderRequest is one provider request and its HTTP 2xx answer, saved
+// with Ruby before the answer is used, once for every batch it carried.
+// Leases are those batches in the order of the request. An answer that
+// could be read keeps its pieces (Response) and the text that could not be
+// given to one recording (Unplaced); one that could not be read is kept as
+// received (Unusable).
+type ProviderRequest struct {
+	Leases           []RequestLease   `json:"leases"`
+	DispatchID       string           `json:"dispatch_id,omitempty"`
+	GatewayRequestID string           `json:"gateway_request_id,omitempty"`
+	Model            string           `json:"model,omitempty"`
+	RequestMS        int64            `json:"request_ms"`
+	Parts            []SavedPart      `json:"parts"`
+	Response         *SavedTranscript `json:"response,omitempty"`
+	Unplaced         []UnplacedWord   `json:"unplaced,omitempty"`
+	Unusable         *UnusableAnswer  `json:"unusable,omitempty"`
+}
+
+type RequestLease struct {
+	ID    int64  `json:"id"`
+	Token string `json:"lease_token"`
+}
+
+// SavedPart is a part of a saved request: where it lay on the audio sent and
+// in its source, and the batch it belongs to (its place in the request).
+type SavedPart struct {
+	Batch         int   `json:"batch"`
+	SentStartMS   int64 `json:"sent_start_ms"`
+	SentEndMS     int64 `json:"sent_end_ms"`
+	SourceStartMS int64 `json:"source_start_ms"`
+	SourceEndMS   int64 `json:"source_end_ms"`
+}
+
+// SavedTranscript is the provider's answer as the Gateway passed it on.
+type SavedTranscript struct {
+	Pieces        []Piece `json:"pieces"`
+	NoSpeech      bool    `json:"no_speech"`
+	ProviderTimes string  `json:"provider_times"`
+}
+
+// UnplacedWord is text of a shared request that may belong to any batch
+// from Batches[0] to Batches[1] (places in the request). It is kept once,
+// with the request, and given to none of them.
+type UnplacedWord struct {
+	Word
+	Batches [2]int `json:"batches"`
+}
+
+// UnusableAnswer is an HTTP 2xx answer that could not be used, as received.
+type UnusableAnswer struct {
+	ProviderStatus int    `json:"provider_status"`
+	FailureCode    string `json:"failure_code"`
+	Body           string `json:"body"`
+}
+
+// SavedResponse is a saved answer given back with a batch leased again.
+// Position is the batch's place in the request of BatchCount batches.
+type SavedResponse struct {
+	ID               int64           `json:"id"`
+	Position         int             `json:"position"`
+	BatchCount       int             `json:"batch_count"`
+	GatewayRequestID string          `json:"gateway_request_id,omitempty"`
+	Model            string          `json:"model,omitempty"`
+	RequestMS        int64           `json:"request_ms"`
+	Parts            []SavedPart     `json:"parts"`
+	Response         SavedTranscript `json:"response"`
 }
 
 type Failure struct {
@@ -161,8 +226,7 @@ type Failure struct {
 	// Replacement is set when the request was too large: the batch's ranges
 	// planned again into batches of the size that fits.
 	Replacement []audio.RecognitionBatch `json:"replacement,omitempty"`
-	Exclusive   bool                     `json:"exclusive,omitempty"`
-	Superseded  *Superseded              `json:"superseded,omitempty"`
+	Kept
 	Metrics
 }
 
@@ -214,6 +278,9 @@ type Queue interface {
 	LeaseBatches(context.Context, Lease) ([]Job, error)
 	PermitBatches(context.Context, []Job) ([]Permit, error)
 	ReportBatches(context.Context, []Report) error
+	// RecordRequest saves a provider request and its answer (see
+	// ProviderRequest) and returns its id.
+	RecordRequest(context.Context, ProviderRequest) (int64, error)
 }
 
 // RenderedBatch carries the sent timeline as measured alongside the PCM
@@ -285,25 +352,6 @@ func (r *reports) add(job Job, result Result, failure Failure, runErr error) {
 		"audio_job_id", job.JobID, "batch_id", job.ID, "provider", "gemini_transcribe",
 		"dispatch_id", failure.DispatchID, "reason", failure.Reason, "quota_wait", failure.Quota,
 		"retry_scheduled", failure.RetryAt != nil)
-}
-
-// amend changes the outcome reported last for a batch: its usage, whether
-// it is exclusive, and what an earlier request answered for it.
-func (r *reports) amend(id int64, change func(*Metrics, *bool, **Superseded)) {
-	for i := len(r.list) - 1; i >= 0; i-- {
-		if r.list[i].ID != id {
-			continue
-		}
-		switch payload := r.list[i].Payload.(type) {
-		case Result:
-			change(&payload.Metrics, &payload.Exclusive, &payload.Superseded)
-			r.list[i].Payload = payload
-		case Failure:
-			change(&payload.Metrics, &payload.Exclusive, &payload.Superseded)
-			r.list[i].Payload = payload
-		}
-		return
-	}
 }
 
 func (m *Metrics) addUsage(usage Metrics) {
@@ -428,16 +476,21 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 	transcript.sent(err, sentMS, sentMS)
 	transcript.PlaybackMetrics.Add(job.AudioSpeed, job.DurationMS, sentMS)
 	transcript.RenderMS = renderMS
+	jobs := []Job{job}
 	if err != nil {
 		fail := job.gatewayFailure(err, sentMS)
 		fail.RenderMS, fail.TranscribeMS = renderMS, transcript.TranscribeMS
 		fail.SentAudioMS, fail.RequestAudioMS = transcript.SentAudioMS, transcript.RequestAudioMS
 		fail.PlaybackMetrics = transcript.PlaybackMetrics
+		fail.Kept = w.keepUnusable(ctx, "", jobs, rendered.Parts, parts, sentMS, err).of(job, jobs)
 		return Result{}, fail, err
 	}
 	// One batch is one recording: every piece is its own.
 	placed := place(transcript.Pieces, rendered.Parts, parts, 1)
-	return placed.result(0, transcript, rendered, parts), Failure{}, nil
+	kept := w.keep(ctx, "", jobs, rendered.Parts, parts, sentMS, transcript, placed)
+	result := placed.result(0, transcript, rendered.Parts, parts, sentMS)
+	result.Kept = kept.of(job, jobs)
+	return result, Failure{}, nil
 }
 
 func audible(activity []Activity) bool {
@@ -474,8 +527,8 @@ func validateJob(job Job) error {
 // Transient) to a batch. Ruby follows the decision and only stores the
 // schedule. A quota wait does not use an attempt; a transient failure retries
 // after a capped exponential backoff, bounded by MaximumAttempts: no answer,
-// a provider failure, or an HTTP 2xx answer that could not be read. Anything
-// else stops at once.
+// or a provider failure. Anything else stops at once, an HTTP 2xx answer that
+// could not be used included (it is kept, see keepUnusable).
 func gatewayFailure(err error, attempt int) Failure {
 	fail := Failure{Reason: "connection_failed", Class: audioanalysis.ClassNetwork, Retryable: true, RetryAt: backoff(attempt)}
 	var rejection *audioanalysis.GatewayError

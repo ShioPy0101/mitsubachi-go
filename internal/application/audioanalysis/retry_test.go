@@ -56,6 +56,13 @@ func TestOnlyFailuresWithoutAUsableAnswerAreTransient(t *testing.T) {
 		{Failure{Source: "gemini", Code: "provider_quota_disabled", GatewayStatus: 422, ProviderStatus: 429}, false},
 		{Failure{Source: "gateway", Code: "quota_not_configured", GatewayStatus: 503}, false},
 		{Failure{Source: "gateway", Code: "gateway_http_error", GatewayStatus: 422}, false},
+		// The provider answered HTTP 2xx: never a reason to ask again,
+		// whatever class or status the Gateway gave the failure.
+		{Failure{Source: "gemini", Code: "provider_invalid_json", GatewayStatus: 502, ProviderStatus: 200, Class: ClassProviderContract}, false},
+		{Failure{Source: "gemini", Code: "provider_output_truncated", GatewayStatus: 422, ProviderStatus: 200, Class: ClassProviderContract}, false},
+		{Failure{Source: "gemini", Code: "provider_error", GatewayStatus: 502, ProviderStatus: 200, Class: ClassProviderError}, false},
+		{Failure{Source: "workers_ai", Code: "invalid_provider_response", GatewayStatus: 422, ProviderStatus: 200, Class: ClassNetwork}, false},
+		{Failure{Source: "gemini", Code: "provider_response_interrupted", GatewayStatus: 502, Class: ClassNetwork}, true},
 	} {
 		if got := Transient(&GatewayError{Failure: tc.failure}); got != tc.transient {
 			t.Errorf("%s/%s: transient=%t, want %t", tc.failure.Source, tc.failure.Code, got, tc.transient)

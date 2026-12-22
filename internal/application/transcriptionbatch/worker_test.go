@@ -38,6 +38,8 @@ type fakeQueue struct {
 	retryAt    *time.Time
 	leaseCalls int
 	leases     []Lease
+	requests   []ProviderRequest
+	recordErr  error
 }
 
 func (q *fakeQueue) LeaseBatches(_ context.Context, lease Lease) ([]Job, error) {
@@ -72,6 +74,14 @@ func (q *fakeQueue) PermitBatches(_ context.Context, jobs []Job) ([]Permit, erro
 		}
 	}
 	return answers, nil
+}
+
+func (q *fakeQueue) RecordRequest(_ context.Context, request ProviderRequest) (int64, error) {
+	if q.recordErr != nil {
+		return 0, q.recordErr
+	}
+	q.requests = append(q.requests, request)
+	return int64(len(q.requests)), nil
 }
 
 func (q *fakeQueue) ReportBatches(_ context.Context, reports []Report) error {

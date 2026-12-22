@@ -27,6 +27,10 @@ func (*pipelineQueue) PermitBatches(_ context.Context, jobs []transcriptionbatch
 	return permits, nil
 }
 
+func (*pipelineQueue) RecordRequest(context.Context, transcriptionbatch.ProviderRequest) (int64, error) {
+	return 1, nil
+}
+
 func (q *pipelineQueue) ReportBatches(_ context.Context, reports []transcriptionbatch.Report) error {
 	q.reports = append(q.reports, reports...)
 	return nil

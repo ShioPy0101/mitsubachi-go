@@ -290,7 +290,18 @@ func (g *untimedGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Pa
 	return Transcript{Pieces: pieces, Metrics: Metrics{RequestCount: 1}}, nil
 }
 
-func TestDispatchSendsAloneAtOnceOnlyTheBatchesWhoseTextMayBelongToAnotherRecording(t *testing.T) {
+// countingGateway counts the provider requests a Gateway would make.
+type countingGateway struct {
+	inner Gateway
+	calls []int
+}
+
+func (g *countingGateway) TranscribeBatch(ctx context.Context, audio []byte, parts []Part, activity []Activity) (Transcript, error) {
+	g.calls = append(g.calls, len(parts))
+	return g.inner.TranscribeBatch(ctx, audio, parts, activity)
+}
+
+func TestDispatchUsesTheFirstAnswerOfASharedRequestAsItIsAndKeepsUnplacedTextOnce(t *testing.T) {
 	queue := &fakeQueue{groups: [][]Job{groupOf()}}
 	gateway := &untimedGateway{}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
@@ -298,50 +309,54 @@ func TestDispatchSendsAloneAtOnceOnlyTheBatchesWhoseTextMayBelongToAnotherRecord
 		t.Fatalf("claimed=%t err=%v", claimed, err)
 	}
 	// The word may belong to either recording: it is given to neither, and
-	// each batch is sent again alone at once, without a failure.
-	if !reflect.DeepEqual(gateway.calls, []int{3, 2, 1}) || len(queue.failures) != 0 ||
+	// nothing is sent again.
+	if !reflect.DeepEqual(gateway.calls, []int{3}) || len(queue.failures) != 0 ||
 		!reflect.DeepEqual(queue.finished, []int64{1, 2}) {
 		t.Fatalf("calls=%v finished=%v failures=%+v", gateway.calls, queue.finished, queue.failures)
 	}
 	first, second := queue.results[1], queue.results[2]
-	// Never shared again, and the shared answer is kept beside the new one.
-	if !first.Exclusive || !second.Exclusive || first.Superseded == nil || first.Superseded.RequestID != "shared" ||
-		len(first.Superseded.Words) != 1 || len(first.Superseded.Unplaced) != 1 || first.Superseded.Unplaced[0].Text != "どちら" {
+	if len(first.Words) != 1 || first.Words[0].Text != "一" || len(second.Words) != 1 || second.Words[0].Text != "三" {
 		t.Fatalf("results: %+v / %+v", first, second)
 	}
-	// Every provider request is counted once.
-	if first.RequestCount+second.RequestCount != 3 {
+	// The answer is saved once for the request, with the unplaced word and
+	// the batches it may belong to; each outcome names it.
+	if len(queue.requests) != 1 {
+		t.Fatalf("requests saved: %+v", queue.requests)
+	}
+	saved := queue.requests[0]
+	if len(saved.Leases) != 2 || saved.Leases[0].ID != 1 || saved.Leases[1].ID != 2 || saved.Response == nil ||
+		len(saved.Response.Pieces) != 3 || len(saved.Unplaced) != 1 || saved.Unplaced[0].Text != "どちら" ||
+		saved.Unplaced[0].Batches != [2]int{0, 1} || len(saved.Parts) != 3 || saved.Parts[2].Batch != 1 {
+		t.Fatalf("saved request: %+v", saved)
+	}
+	if first.TranscriptionRequestID != 1 || second.TranscriptionRequestID != 1 || first.Request != nil {
+		t.Fatalf("kept: %+v / %+v", first.Kept, second.Kept)
+	}
+	// The one provider request is counted once.
+	if first.RequestCount+second.RequestCount != 1 {
 		t.Fatalf("requests counted: %d + %d", first.RequestCount, second.RequestCount)
 	}
 }
 
 // shortGateway answers a shared request only for the first recording, as a
-// provider that stops before the end of a long request, and a request of one
-// batch with one word per part.
+// provider that stops before the end of a long request.
 type shortGateway struct{ calls []int }
 
 func (g *shortGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
 	g.calls = append(g.calls, len(parts))
-	pieces := []Piece{timedPiece("語", parts[0].StartMS+10, parts[0].StartMS+100)}
-	if len(parts) != 3 {
-		for _, part := range parts[1:] {
-			pieces = append(pieces, timedPiece("語", part.StartMS+10, part.StartMS+100))
-		}
-	}
-	return Transcript{Pieces: pieces, Metrics: Metrics{RequestCount: 1}}, nil
+	return Transcript{Pieces: []Piece{timedPiece("語", parts[0].StartMS+10, parts[0].StartMS+100)}, Metrics: Metrics{RequestCount: 1}}, nil
 }
 
-func TestDispatchSendsAloneARecordingWithSoundTheSharedAnswerLeftWithoutText(t *testing.T) {
+func TestDispatchKeepsARecordingTheSharedAnswerLeftWithoutText(t *testing.T) {
 	queue := &fakeQueue{groups: [][]Job{groupOf()}}
 	gateway := &shortGateway{}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
 	if _, err := w.RunOne(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// The second recording is not taken as silent: sent alone, it is answered.
 	first, second := queue.results[1], queue.results[2]
-	if !reflect.DeepEqual(gateway.calls, []int{3, 1}) || len(queue.failures) != 0 || first.Exclusive || !second.Exclusive ||
-		len(first.Words) != 1 || len(second.Words) != 1 || first.RequestCount+second.RequestCount != 2 {
+	if !reflect.DeepEqual(gateway.calls, []int{3}) || len(queue.failures) != 0 ||
+		len(first.Words) != 1 || len(second.Words) != 0 || !reflect.DeepEqual(queue.finished, []int64{1, 2}) {
 		t.Fatalf("calls=%v results=%+v / %+v failures=%+v", gateway.calls, first, second, queue.failures)
 	}
 }
@@ -357,14 +372,126 @@ func TestDispatchKeepsTheAnswerWhenTwoBatchesOfOneRecordingShareARequest(t *test
 	if _, err := w.RunOne(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(gateway.calls, []int{3, 2, 1}) || len(queue.failures) != 0 || len(queue.finished) != 2 {
-		t.Fatalf("calls=%v finished=%v failures=%+v", gateway.calls, queue.finished, queue.failures)
+	if !reflect.DeepEqual(gateway.calls, []int{3}) || len(queue.failures) != 0 || len(queue.finished) != 2 ||
+		len(queue.requests) != 1 || len(queue.requests[0].Unplaced) != 1 {
+		t.Fatalf("calls=%v finished=%v failures=%+v requests=%+v", gateway.calls, queue.finished, queue.failures, queue.requests)
 	}
 }
 
-func TestSchedulerNeverGroupsAnExclusiveBatch(t *testing.T) {
+// answeredGateway answers HTTP 2xx with the given pieces, or a Gateway
+// error for an HTTP 2xx answer it could not use.
+type answeredGateway struct {
+	pieces func(parts []Part) []Piece
+	err    error
+}
+
+func (g answeredGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Part, _ []Activity) (Transcript, error) {
+	if g.err != nil {
+		return Transcript{}, g.err
+	}
+	return Transcript{Pieces: g.pieces(parts), Metrics: Metrics{RequestCount: 1}}, nil
+}
+
+func TestDispatchNeverAsksTheProviderAgainAfterAnHTTP2xxAnswer(t *testing.T) {
+	unusable := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_incomplete_transcription",
+		Class: audioanalysis.ClassProviderContract, GatewayStatus: 422, ProviderStatus: 200, ProviderResponse: `{"status":"completed"}`}}
+	old := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_invalid_json",
+		Class: audioanalysis.ClassProviderContract, GatewayStatus: 502, ProviderStatus: 200}}
+	answers := map[string]answeredGateway{
+		"empty":   {pieces: func([]Part) []Piece { return nil }},
+		"untimed": {pieces: func([]Part) []Piece { return []Piece{{Text: "どこか"}} }},
+		"backwards": {pieces: func(parts []Part) []Piece {
+			return []Piece{timedPiece("後", parts[len(parts)-1].StartMS+10, 0), timedPiece("前", 0, 10)}
+		}},
+		"outside":  {pieces: func([]Part) []Piece { return []Piece{timedPiece("外", 999_999, 1_000_000)} }},
+		"unusable": {err: unusable},
+		// An older Gateway reports an unusable HTTP 2xx answer as 502.
+		"unusable_as_502": {err: old},
+	}
+	for name, answer := range answers {
+		t.Run(name, func(t *testing.T) {
+			for _, jobs := range [][]Job{groupOf(), groupOf()[:1]} {
+				for i := range jobs {
+					jobs[i].Attempt = 1
+				}
+				queue := &fakeQueue{groups: [][]Job{jobs}}
+				gateway := &countingGateway{inner: answer}
+				w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
+				if _, err := w.RunOne(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if len(gateway.calls) != 1 {
+					t.Fatalf("%d batches: provider asked %d times", len(jobs), len(gateway.calls))
+				}
+				for _, failure := range queue.failures {
+					if failure.Retryable || failure.RetryAt != nil {
+						t.Fatalf("an HTTP 2xx answer is retried: %+v", failure)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDispatchKeepsAnUnusableAnswerOnceForTheRequest(t *testing.T) {
+	queue := &fakeQueue{groups: [][]Job{groupOf()}}
+	err := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_incomplete_transcription",
+		Class: audioanalysis.ClassProviderContract, GatewayStatus: 422, ProviderStatus: 200, ProviderResponse: "raw answer",
+		RequestID: "0b6c7c43-6f0e-4b8e-9c1a-6a8f2d8b1e11"}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: answeredGateway{err: err}}
+	if _, runErr := w.RunOne(context.Background()); runErr != nil {
+		t.Fatal(runErr)
+	}
+	if len(queue.requests) != 1 || queue.requests[0].Unusable == nil || queue.requests[0].Unusable.Body != "raw answer" ||
+		queue.requests[0].Unusable.ProviderStatus != 200 || queue.requests[0].Response != nil {
+		t.Fatalf("saved: %+v", queue.requests)
+	}
+	if queue.failures[1].TranscriptionRequestID != 1 || queue.failures[2].TranscriptionRequestID != 1 || queue.failures[1].Retryable {
+		t.Fatalf("failures: %+v", queue.failures)
+	}
+}
+
+func TestDispatchCarriesTheAnswerOnTheFirstOutcomeWhenRubyCouldNotSaveIt(t *testing.T) {
+	queue := &fakeQueue{groups: [][]Job{groupOf()}, recordErr: errors.New("ruby unavailable")}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: &untimedGateway{}}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	first, second := queue.results[1], queue.results[2]
+	if first.Request == nil || len(first.Request.Unplaced) != 1 || len(first.Request.Leases) != 2 || second.Request != nil ||
+		first.TranscriptionRequestID != 0 {
+		t.Fatalf("kept: %+v / %+v", first.Kept, second.Kept)
+	}
+}
+
+func TestDispatchGivesABatchLeasedAgainItsShareOfTheSavedAnswerWithoutARequest(t *testing.T) {
+	// The answer to the shared request of groupOf, saved before a crash.
 	jobs := groupOf()
-	jobs[1].Exclusive = true
+	parts, _ := combine(jobs)
+	saved := &SavedResponse{ID: 7, Position: 1, BatchCount: 2, RequestMS: parts[len(parts)-1].EndMS, Model: "gemini-transcribe-1",
+		Parts: savedParts(parts, parts), Response: SavedTranscript{ProviderTimes: "provider", Pieces: []Piece{
+			timedPiece("一", parts[0].StartMS+10, parts[0].StartMS+200),
+			timedPiece("三", parts[2].StartMS+10, parts[2].StartMS+200),
+		}}}
+	second := jobs[1]
+	second.Saved = saved
+	queue := &fakeQueue{groups: [][]Job{{second}}, permitErr: errors.New("must not be asked")}
+	gateway := &countingGateway{inner: &recordingGateway{}}
+	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gateway}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	result := queue.results[2]
+	if len(gateway.calls) != 0 || len(queue.failures) != 0 || len(result.Words) != 1 || result.Words[0].Text != "三" ||
+		*result.Words[0].StartMS != 400+10 || result.TranscriptionRequestID != 7 || result.RequestCount != 0 ||
+		result.Model != "gemini-transcribe-1" || len(result.Timeline) != 1 {
+		t.Fatalf("calls=%v result=%+v failures=%+v", gateway.calls, result, queue.failures)
+	}
+}
+
+func TestSchedulerNeverGroupsABatchWithASavedAnswer(t *testing.T) {
+	jobs := groupOf()
+	jobs[1].Saved = &SavedResponse{ID: 1}
 	s := Scheduler{MaxBatches: 10}
 	waiting := map[owner]*held{{3, 0}: {jobs: jobs}}
 	if first := s.take(waiting, owner{3, 0}); len(first.Batches) != 1 || first.Batches[0].ID != 1 {

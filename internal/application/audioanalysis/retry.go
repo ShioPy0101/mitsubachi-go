@@ -145,17 +145,22 @@ func ClassOf(failure Failure) string {
 }
 
 // Transient reports whether another attempt of the same request may succeed:
-// only when the answer did not arrive, the provider failed or answered
-// something unreadable, or a limit of the provider stopped it for now.
+// only when the answer did not arrive, the provider failed, or a limit of the
+// provider stopped it for now. A provider that answered HTTP 2xx answered:
+// whatever its answer holds, and whatever failed after it (reading, checking
+// or saving it), is never a reason to ask again.
 func Transient(err error) bool {
 	var rejection *GatewayError
 	if !errors.As(err, &rejection) {
 		return true
 	}
 	failure := rejection.Failure
+	if ProviderAnswered(failure) {
+		return false
+	}
 	if failure.Class != "" {
 		switch failure.Class {
-		case ClassNetwork, ClassProviderError, ClassProviderContract:
+		case ClassNetwork, ClassProviderError:
 			return true
 		case ClassProviderQuota:
 			return failure.Code != "provider_quota_disabled" && failure.Code != "provider_quota_exhausted"
@@ -178,6 +183,12 @@ func Transient(err error) bool {
 		status := failure.GatewayStatus
 		return status == 0 || status == 408 || status >= 500
 	}
+}
+
+// ProviderAnswered reports that the provider answered the request with HTTP
+// 2xx: its status is kept apart from whether Mitsubachi could use the answer.
+func ProviderAnswered(failure Failure) bool {
+	return failure.ProviderStatus >= 200 && failure.ProviderStatus < 300
 }
 
 // Backoff is the delay before transient attempt n+1 (n counted from 1):

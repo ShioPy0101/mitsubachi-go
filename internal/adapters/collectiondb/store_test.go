@@ -118,6 +118,20 @@ func TestCollectionQueue(t *testing.T) {
 	`).Scan(&source, &code); err != nil || source != "gemini" || code != "provider_invalid_request" {
 		t.Fatalf("provider failure audit missing: %s %s %v", source, code, err)
 	}
+	unusable := audioanalysis.Failure{Source: "gemini", Code: "provider_output_truncated", ProviderStatus: 200, GatewayStatus: 422,
+		RequestID: "00000000-0000-4000-8000-000000000001", Model: "gemini-3.1-flash-lite", ProviderResponse: `{"candidates":[`}
+	if err := store.RecordProviderResponse(ctx, *job, "documents", unusable); err != nil {
+		t.Fatal(err)
+	}
+	var kept, keptStage string
+	var keptStatus int
+	if err := pool.QueryRow(ctx, `
+		SELECT details->>'provider_response', details->>'stage', (details->>'provider_status')::int
+		FROM ai_audit_events WHERE audio_job_id=2 AND event='provider_response' AND operation='collection_review'
+		  AND organization_id=7 AND actor_user_id=27
+	`).Scan(&kept, &keptStage, &keptStatus); err != nil || kept != unusable.ProviderResponse || keptStage != "documents" || keptStatus != 200 {
+		t.Fatalf("unusable answer was not kept as received: %q %q %d %v", kept, keptStage, keptStatus, err)
+	}
 	execute(`SELECT retry_ai_audio_collection_review(2)`)
 	retry, err := claim(ctx, store)
 	if err != nil || retry == nil || retry.ID != 2 || retry.Token == job.Token || len(retry.Plan) == 0 {

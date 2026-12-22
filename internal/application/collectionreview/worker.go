@@ -127,6 +127,9 @@ type Store interface {
 	Checkpoint(context.Context, Job, Input, Result) error
 	SaveProgress(context.Context, Job, Input, Progress, StageRecord) error
 	RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error
+	// RecordProviderResponse keeps an HTTP 2xx answer of the provider that
+	// could not be used, as received, once for the request.
+	RecordProviderResponse(context.Context, Job, string, audioanalysis.Failure) error
 	Finish(context.Context, Job, string, error) error
 }
 
@@ -346,13 +349,23 @@ func (w Worker) reviewAndAudit(ctx context.Context, job Job, input Input) (Resul
 	if errors.As(err, &upstream) {
 		posts = upstream.Failure.ProviderPosts
 	}
-	if len(posts) == 0 {
-		return result, err
-	}
-
 	audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return result, errors.Join(err, w.Store.RecordProviderPosts(audit, job, input.Stage, posts))
+	kept := keepAnswer(audit, w.Store, job, input.Stage, err)
+	if len(posts) == 0 {
+		return result, errors.Join(err, kept)
+	}
+	return result, errors.Join(err, kept, w.Store.RecordProviderPosts(audit, job, input.Stage, posts))
+}
+
+// keepAnswer records the provider's HTTP 2xx answer that a failure carries
+// (an answer that could not be used): it is kept, never asked for again.
+func keepAnswer(ctx context.Context, store Store, job Job, stage string, err error) error {
+	var upstream *audioanalysis.GatewayError
+	if !errors.As(err, &upstream) || !audioanalysis.ProviderAnswered(upstream.Failure) {
+		return nil
+	}
+	return store.RecordProviderResponse(ctx, job, stage, upstream.Failure)
 }
 
 // normalize keeps what a single-request review returned, in the input's

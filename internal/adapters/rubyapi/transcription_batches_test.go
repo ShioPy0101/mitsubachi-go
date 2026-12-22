@@ -34,7 +34,7 @@ func TestBulkBatchCallsSendOneRequestEach(t *testing.T) {
 
 	jobs, err := client.LeaseBatches(t.Context(), transcriptionbatch.Lease{Limit: 40, PerOwner: 20, Order: "fair"})
 	if err != nil || len(jobs) != 2 || jobs[1].MembershipID != 8 || jobs[1].Token != "b" || jobs[1].SourcePath != "/b.wav" ||
-		!jobs[1].Exclusive || jobs[1].Parts[0].SourceStartMS != 5000 {
+		jobs[1].Parts[0].SourceStartMS != 5000 {
 		t.Fatalf("unexpected lease %+v %v", jobs, err)
 	}
 	permits, err := client.PermitBatches(t.Context(), jobs)
