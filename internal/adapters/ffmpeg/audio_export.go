@@ -32,7 +32,10 @@ func ExportFormat(meta audio.Metadata) string {
 
 // Export streams disjoint source intervals through a single final encoder.
 // Each decoder seeks directly to its interval; no generated files are needed.
-func (t MediaTools) Export(ctx context.Context, source string, meta audio.Metadata, ranges []audio.Interval, out io.Writer) error {
+// gainDB (0 = unchanged) is one gain for the whole recording, applied alike to
+// every interval: the playback screen's automatic volume, measured on the
+// whole file, not on each interval.
+func (t MediaTools) Export(ctx context.Context, source string, meta audio.Metadata, ranges []audio.Interval, gainDB float64, out io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rate, channels := strconv.Itoa(meta.SampleRate), strconv.Itoa(meta.Channels)
@@ -51,6 +54,9 @@ func (t MediaTools) Export(ctx context.Context, source string, meta audio.Metada
 		args = append(args, "-channel_layout", meta.ChannelLayout)
 	}
 	args = append(args, "-i", "pipe:0", "-map", "0:a:0", "-threads", "1")
+	if gainDB != 0 {
+		args = append(args, "-af", "volume="+strconv.FormatFloat(gainDB, 'f', 3, 64)+"dB")
+	}
 	if format == "mp3" {
 		args = append(args, "-c:a", "libmp3lame", "-q:a", "2", "-write_xing", "0", "-f", "mp3")
 	} else if format == "wav" {

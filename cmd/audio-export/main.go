@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -21,6 +22,8 @@ import (
 )
 
 var tokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+const maxRanges = 5000
 
 type exporter struct {
 	registry *rubyapi.Client
@@ -95,8 +98,8 @@ func (s exporter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	output := &countedResponse{ResponseWriter: w}
-	err = s.media.Export(ctx, manifest.SourcePath, meta, ranges, output)
-	slog.Info("audio export", "job_id", manifest.JobID, "selected_count", manifest.SelectedCount, "range_count", len(ranges), "duration_ms", total.Milliseconds(), "elapsed_ms", time.Since(start).Milliseconds(), "output_bytes", output.bytes, "error", err)
+	err = s.media.Export(ctx, manifest.SourcePath, meta, ranges, manifest.GainDB, output)
+	slog.Info("audio export", "job_id", manifest.JobID, "selected_count", manifest.SelectedCount, "range_count", len(ranges), "gain_db", manifest.GainDB, "duration_ms", total.Milliseconds(), "elapsed_ms", time.Since(start).Milliseconds(), "output_bytes", output.bytes, "error", err)
 	if err != nil {
 		if output.bytes == 0 {
 			http.Error(w, "Audio generation failed", http.StatusBadGateway)
@@ -107,7 +110,9 @@ func (s exporter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func validate(m rubyapi.AudioExport, meta audio.Metadata) ([]audio.Interval, time.Duration, error) {
-	if !filepath.IsAbs(m.SourcePath) || len(m.Ranges) == 0 || len(m.Ranges) > 1000 || m.SelectedCount < 1 || m.SelectedCount > 1000 || m.SourceDurationMS <= 0 || m.SourceDurationMS > 43200000 {
+	// Up to every material interval of a 5-hour recording (Ruby's limit).
+	if !filepath.IsAbs(m.SourcePath) || len(m.Ranges) == 0 || len(m.Ranges) > maxRanges || m.SelectedCount < 1 || m.SelectedCount > maxRanges || m.SourceDurationMS <= 0 || m.SourceDurationMS > 43200000 ||
+		math.IsNaN(m.GainDB) || m.GainDB < -30 || m.GainDB > 30 {
 		return nil, 0, fmt.Errorf("invalid manifest")
 	}
 	// Source duration is rounded to milliseconds by the recognition worker.
