@@ -152,7 +152,10 @@ const seekPreroll = 500
 
 // appendBatchRun decodes, once, the stretch of one file from the first part's
 // start to the last part's end, and writes only the parts' ranges: what lies
-// between them is read past. Activity is measured per part.
+// between them is read past. Activity is measured per part. The stretch is
+// the recognition audio: compressed (audio.RecognitionDynamics) as one
+// stream from the pre-roll on, so the compressor has settled at the first
+// part.
 func (t MediaTools) appendBatchRun(ctx context.Context, pcm *os.File, run []transcriptionbatch.Part, activity []transcriptionbatch.Activity) error {
 	from := max(run[0].SourceStartMS-seekPreroll, 0)
 	duration := run[len(run)-1].SourceEndMS - from
@@ -163,13 +166,14 @@ func (t MediaTools) appendBatchRun(ctx context.Context, pcm *os.File, run []tran
 		"-ss", secondsArg(time.Duration(from)*time.Millisecond), "-i", run[0].SourcePath, "-map", "0:a:0",
 		"-af", fmt.Sprintf("aresample=16000,apad=whole_len=%s,atrim=end_sample=%s", samples, samples),
 		"-ac", "1", "-f", "s16le", "pipe:1")
-	stdout, err := cmd.StdoutPipe()
+	decoded, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
 	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	stdout := newRecognitionReader(decoded, audio.FeatureSampleRate)
 	cursor := from
 	for i, part := range run {
 		if skip := part.SourceStartMS - cursor; skip > 0 {

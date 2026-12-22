@@ -17,10 +17,15 @@ import (
 
 // Detect each marker in the actual decoded samples, independently of the
 // timeline sent to the provider. Different frequencies identify each source
-// and each compressed piece even if the theoretical time were wrong.
+// and each compressed piece even if the theoretical time were wrong. The
+// recognition audio is compressed, which lowers a loud marker (after an
+// onset the compressor's attack lets through louder) and raises the faint
+// leakage of the others (MP3, tempo), so a marker spans the windows within
+// 12 dB of its strongest one; it is heard at all only over 1800.
 func markerCenter(pcm []byte, frequency float64) (int64, bool) {
 	const window = 160 // 10 ms at 16 kHz
-	first, last := -1, -1
+	var magnitudes []float64
+	strongest := 0.0
 	for i := 0; i+window*2 <= len(pcm); i += window * 2 {
 		var realSum, imaginarySum float64
 		for j := 0; j < window; j++ {
@@ -29,14 +34,23 @@ func markerCenter(pcm []byte, frequency float64) (int64, bool) {
 			realSum += value * math.Cos(phase)
 			imaginarySum += value * math.Sin(phase)
 		}
-		if 2*math.Hypot(realSum, imaginarySum)/window > 1800 {
+		magnitude := 2 * math.Hypot(realSum, imaginarySum) / window
+		magnitudes = append(magnitudes, magnitude)
+		strongest = max(strongest, magnitude)
+	}
+	if strongest <= 1800 {
+		return 0, false
+	}
+	first, last := -1, -1
+	for i, magnitude := range magnitudes {
+		if magnitude >= strongest/4 {
 			if first < 0 {
-				first = i / pcmBytesPerMS
+				first = i * 10
 			}
-			last = i/pcmBytesPerMS + 10
+			last = i*10 + 10
 		}
 	}
-	return int64(first+last) / 2, first >= 0
+	return int64(first+last) / 2, true
 }
 
 func TestMeasuredRecognitionTimelineAcrossRatesAndCompressedMaterials(t *testing.T) {

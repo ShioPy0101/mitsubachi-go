@@ -78,9 +78,6 @@ type rangeMedia struct{ encoded *[]audio.Interval }
 func (rangeMedia) Probe(context.Context, string) (audio.Metadata, error) {
 	return audio.Metadata{Codec: "pcm_s16le", Duration: 2 * time.Minute}, nil
 }
-func (rangeMedia) CopyMP3(context.Context, string, string, audio.Interval) error {
-	return errors.New("a range of a source is encoded, not copied")
-}
 func (m rangeMedia) EncodeRangesMP3(_ context.Context, _, destination string, ranges []audio.Interval, _ int, speed audio.PlaybackSpeed) (int64, error) {
 	*m.encoded = append(*m.encoded, ranges...)
 	var duration int64
@@ -117,6 +114,29 @@ func TestTranscriptionReadsOnlyTheRangeOfASourceKeptAsItIs(t *testing.T) {
 	job.SourceStartMS, job.DurationMS = 100_000, 30_000
 	if _, err := worker.transcribe(t.Context(), job, &dispatched); err == nil {
 		t.Fatal("a range past the end of the source was read")
+	}
+}
+
+// materialMedia is a 40-second material MP3.
+type materialMedia struct{ rangeMedia }
+
+func (materialMedia) Probe(context.Context, string) (audio.Metadata, error) {
+	return audio.Metadata{Codec: "mp3", Duration: 40 * time.Second}, nil
+}
+
+// A material sent whole is still recognition audio: encoded (and so
+// compressed), never sent as the file people download.
+func TestAWholeMaterialIsEncodedAsRecognitionAudio(t *testing.T) {
+	var encoded []audio.Interval
+	worker := Worker{Media: materialMedia{rangeMedia{encoded: &encoded}}, Gateway: &chunkGateway{}, Queue: &summaryQueue{authorized: true}}
+	job := Job{ID: 1, Operation: "transcription", SourcePath: "/material.mp3", DurationMS: 40_000}
+	dispatched := false
+	result, err := worker.transcribe(t.Context(), job, &dispatched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []audio.Interval{{End: 40 * time.Second}}; !slices.Equal(encoded, want) || result.RequestCount != 1 {
+		t.Fatalf("encoded %v, %d requests", encoded, result.RequestCount)
 	}
 }
 
