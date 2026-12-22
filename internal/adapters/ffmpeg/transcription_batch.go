@@ -96,9 +96,10 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 	return transcriptionbatch.RenderedBatch{Audio: data, Parts: sent, Activity: activity}, nil
 }
 
-// stretchBatch anchors every material separately and writes the unchanged padding
-// as actual zeros. Contiguous recognition ranges within one material are still
-// stretched jointly, preserving natural transitions at the joins.
+// stretchBatch changes the speed of each stream (parts back to back: one
+// recording's ranges) on its own and writes the padding between recordings
+// unchanged as zeros. A recording's ranges are stretched together, whatever
+// materials they fall in, so the joins between them sound as they were sent.
 func (t MediaTools) stretchBatch(ctx context.Context, path, destination string, parts []transcriptionbatch.Part, speed audio.PlaybackSpeed) ([]transcriptionbatch.Part, error) {
 	input, err := os.Open(path)
 	if err != nil {
@@ -123,7 +124,7 @@ func (t MediaTools) stretchBatch(ctx context.Context, path, destination string, 
 			sentEnd += gap
 		}
 		last := first + 1
-		for last < len(parts) && parts[last].SegmentID == parts[first].SegmentID &&
+		for last < len(parts) && parts[last].Batch == parts[first].Batch &&
 			parts[last].StartMS == parts[last-1].EndMS {
 			last++
 		}

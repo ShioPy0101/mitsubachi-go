@@ -60,12 +60,13 @@ func TestMeasuredRecognitionTimelineAcrossRatesAndCompressedMaterials(t *testing
 			t.Fatalf("fixture: %v %s", err, output)
 		}
 	}
-	// Two ranges from the first material have their intervening pause removed,
-	// while the next material is separated by the existing 250 ms padding.
+	// Two ranges of the first recording have their intervening pause removed
+	// (they are stretched together), while the next recording is separated
+	// by the 250 ms padding between recordings.
 	parts := []transcriptionbatch.Part{
-		{SegmentID: 1, SourcePath: first, StartMS: 0, EndMS: 400, SourceStartMS: 100, SourceEndMS: 500},
-		{SegmentID: 1, SourcePath: first, StartMS: 400, EndMS: 800, SourceStartMS: 2100, SourceEndMS: 2500},
-		{SegmentID: 2, SourcePath: second, StartMS: 1050, EndMS: 1500, SourceStartMS: 4000, SourceEndMS: 4450},
+		{SourcePath: first, StartMS: 0, EndMS: 400, SourceStartMS: 100, SourceEndMS: 500},
+		{SourcePath: first, StartMS: 400, EndMS: 800, SourceStartMS: 2100, SourceEndMS: 2500},
+		{Batch: 1, SourcePath: second, StartMS: 1050, EndMS: 1500, SourceStartMS: 4000, SourceEndMS: 4450},
 	}
 	frequencies := []float64{600, 900, 1200}
 	centers := []int64{325, 2325, 4225}
@@ -88,8 +89,8 @@ func TestMeasuredRecognitionTimelineAcrossRatesAndCompressedMaterials(t *testing
 				if !ok || at < rendered.Parts[i].StartMS || at >= rendered.Parts[i].EndMS {
 					t.Fatalf("marker %v at %d not in own rendered part %+v", frequency, at, rendered.Parts[i])
 				}
-				restored := rendered.RestoreTime(parts, at)
-				source := parts[i].SourceStartMS + restored - parts[i].StartMS
+				sent := rendered.Parts[i]
+				source := parts[i].SourceStartMS + audio.ScaleMS(at-sent.StartMS, parts[i].SourceEndMS-parts[i].SourceStartMS, sent.EndMS-sent.StartMS)
 				t.Logf("marker %.0fHz: sent=%dms, original=%dms, expected=%dms", frequency, at, source, centers[i])
 				if delta := source - centers[i]; delta < -80 || delta > 80 {
 					t.Fatalf("restored marker at %d, expected %d", source, centers[i])
@@ -153,7 +154,7 @@ func TestSpeechEdgesAndRealPaddingAtEveryPlaybackSpeed(t *testing.T) {
 		input = append(input, speech[:len(speech)/pcmBytesPerMS*pcmBytesPerMS]...)
 		marker(2800)
 		end := int64(len(input) / pcmBytesPerMS)
-		parts = append(parts, transcriptionbatch.Part{SegmentID: int64(i + 1), StartMS: start, EndMS: end, SourceEndMS: end - start})
+		parts = append(parts, transcriptionbatch.Part{Batch: i, StartMS: start, EndMS: end, SourceEndMS: end - start})
 		if i == 0 {
 			input = append(input, make([]byte, 250*pcmBytesPerMS)...)
 		}

@@ -22,32 +22,33 @@ func TestRecognitionKeepsSpeechAndCutsPausesDownToTheMargins(t *testing.T) {
 	// Two words close together, a long pause, one more word; then a material
 	// whose detection heard nothing voiced inside it.
 	voiced := spans(1500, 2000, 2200, 3000, 6000, 6500)
-	got := RecognitionIntervals(materials, voiced, Recognition{Enabled: true, Before: 150 * ms, After: 200 * ms})
-	want := [][]Interval{
-		// 1350..3200 (the 200 ms gap is inside the margins) and 5850..6700,
-		// relative to the material starting at 1000.
-		spans(350, 2200, 4850, 5700),
-		// Nothing voiced inside: sent whole rather than dropped.
-		spans(0, 1000),
-	}
-	if !reflect.DeepEqual(got, want) {
+	got := RecognitionRanges(materials, voiced, Recognition{Enabled: true, Before: 150 * ms, After: 200 * ms})
+	// 1350..3200 (the 200 ms gap is inside the margins) and 5850..6700 on the
+	// source timeline; the material without voiced spans whole.
+	if want := spans(1350, 3200, 5850, 6700, 20000, 21000); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+	if inside := Within(got, materials[0]); !reflect.DeepEqual(inside, spans(350, 2200, 4850, 5700)) {
+		t.Fatalf("material share: %v", inside)
 	}
 }
 
-func TestRecognitionNeverLeavesItsMaterial(t *testing.T) {
-	// A long utterance cut at the segment length limit: the voiced span runs
-	// across both materials and each keeps only its own part.
+func TestRecognitionIsNotCutAtMaterialBoundaries(t *testing.T) {
+	// A long utterance cut at the segment length limit: the materials touch,
+	// and the range for recognition runs across their boundary in one piece.
 	materials := spans(0, 5000, 5000, 8000)
 	voiced := spans(4000, 6000)
-	got := RecognitionIntervals(materials, voiced, Recognition{Enabled: true, Before: 300 * ms, After: 300 * ms})
-	want := [][]Interval{spans(3700, 5000), spans(0, 1300)}
-	if !reflect.DeepEqual(got, want) {
+	got := RecognitionRanges(materials, voiced, Recognition{Enabled: true, Before: 300 * ms, After: 300 * ms})
+	if want := spans(3700, 6300); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+	// The per-material share, for the transcription of material files.
+	if a, b := Within(got, materials[0]), Within(got, materials[1]); !reflect.DeepEqual(a, spans(3700, 5000)) || !reflect.DeepEqual(b, spans(0, 1300)) {
+		t.Fatalf("shares: %v %v", a, b)
 	}
 }
 
-func TestRecognitionSendsWholeMaterialsWhenNotCutDown(t *testing.T) {
+func TestRecognitionSendsSpeechRegionsWholeWhenNotCutDown(t *testing.T) {
 	materials := spans(1000, 3000)
 	for _, tc := range []struct {
 		name     string
@@ -57,8 +58,7 @@ func TestRecognitionSendsWholeMaterialsWhenNotCutDown(t *testing.T) {
 		{"disabled", spans(1500, 1600), Recognition{}},
 		{"no voiced spans from the method", nil, Recognition{Enabled: true}},
 	} {
-		got := RecognitionIntervals(materials, tc.voiced, tc.settings)
-		if !reflect.DeepEqual(got, [][]Interval{spans(0, 2000)}) {
+		if got := RecognitionRanges(materials, tc.voiced, tc.settings); !reflect.DeepEqual(got, materials) {
 			t.Fatalf("%s: got %v", tc.name, got)
 		}
 	}

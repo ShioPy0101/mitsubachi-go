@@ -199,3 +199,45 @@ func TestOnlyTheCompletionCarriesTheSplitMetrics(t *testing.T) {
 		t.Fatalf("fields %v", fields)
 	}
 }
+
+func TestTheCompletionCarriesThePlannedTranscriptionRequests(t *testing.T) {
+	var batches []string
+	client := &Client{http: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		reader, err := req.MultipartReader()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if part.FormName() == "transcription_batches" {
+				body, _ := io.ReadAll(part)
+				batches = append(batches, string(body))
+			}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}}
+	job := audiojobs.Job{ID: 12, Token: "lease", Batches: []audio.RecognitionBatch{{DurationMS: 500,
+		Parts: []audio.RecognitionPart{{StartMS: 0, EndMS: 500, SourceStartMS: 4000, SourceEndMS: 4500}}}}}
+	offset := 0
+	if err := client.Complete(t.Context(), job, &offset, nil); err != nil {
+		t.Fatal(err)
+	}
+	job.Batches = []audio.RecognitionBatch{}
+	if err := client.Complete(t.Context(), job, &offset, nil); err != nil {
+		t.Fatal(err)
+	}
+	job.Batches = nil
+	if err := client.Complete(t.Context(), job, &offset, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`[{"duration_ms":500,"parts":[{"start_ms":0,"end_ms":500,"source_start_ms":4000,"source_end_ms":4500}]}]`, `[]`}
+	if strings.Join(batches, "|") != strings.Join(want, "|") {
+		t.Fatalf("batches %v", batches)
+	}
+}

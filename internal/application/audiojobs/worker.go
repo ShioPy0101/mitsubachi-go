@@ -32,6 +32,10 @@ type SplitOptions struct {
 	// NamingOnly keeps the source as it is: the segments are ranges of it,
 	// sent without files, and nothing is encoded.
 	NamingOnly bool `json:"naming_only"`
+	// PlanTranscription asks for the requests the recording's transcription
+	// will be sent in, planned from the recognition ranges and sent with the
+	// completion. A Ruby that plans them itself does not ask.
+	PlanTranscription bool `json:"plan_transcription"`
 }
 
 type Job struct {
@@ -47,6 +51,9 @@ type Job struct {
 	Published *Published
 	// Metrics are measured by this attempt and sent with the completion.
 	Metrics *SplitMetrics
+	// Batches are the planned transcription requests, sent with the
+	// completion when the job asks for them (nil otherwise).
+	Batches []audio.RecognitionBatch
 }
 
 // SplitMetrics are what the split of one source took, for operators to
@@ -118,7 +125,13 @@ type Worker struct {
 	Splitter audiosplit.Splitter
 	Settings audiosplit.Settings
 	Stage    func() (path string, cleanup func(), err error)
+	// BatchMS is the longest audio one transcription request carries
+	// (DefaultBatchMS when zero).
+	BatchMS int64
 }
+
+// DefaultBatchMS leaves one second of the provider's hour for MP3 framing.
+const DefaultBatchMS = 3_599_000
 
 func (w Worker) RunOne(ctx context.Context) (bool, error) {
 	claimCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -202,6 +215,9 @@ func (w Worker) process(ctx context.Context, job Job) error {
 		metrics.Detection = "browser_vad"
 	}
 	job.Metrics = metrics
+	if job.SplitOptions != nil && job.SplitOptions.PlanTranscription {
+		job.Batches = planBatches(plan.Recognition, w.BatchMS)
+	}
 	if len(plan.Intervals) > 0 {
 		if err := w.Queue.Generating(ctx, job); err != nil {
 			return err
@@ -231,6 +247,25 @@ func (w Worker) process(ctx context.Context, job Job) error {
 	return nil
 }
 
+// planBatches plans the transcription requests of the recording; an empty,
+// non-nil list says there is nothing to send.
+func planBatches(recognition []audio.Interval, batchMS int64) []audio.RecognitionBatch {
+	if batchMS <= 0 {
+		batchMS = DefaultBatchMS
+	}
+	ranges := make([][2]int64, 0, len(recognition))
+	for _, r := range recognition {
+		if start, end := r.Start.Milliseconds(), r.End.Milliseconds(); end > start {
+			ranges = append(ranges, [2]int64{start, end})
+		}
+	}
+	batches := audio.PlanRecognitionBatches(ranges, batchMS)
+	if batches == nil {
+		batches = []audio.RecognitionBatch{}
+	}
+	return batches
+}
+
 // encoder makes the segments of a part: Splitter.Encode writes their files,
 // describe only names the ranges of the source.
 type encoder func(ctx context.Context, source, dir string, plan audiosplit.Plan, first, end, bitrateKbps int) ([]audiosplit.Segment, error)
@@ -249,11 +284,8 @@ func timed(encode encoder, total *int64) encoder {
 func describe(_ context.Context, _, _ string, plan audiosplit.Plan, first, end, _ int) ([]audiosplit.Segment, error) {
 	segments := make([]audiosplit.Segment, 0, end-first)
 	for i := first; i < end; i++ {
-		segment := audiosplit.Segment{Interval: plan.Intervals[i]}
-		if i < len(plan.Recognition) {
-			segment.Recognition = plan.Recognition[i]
-		}
-		segments = append(segments, segment)
+		segments = append(segments, audiosplit.Segment{Interval: plan.Intervals[i],
+			Recognition: audio.Within(plan.Recognition, plan.Intervals[i])})
 	}
 	return segments, nil
 }

@@ -6,11 +6,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
 func batchOf(id, organization, membership int64) Job {
 	return Job{ID: id, OrganizationID: organization, MembershipID: membership, DurationMS: 1000, Token: "t",
-		Parts: []Part{{SegmentID: id * 10, EndMS: 1000, SourceEndMS: 1000}}}
+		SourcePath: "/s", Parts: []audio.RecognitionPart{{EndMS: 1000, SourceEndMS: 1000}}}
 }
 
 type recorder struct {

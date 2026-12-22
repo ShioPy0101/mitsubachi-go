@@ -230,19 +230,22 @@ func TestProductionNeverFollowsRedirects(t *testing.T) {
 func TestBatchResponseSeparatesAnEmptyTranscriptFromAStructuralError(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
-		words      int
+		pieces     int
 		noSpeech   bool
+		corrected  bool
 		valid      bool
 	}{
-		{"empty words with no speech", `{"words":[],"no_speech":true,"request_id":"r"}`, 0, true, true},
-		// The Gateway confirms speech by words; an empty array is a result.
-		{"empty words from an older Gateway", `{"words":[]}`, 0, true, true},
-		{"words", `{"words":[{"start_ms":0,"end_ms":10,"text":"a"}],"no_speech":false}`, 1, false, true},
-		{"missing words", `{"no_speech":true}`, 0, false, false},
-		{"null words", `{"words":null,"no_speech":true}`, 0, false, false},
-		{"words is not an array", `{"words":{},"no_speech":false}`, 0, false, false},
-		{"no speech with words", `{"words":[{"start_ms":0,"end_ms":10,"text":"a"}],"no_speech":true}`, 0, false, false},
-		{"broken JSON", `{"words":[`, 0, false, false},
+		{"empty pieces with no speech", `{"pieces":[],"no_speech":true,"request_id":"r"}`, 0, true, false, true},
+		{"pieces as received", `{"pieces":[{"text":"a","start_ms":10,"end_ms":10},{"text":"b"}],"no_speech":false}`, 2, false, false, true},
+		{"blank piece only", `{"pieces":[{"text":" "}],"no_speech":true}`, 1, true, false, true},
+		// An older Gateway answers with words whose times it corrected.
+		{"empty words from an older Gateway", `{"words":[]}`, 0, true, true, true},
+		{"words", `{"words":[{"start_ms":0,"end_ms":10,"text":"a"}],"no_speech":false}`, 1, false, true, true},
+		{"missing pieces", `{"no_speech":true}`, 0, false, false, false},
+		{"null pieces", `{"pieces":null,"no_speech":true}`, 0, false, false, false},
+		{"pieces is not an array", `{"pieces":{},"no_speech":false}`, 0, false, false, false},
+		{"no speech with text", `{"pieces":[{"text":"a"}],"no_speech":true}`, 0, false, false, false},
+		{"broken JSON", `{"pieces":[`, 0, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, err := New("http://127.0.0.1:8787", "", "")
@@ -250,6 +253,9 @@ func TestBatchResponseSeparatesAnEmptyTranscriptFromAStructuralError(t *testing.
 				t.Fatal(err)
 			}
 			client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("X-Transcript-Format") != "pieces" {
+					t.Fatal("the worker must ask for the provider's pieces")
+				}
 				return response(200, tc.body), nil
 			})
 			transcript, err := client.TranscribeBatch(t.Context(), nil, nil, nil)
@@ -261,9 +267,23 @@ func TestBatchResponseSeparatesAnEmptyTranscriptFromAStructuralError(t *testing.
 				}
 				return
 			}
-			if err != nil || len(transcript.Words) != tc.words || transcript.Words == nil || transcript.NoSpeech != tc.noSpeech {
+			if err != nil || len(transcript.Pieces) != tc.pieces || transcript.NoSpeech != tc.noSpeech || transcript.Corrected != tc.corrected {
 				t.Fatalf("valid response was rejected or changed: %+v, err=%v", transcript, err)
 			}
 		})
+	}
+}
+
+func TestOlderGatewayWordsKeepTheirTimesButNotTheirEstimates(t *testing.T) {
+	client, err := New("http://127.0.0.1:8787", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(200, `{"words":[{"start_ms":5,"end_ms":9,"text":"a"},{"start_ms":9,"end_ms":900,"text":"b","estimated":true}]}`), nil
+	})
+	transcript, err := client.TranscribeBatch(t.Context(), nil, nil, nil)
+	if err != nil || *transcript.Pieces[0].StartMS != 5 || transcript.Pieces[1].StartMS != nil || transcript.Pieces[1].EndMS != nil {
+		t.Fatalf("%+v %v", transcript, err)
 	}
 }

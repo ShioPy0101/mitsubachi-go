@@ -16,9 +16,9 @@ func TestBulkBatchCallsSendOneRequestEach(t *testing.T) {
 	answers := map[string]string{
 		"lease": `{"data":[
 			{"id":1,"job_id":10,"organization_id":3,"membership_id":7,"lease_token":"a","duration_ms":2000,"attempt":1,
-			 "parts":[{"segment_id":101,"start_ms":0,"end_ms":2000,"source_start_ms":0,"source_end_ms":2000,"source_path":"/a.mp3"}]},
+			 "source_path":"/a.wav","parts":[{"start_ms":0,"end_ms":2000,"source_start_ms":0,"source_end_ms":2000}]},
 			{"id":2,"job_id":20,"organization_id":3,"membership_id":8,"lease_token":"b","duration_ms":1000,"attempt":2,
-			 "parts":[{"segment_id":201,"start_ms":0,"end_ms":1000,"source_start_ms":0,"source_end_ms":1000,"source_path":"/b.mp3"}]}]}`,
+			 "source_path":"/b.wav","exclusive":true,"parts":[{"start_ms":0,"end_ms":1000,"source_start_ms":5000,"source_end_ms":6000}]}]}`,
 		"permit": `{"data":[{"id":1,"status":"permitted"},{"id":2,"status":"rejected","reason":"analysis_limit"}]}`,
 		"report": `{"data":[{"id":1,"status":"saved"},{"id":2,"status":"unavailable"}]}`,
 	}
@@ -33,7 +33,8 @@ func TestBulkBatchCallsSendOneRequestEach(t *testing.T) {
 	})}}
 
 	jobs, err := client.LeaseBatches(t.Context(), transcriptionbatch.Lease{Limit: 40, PerOwner: 20, Order: "fair"})
-	if err != nil || len(jobs) != 2 || jobs[1].MembershipID != 8 || jobs[1].Token != "b" || jobs[1].Parts[0].SourcePath != "/b.mp3" {
+	if err != nil || len(jobs) != 2 || jobs[1].MembershipID != 8 || jobs[1].Token != "b" || jobs[1].SourcePath != "/b.wav" ||
+		!jobs[1].Exclusive || jobs[1].Parts[0].SourceStartMS != 5000 {
 		t.Fatalf("unexpected lease %+v %v", jobs, err)
 	}
 	permits, err := client.PermitBatches(t.Context(), jobs)

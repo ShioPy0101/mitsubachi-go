@@ -26,8 +26,8 @@ type Settings struct {
 	MaximumDuration        time.Duration
 	MaximumSegments        int
 	MaximumSegmentDuration time.Duration
-	// Recognition is how the audio for recognition is cut down from each
-	// material. It never changes the materials.
+	// Recognition is how the audio for recognition is cut down from the
+	// source. It never changes the materials, and they never cut it.
 	Recognition audio.Recognition
 	// Compression cuts the recognition ranges down further from the source's
 	// acoustic features. It runs only when Recognition is enabled.
@@ -39,8 +39,9 @@ type FeatureReader interface {
 	ReadFeatures(ctx context.Context, source string, spectral bool) (audio.Features, error)
 }
 
-// Segment is a material. Recognition holds its ranges to send for
-// recognition, relative to its start.
+// Segment is a material. Recognition holds its share of the recognition
+// ranges, relative to its start, for transcription that reads the material's
+// own file.
 type Segment struct {
 	Interval    audio.Interval
 	Recognition []audio.Interval
@@ -52,13 +53,15 @@ type Result struct {
 	Segments []Segment
 }
 
-// Plan is the material boundaries of a whole recording, and for each the
-// ranges to send for recognition. They come from one pass of speech detection
-// over the source, so how the work is later sent in parts cannot move them.
+// Plan is the material boundaries of a whole recording, and the ranges of
+// the source to send for recognition. Both come from one pass of speech
+// detection over the source, so how the work is later sent in parts cannot
+// move them; neither is cut by the other.
 type Plan struct {
-	Source      audio.Metadata
-	Intervals   []audio.Interval
-	Recognition [][]audio.Interval
+	Source    audio.Metadata
+	Intervals []audio.Interval
+	// Recognition is on the source timeline.
+	Recognition []audio.Interval
 	// Compressed tells what the compression of the recognition ranges did;
 	// nil when it did not run.
 	Compressed *Compressed
@@ -112,7 +115,7 @@ func (s Splitter) Plan(ctx context.Context, source string, settings Settings, va
 		return Plan{}, fmt.Errorf("source exceeds maximum segment count")
 	}
 	plan := Plan{Source: metadata, Intervals: intervals,
-		Recognition: audio.RecognitionIntervals(intervals, speech.Voiced, settings.Recognition)}
+		Recognition: audio.RecognitionRanges(intervals, speech.Voiced, settings.Recognition)}
 	if err := s.compress(ctx, source, settings, &plan); err != nil {
 		return Plan{}, err
 	}
@@ -136,8 +139,11 @@ func (s Splitter) compress(ctx context.Context, source string, settings Settings
 		slog.Warn("recognition ranges not compressed", "error", err)
 		return nil
 	}
-	ranges, stats := audio.Compress(plan.Intervals, plan.Recognition, features, compression)
-	plan.Recognition = ranges
+	// The whole source is one window: compression follows the sound, not the
+	// materials.
+	whole := []audio.Interval{{End: plan.Source.Duration}}
+	ranges, stats := audio.Compress(whole, [][]audio.Interval{plan.Recognition}, features, compression)
+	plan.Recognition = ranges[0]
 	plan.Compressed = &Compressed{Stages: compression.Stages(), CompressionStats: stats,
 		AnalysisMS: time.Since(started).Milliseconds()}
 	return nil
@@ -153,11 +159,8 @@ func (s Splitter) Encode(ctx context.Context, source, stagingDir string, plan Pl
 		if err := s.Media.EncodeMP3(ctx, source, destination, plan.Intervals[i], bitrateKbps); err != nil {
 			return nil, err
 		}
-		segment := Segment{Interval: plan.Intervals[i], Path: destination}
-		if i < len(plan.Recognition) {
-			segment.Recognition = plan.Recognition[i]
-		}
-		segments = append(segments, segment)
+		segments = append(segments, Segment{Interval: plan.Intervals[i], Path: destination,
+			Recognition: audio.Within(plan.Recognition, plan.Intervals[i])})
 	}
 	return segments, nil
 }
