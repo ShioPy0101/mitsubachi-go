@@ -82,8 +82,11 @@ func place(pieces []Piece, sent, original []Part, batches int) placement {
 	ordered := inOrder(pieces)
 	type known struct {
 		start, end int64
-		batch      int
-		ok         bool
+		// Where the word's audio surely stops: its end, or the end of its
+		// part when the provider's end lies past it.
+		last  int64
+		batch int
+		ok    bool
 	}
 	times := make([]known, len(pieces))
 	words := make([]Word, len(pieces))
@@ -94,17 +97,25 @@ func place(pieces []Piece, sent, original []Part, batches int) placement {
 			word.Timing = TimingUnordered
 			if ordered[i] {
 				word.Timing = TimingOutside
-				if start, batch, ok := mapPoint(sent, original, *piece.StartMS, false); ok {
+				if start, part, ok := mapPoint(sent, original, *piece.StartMS, false); ok {
+					batch := original[part].Batch
 					word.Timing = TimingTimed
 					word.StartMS = &start
-					end := start
+					end, last := start, start
 					if piece.EndMS != nil && *piece.EndMS >= *piece.StartMS {
-						if mapped, endBatch, ok := mapPoint(sent, original, *piece.EndMS, true); ok && endBatch == batch && mapped >= start {
-							word.EndMS = &mapped
-							end = mapped
+						// An end is restored only within the part of the start.
+						// What followed the part in the source was not sent, and
+						// an end past the part is mostly where the provider starts
+						// the next piece: restored, it would span the whole pause.
+						// The word then has no end, and lies within its part.
+						if mapped, endPart, ok := mapPoint(sent, original, *piece.EndMS, true); ok && endPart == part && mapped >= start {
+							end, last = mapped, mapped
+							word.EndMS = &end
+						} else if *piece.EndMS > sent[part].EndMS {
+							last = original[part].SourceEndMS
 						}
 					}
-					times[i] = known{start: start, end: end, batch: batch, ok: true}
+					times[i] = known{start: start, end: end, last: last, batch: batch, ok: true}
 				}
 			}
 		}
@@ -153,7 +164,7 @@ func place(pieces []Piece, sent, original []Part, batches int) placement {
 		// Bounds: the trusted times around the piece within its batch, or the
 		// batch's own audio where there are none.
 		if times[i].ok {
-			word.BoundStartMS, word.BoundEndMS = times[i].start, times[i].end
+			word.BoundStartMS, word.BoundEndMS = times[i].start, times[i].last
 		} else {
 			word.BoundStartMS, word.BoundEndMS = windows[batch][0], windows[batch][1]
 			if k := previous[i]; k >= 0 && times[k].batch == batch {
@@ -205,7 +216,8 @@ func inOrder(pieces []Piece) []bool {
 }
 
 // mapPoint restores a time on the audio sent to the source, through the
-// part it lies in (sent and original parts are the same parts). Where two
+// part it lies in (sent and original parts are the same parts), and gives the
+// index of that part. Where two
 // parts meet, a start belongs to the later and an end to the earlier: the
 // pause between their ranges was not sent. A time in no part (the silence
 // between recordings, or past the end) has no place in a source.
@@ -219,7 +231,7 @@ func mapPoint(sent, original []Part, at int64, end bool) (int64, int, bool) {
 		}
 		source := original[i]
 		length := source.SourceEndMS - source.SourceStartMS
-		return source.SourceStartMS + audio.ScaleMS(at-part.StartMS, length, part.EndMS-part.StartMS), source.Batch, true
+		return source.SourceStartMS + audio.ScaleMS(at-part.StartMS, length, part.EndMS-part.StartMS), i, true
 	}
 	return 0, -1, false
 }

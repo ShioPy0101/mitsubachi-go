@@ -46,6 +46,30 @@ func TestPlaceRestoresTheProviderTimesWithoutChangingThem(t *testing.T) {
 	}
 }
 
+func TestPlaceKeepsAnEndInThePartOfItsStart(t *testing.T) {
+	original := twoRanges()
+	pieces := []Piece{
+		// Ends where the provider starts the next piece, past the seam: the
+		// pause between the ranges was not sent, so the end is not restored
+		// and the word lies within its range.
+		timedPiece("まもなく", 700, 1100),
+		timedPiece("相生", 1100, 1300),
+		// Ends past all the audio sent: the same.
+		timedPiece("です", 1800, 2500),
+	}
+	words := place(pieces, original, original, 1).words[0]
+	want := [][3]int64{{700, 700, 1000}, {5100, 5100, 5300}, {5800, 5800, 6000}}
+	for i, word := range words {
+		if *word.StartMS != want[i][0] || word.BoundStartMS != want[i][1] || word.BoundEndMS != want[i][2] ||
+			*word.ProviderEndMS != *pieces[i].EndMS || (i == 1) != (word.EndMS != nil) {
+			t.Fatalf("word %d: %+v", i, word)
+		}
+	}
+	if *words[1].EndMS != 5300 {
+		t.Fatalf("end within the range: %d", *words[1].EndMS)
+	}
+}
+
 func TestPlaceDoesNotLetOneWrongTimeDiscreditTheOthers(t *testing.T) {
 	original := []Part{{StartMS: 0, EndMS: 10_000, SourceStartMS: 20_000, SourceEndMS: 30_000}}
 	pieces := []Piece{
@@ -123,7 +147,7 @@ func TestPlaceKeepsAWordsEndOnlyWithinItsOwnRecording(t *testing.T) {
 		{StartMS: 1250, EndMS: 2250, SourceStartMS: 7000, SourceEndMS: 8000, Batch: 1},
 	}
 	words := place([]Piece{timedPiece("長い", 900, 1400), {Text: "後", StartMS: at(1500)}}, original, original, 2).words
-	if *words[0][0].StartMS != 900 || words[0][0].EndMS != nil || *words[0][0].ProviderEndMS != 1400 || words[0][0].BoundEndMS != 900 {
+	if *words[0][0].StartMS != 900 || words[0][0].EndMS != nil || *words[0][0].ProviderEndMS != 1400 || words[0][0].BoundEndMS != 1000 {
 		t.Fatalf("word across recordings: %+v", words[0][0])
 	}
 	if *words[1][0].StartMS != 7250 || words[1][0].EndMS != nil {
