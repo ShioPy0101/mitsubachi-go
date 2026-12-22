@@ -16,10 +16,10 @@ type testMedia struct{}
 func (testMedia) Probe(context.Context, string) (audio.Metadata, error) {
 	return audio.Metadata{Duration: time.Second}, nil
 }
-func (testMedia) DetectSilence(context.Context, string, time.Duration, float64, time.Duration, float64) ([]audio.Interval, error) {
+func (testMedia) DetectSilence(context.Context, string, time.Duration, float64, time.Duration) ([]audio.Interval, error) {
 	return nil, nil
 }
-func (testMedia) EncodeMP3(context.Context, string, string, audio.Interval, int, float64) error {
+func (testMedia) EncodeMP3(context.Context, string, string, audio.Interval, int) error {
 	return nil
 }
 
@@ -41,7 +41,7 @@ type pausedMedia struct{ asked *time.Duration }
 func (pausedMedia) Probe(context.Context, string) (audio.Metadata, error) {
 	return audio.Metadata{Duration: 10 * time.Second}, nil
 }
-func (m pausedMedia) DetectSilence(_ context.Context, _ string, _ time.Duration, _ float64, minimum time.Duration, _ float64) ([]audio.Interval, error) {
+func (m pausedMedia) DetectSilence(_ context.Context, _ string, _ time.Duration, _ float64, minimum time.Duration) ([]audio.Interval, error) {
 	*m.asked = minimum
 	all := []audio.Interval{{Start: 0, End: time.Second}, {Start: 2 * time.Second, End: 2300 * time.Millisecond},
 		{Start: 4 * time.Second, End: 6 * time.Second}, {Start: 7 * time.Second, End: 10 * time.Second}}
@@ -53,9 +53,7 @@ func (m pausedMedia) DetectSilence(_ context.Context, _ string, _ time.Duration,
 	}
 	return found, nil
 }
-func (pausedMedia) EncodeMP3(context.Context, string, string, audio.Interval, int, float64) error {
-	return nil
-}
+func (pausedMedia) EncodeMP3(context.Context, string, string, audio.Interval, int) error { return nil }
 
 func TestSilenceDetectionKeepsTheMaterialsAndCutsPausesForRecognition(t *testing.T) {
 	var asked time.Duration
@@ -108,7 +106,7 @@ type featureReader struct {
 	err   error
 }
 
-func (r featureReader) ReadFeatures(context.Context, string, bool, float64) (audio.Features, error) {
+func (r featureReader) ReadFeatures(context.Context, string, bool) (audio.Features, error) {
 	*r.calls++
 	// 10 s: quiet but for speech at 1-4 s and 6-7 s.
 	features := audio.Features{Level: make([]float32, 1000), Flux: make([]float32, 1000)}

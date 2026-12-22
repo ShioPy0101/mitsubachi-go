@@ -276,8 +276,7 @@ func combine(jobs []Job) ([]Part, []int) {
 	for i, job := range jobs {
 		for _, part := range job.Parts {
 			parts = append(parts, Part{StartMS: part.StartMS + offset, EndMS: part.EndMS + offset,
-				SourceStartMS: part.SourceStartMS, SourceEndMS: part.SourceEndMS, SourcePath: job.SourcePath, Batch: i,
-				GainDB: job.VolumeGainDB})
+				SourceStartMS: part.SourceStartMS, SourceEndMS: part.SourceEndMS, SourcePath: job.SourcePath, Batch: i})
 			owners = append(owners, i)
 		}
 		offset += job.DurationMS + GroupPaddingMS

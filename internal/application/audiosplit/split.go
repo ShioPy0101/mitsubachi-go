@@ -13,24 +13,8 @@ import (
 // Media operates on local files staged for the current job.
 type Media interface {
 	Probe(ctx context.Context, source string) (audio.Metadata, error)
-	// DetectSilence and EncodeMP3 apply gainDB, the recording's
-	// normalization gain, to the source as they read it (0: none).
-	DetectSilence(ctx context.Context, source string, duration time.Duration, noiseDB float64, minimumSilence time.Duration, gainDB float64) ([]audio.Interval, error)
-	EncodeMP3(ctx context.Context, source, destination string, interval audio.Interval, bitrateKbps int, gainDB float64) error
-}
-
-// LoudnessReader decodes a source once and measures its loudness.
-type LoudnessReader interface {
-	MeasureLoudness(ctx context.Context, source string) (audio.Loudness, error)
-}
-
-// Volume is how the recording's volume is normalized. GainDB is the gain
-// already chosen for it (by the browser that detected its speech, or by an
-// earlier attempt), to be used as it is; nil when Normalize asks for it to be
-// measured.
-type Volume struct {
-	Normalize bool
-	GainDB    *float64
+	DetectSilence(ctx context.Context, source string, duration time.Duration, noiseDB float64, minimumSilence time.Duration) ([]audio.Interval, error)
+	EncodeMP3(ctx context.Context, source, destination string, interval audio.Interval, bitrateKbps int) error
 }
 
 type Settings struct {
@@ -48,13 +32,11 @@ type Settings struct {
 	// Compression cuts the recognition ranges down further from the source's
 	// acoustic features. It runs only when Recognition is enabled.
 	Compression audio.Compression
-	// Volume normalizes the whole recording, once, before speech detection.
-	Volume Volume
 }
 
 // FeatureReader decodes a source once and computes its acoustic features.
 type FeatureReader interface {
-	ReadFeatures(ctx context.Context, source string, spectral bool, gainDB float64) (audio.Features, error)
+	ReadFeatures(ctx context.Context, source string, spectral bool) (audio.Features, error)
 }
 
 // Segment is a material. Recognition holds its share of the recognition
@@ -83,13 +65,6 @@ type Plan struct {
 	// Compressed tells what the compression of the recognition ranges did;
 	// nil when it did not run.
 	Compressed *Compressed
-	// GainDB is the normalization gain every stage applies to the source:
-	// speech detection, the features, the materials and, after the split,
-	// transcription. nil when the volume is not normalized.
-	GainDB *float64
-	// Loudness is the measurement GainDB came from; nil when the gain was
-	// given (or not normalized).
-	Loudness *audio.Loudness
 }
 
 // Compressed is what the compression stages took off the speech detection's
@@ -104,9 +79,7 @@ type Splitter struct {
 	Media Media
 	// Features reads the source's acoustic features for Compression. Without
 	// it the recognition ranges are the speech detection's.
-	Features FeatureReader
-	// Loudness measures a source whose volume is to be normalized.
-	Loudness     LoudnessReader
+	Features     FeatureReader
 	BeforeEncode func(context.Context) error
 }
 
@@ -121,11 +94,7 @@ func (s Splitter) Plan(ctx context.Context, source string, settings Settings, va
 	if settings.MaximumDuration > 0 && metadata.Duration > settings.MaximumDuration {
 		return Plan{}, fmt.Errorf("source exceeds maximum audio duration")
 	}
-	gain, loudness, err := s.gain(ctx, source, settings.Volume)
-	if err != nil {
-		return Plan{}, err
-	}
-	speech, err := s.detector(settings, vad).Detect(ctx, source, metadata, value(gain))
+	speech, err := s.detector(settings, vad).Detect(ctx, source, metadata)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -146,43 +115,11 @@ func (s Splitter) Plan(ctx context.Context, source string, settings Settings, va
 		return Plan{}, fmt.Errorf("source exceeds maximum segment count")
 	}
 	plan := Plan{Source: metadata, Intervals: intervals,
-		Recognition: audio.RecognitionRanges(intervals, speech.Voiced, settings.Recognition), GainDB: gain, Loudness: loudness}
+		Recognition: audio.RecognitionRanges(intervals, speech.Voiced, settings.Recognition)}
 	if err := s.compress(ctx, source, settings, &plan); err != nil {
 		return Plan{}, err
 	}
 	return plan, nil
-}
-
-// gain is the recording's normalization gain: the one given, or else one
-// measured from the whole source before anything else reads it. The same
-// source always measures the same, so a split that goes on after an
-// interruption makes the same audio even without the given gain.
-func (s Splitter) gain(ctx context.Context, source string, volume Volume) (*float64, *audio.Loudness, error) {
-	if given := volume.GainDB; given != nil {
-		if !audio.ValidGain(*given) {
-			return nil, nil, fmt.Errorf("invalid volume gain")
-		}
-		return given, nil, nil
-	}
-	if !volume.Normalize {
-		return nil, nil, nil
-	}
-	if s.Loudness == nil {
-		return nil, nil, fmt.Errorf("volume normalization is not available")
-	}
-	loudness, err := s.Loudness.MeasureLoudness(ctx, source)
-	if err != nil {
-		return nil, nil, err
-	}
-	gain := audio.NormalizationGain(loudness)
-	return &gain, &loudness, nil
-}
-
-func value(gain *float64) float64 {
-	if gain == nil {
-		return 0
-	}
-	return *gain
 }
 
 // compress cuts the recognition ranges down with the enabled compression
@@ -194,7 +131,7 @@ func (s Splitter) compress(ctx context.Context, source string, settings Settings
 		return nil
 	}
 	started := time.Now()
-	features, err := s.Features.ReadFeatures(ctx, source, compression.Stationary.Enabled, value(plan.GainDB))
+	features, err := s.Features.ReadFeatures(ctx, source, compression.Stationary.Enabled)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -219,7 +156,7 @@ func (s Splitter) Encode(ctx context.Context, source, stagingDir string, plan Pl
 	segments := make([]Segment, 0, end-first)
 	for i := first; i < end; i++ {
 		destination := filepath.Join(stagingDir, fmt.Sprintf("segment_%04d.mp3", i+1))
-		if err := s.Media.EncodeMP3(ctx, source, destination, plan.Intervals[i], bitrateKbps, value(plan.GainDB)); err != nil {
+		if err := s.Media.EncodeMP3(ctx, source, destination, plan.Intervals[i], bitrateKbps); err != nil {
 			return nil, err
 		}
 		segments = append(segments, Segment{Interval: plan.Intervals[i], Path: destination,

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"time"
 
@@ -37,12 +36,6 @@ type SplitOptions struct {
 	// will be sent in, planned from the recognition ranges and sent with the
 	// completion. A Ruby that plans them itself does not ask.
 	PlanTranscription bool `json:"plan_transcription"`
-	// NormalizeVolume brings the whole recording to one loudness before
-	// speech detection. VolumeGainDB is the gain already chosen for it (by
-	// the browser that detected its speech, or reported by an earlier
-	// attempt); without it the worker measures the recording.
-	NormalizeVolume bool     `json:"normalize_volume"`
-	VolumeGainDB    *float64 `json:"volume_gain_db"`
 }
 
 type Job struct {
@@ -61,10 +54,6 @@ type Job struct {
 	// Batches are the planned transcription requests, sent with the
 	// completion when the job asks for them (nil otherwise).
 	Batches []audio.RecognitionBatch
-	// GainDB is the normalization gain the segments were made with, sent
-	// with every part so that Ruby keeps it for transcription (nil when the
-	// volume is not normalized).
-	GainDB *float64
 }
 
 // SplitMetrics are what the split of one source took, for operators to
@@ -82,22 +71,6 @@ type SplitMetrics struct {
 	// Compression is set when the recognition ranges were compressed further
 	// than the speech detection's (see audio.Compression).
 	Compression *CompressionMetrics `json:"compression,omitempty"`
-	// Volume is set when the volume was normalized.
-	Volume *VolumeMetrics `json:"volume,omitempty"`
-}
-
-// VolumeMetrics is the normalization gain and, when this attempt measured
-// it, the loudness it came from.
-type VolumeMetrics struct {
-	GainDB float64 `json:"gain_db"`
-	// Measured is false when the gain was given (by the browser, or kept from
-	// an earlier attempt).
-	Measured       bool     `json:"measured"`
-	IntegratedLUFS *float64 `json:"integrated_lufs,omitempty"`
-	PeakDBFS       *float64 `json:"peak_dbfs,omitempty"`
-	// FloorDBFS is the background's level (nil when the recording has none
-	// but digital silence).
-	FloorDBFS *float64 `json:"floor_dbfs,omitempty"`
 }
 
 // CompressionMetrics is what each stage after the speech detection took off
@@ -208,7 +181,6 @@ func (w Worker) settings(job Job) audiosplit.Settings {
 	if threshold := options.CompressionThresholdDB; threshold != nil && *threshold >= 0 && *threshold <= 80 {
 		settings.Compression.Pauses.BelowSpeechDB = float64(*threshold)
 	}
-	settings.Volume = audiosplit.Volume{Normalize: options.NormalizeVolume, GainDB: options.VolumeGainDB}
 	before, after := options.RecognitionBeforeMS, options.RecognitionAfterMS
 	if before != nil && after != nil && *before >= 0 && *after >= 0 {
 		settings.Recognition = audio.Recognition{Enabled: true,
@@ -242,21 +214,6 @@ func (w Worker) process(ctx context.Context, job Job) error {
 	if job.BrowserVAD != nil {
 		metrics.Detection = "browser_vad"
 	}
-	if gain := plan.GainDB; gain != nil {
-		job.GainDB = gain
-		metrics.Volume = &VolumeMetrics{GainDB: *gain}
-		if loudness := plan.Loudness; loudness != nil {
-			metrics.Volume.Measured = true
-			if loudness.Measured {
-				lufs, peak := round1(loudness.IntegratedLUFS), round1(loudness.PeakDBFS)
-				metrics.Volume.IntegratedLUFS, metrics.Volume.PeakDBFS = &lufs, &peak
-				if !math.IsInf(loudness.FloorDBFS, 0) {
-					floor := round1(loudness.FloorDBFS)
-					metrics.Volume.FloorDBFS = &floor
-				}
-			}
-		}
-	}
 	job.Metrics = metrics
 	if job.SplitOptions != nil && job.SplitOptions.PlanTranscription {
 		job.Batches = planBatches(plan.Recognition, w.BatchMS)
@@ -288,10 +245,6 @@ func (w Worker) process(ctx context.Context, job Job) error {
 		offset += len(part)
 	}
 	return nil
-}
-
-func round1(value float64) float64 {
-	return math.Round(value*10) / 10
 }
 
 // planBatches plans the transcription requests of the recording; an empty,

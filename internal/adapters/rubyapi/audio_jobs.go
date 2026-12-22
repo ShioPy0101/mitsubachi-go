@@ -111,13 +111,6 @@ func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job
 	if err := form.WriteField("intervals", string(raw)); err != nil {
 		return err
 	}
-	// The normalization gain the segments were made with: Ruby keeps it for
-	// transcription, and gives it back to a split that goes on later.
-	if job.GainDB != nil {
-		if err := form.WriteField("volume_gain_db", strconv.FormatFloat(*job.GainDB, 'f', 1, 64)); err != nil {
-			return err
-		}
-	}
 	if job.Metrics != nil && complete {
 		metrics, err := json.Marshal(job.Metrics)
 		if err != nil {

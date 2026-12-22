@@ -22,7 +22,7 @@ func (m speechMedia) Probe(context.Context, string) (audio.Metadata, error) {
 	return audio.Metadata{Codec: "mp3", Duration: time.Duration(m.count*3) * time.Second}, nil
 }
 
-func (m speechMedia) DetectSilence(context.Context, string, time.Duration, float64, time.Duration, float64) ([]audio.Interval, error) {
+func (m speechMedia) DetectSilence(context.Context, string, time.Duration, float64, time.Duration) ([]audio.Interval, error) {
 	silence := make([]audio.Interval, m.count)
 	for i := range silence {
 		start := time.Duration(i*3+1) * time.Second
@@ -31,7 +31,7 @@ func (m speechMedia) DetectSilence(context.Context, string, time.Duration, float
 	return silence, nil
 }
 
-func (speechMedia) EncodeMP3(_ context.Context, _, destination string, _ audio.Interval, _ int, _ float64) error {
+func (speechMedia) EncodeMP3(_ context.Context, _, destination string, _ audio.Interval, _ int) error {
 	return os.WriteFile(destination, []byte("mp3"), 0o600)
 }
 
@@ -44,7 +44,6 @@ type sent struct {
 
 type recordingQueue struct {
 	metrics    *SplitMetrics
-	gains      []*float64
 	batches    []audio.RecognitionBatch
 	segments   []audiosplit.Segment
 	sent       []sent
@@ -68,14 +67,12 @@ func (q *recordingQueue) record(action string, offset *int, segments []audiospli
 	q.segments = append(q.segments, segments...)
 	q.sent = append(q.sent, entry)
 }
-func (q *recordingQueue) Append(_ context.Context, job Job, offset int, segments []audiosplit.Segment) error {
-	q.gains = append(q.gains, job.GainDB)
+func (q *recordingQueue) Append(_ context.Context, _ Job, offset int, segments []audiosplit.Segment) error {
 	q.record("append", &offset, segments)
 	return nil
 }
 func (q *recordingQueue) Complete(_ context.Context, job Job, offset *int, segments []audiosplit.Segment) error {
 	q.metrics, q.batches = job.Metrics, job.Batches
-	q.gains = append(q.gains, job.GainDB)
 	q.record("complete", offset, segments)
 	return nil
 }
@@ -268,7 +265,7 @@ func TestNamingOnlySendsRangesOfTheSourceWithoutEncoding(t *testing.T) {
 
 type noEncoding struct{ speechMedia }
 
-func (noEncoding) EncodeMP3(context.Context, string, string, audio.Interval, int, float64) error {
+func (noEncoding) EncodeMP3(context.Context, string, string, audio.Interval, int) error {
 	return errors.New("a source kept as it is must not be encoded")
 }
 
@@ -287,7 +284,7 @@ func TestCompletionCarriesTheSourceLengthAndTheDetection(t *testing.T) {
 // nothing to take off.
 type flatFeatures struct{}
 
-func (flatFeatures) ReadFeatures(context.Context, string, bool, float64) (audio.Features, error) {
+func (flatFeatures) ReadFeatures(context.Context, string, bool) (audio.Features, error) {
 	features := audio.Features{Level: make([]float32, 360_000), Flux: make([]float32, 360_000)}
 	for i := range features.Level {
 		features.Level[i], features.Flux[i] = -20, 6

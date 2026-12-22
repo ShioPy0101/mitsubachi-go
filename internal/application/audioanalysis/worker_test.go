@@ -81,7 +81,7 @@ func (rangeMedia) Probe(context.Context, string) (audio.Metadata, error) {
 func (rangeMedia) CopyMP3(context.Context, string, string, audio.Interval) error {
 	return errors.New("a range of a source is encoded, not copied")
 }
-func (m rangeMedia) EncodeRangesMP3(_ context.Context, _, destination string, ranges []audio.Interval, _ int, speed audio.PlaybackSpeed, _ float64) (int64, error) {
+func (m rangeMedia) EncodeRangesMP3(_ context.Context, _, destination string, ranges []audio.Interval, _ int, speed audio.PlaybackSpeed) (int64, error) {
 	*m.encoded = append(*m.encoded, ranges...)
 	var duration int64
 	for _, span := range ranges {
@@ -192,35 +192,5 @@ func TestRequestsMadeOfSeveralRangesMapTimesAcrossThem(t *testing.T) {
 	whole := planChunks(nil, 110300*time.Millisecond, 55*time.Second)
 	if len(whole) != 2 || whole[1][0] != (audio.Interval{Start: 55 * time.Second, End: 110300 * time.Millisecond}) {
 		t.Fatalf("whole segment chunks %v", whole)
-	}
-}
-
-// gainMedia is a two-minute source that records the gain it was read with.
-type gainMedia struct {
-	rangeMedia
-	gains *[]float64
-}
-
-func (m gainMedia) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrate int, speed audio.PlaybackSpeed, gain float64) (int64, error) {
-	*m.gains = append(*m.gains, gain)
-	return m.rangeMedia.EncodeRangesMP3(ctx, source, destination, ranges, bitrate, speed, gain)
-}
-
-func TestARangeOfTheRecordingItselfIsReadWithItsGain(t *testing.T) {
-	var encoded []audio.Interval
-	var gains []float64
-	worker := Worker{Media: gainMedia{rangeMedia{encoded: &encoded}, &gains}, Gateway: &chunkGateway{}, Queue: &summaryQueue{authorized: true}}
-	job := Job{ID: 1, Operation: "transcription", SourcePath: "/source.wav", SourceIsOriginal: true, SourceStartMS: 0,
-		DurationMS: 30_000, VolumeGainDB: 6.5}
-	dispatched := false
-	if _, err := worker.transcribe(t.Context(), job, &dispatched); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(gains, []float64{6.5}) {
-		t.Fatalf("read with %v", gains)
-	}
-	job.VolumeGainDB = 40
-	if _, err := worker.transcribe(t.Context(), job, &dispatched); err == nil {
-		t.Fatal("a gain of 40 dB was used")
 	}
 }

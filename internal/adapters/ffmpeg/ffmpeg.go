@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/transcriptionbatch"
@@ -79,15 +78,13 @@ func (t MediaTools) Probe(ctx context.Context, path string) (audio.Metadata, err
 // DetectSilence waits for FFmpeg to finish and discards intervals if decoding failed.
 // The caller supplies a context bounded by the job deadline.
 func (t MediaTools) DetectSilence(ctx context.Context, path string, duration time.Duration, noiseDB float64,
-	minimumSilence time.Duration, gainDB float64) ([]audio.Interval, error) {
-	if !filepath.IsAbs(path) || duration <= 0 || noiseDB < -120 || noiseDB > 0 || math.IsNaN(noiseDB) || minimumSilence <= 0 ||
-		!audio.ValidGain(gainDB) {
+	minimumSilence time.Duration) ([]audio.Interval, error) {
+	if !filepath.IsAbs(path) || duration <= 0 || noiseDB < -120 || noiseDB > 0 || math.IsNaN(noiseDB) || minimumSilence <= 0 {
 		return nil, fmt.Errorf("invalid silence detection settings")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// The threshold is on the normalized audio.
-	filter := gainFilter(gainDB) + fmt.Sprintf("silencedetect=n=%gdB:d=%s", noiseDB, secondsArg(minimumSilence))
+	filter := fmt.Sprintf("silencedetect=n=%gdB:d=%s", noiseDB, secondsArg(minimumSilence))
 	cmd := exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-nostats", "-hide_banner", "-loglevel", "info",
 		"-xerror", "-protocol_whitelist", "file", "-i", path, "-map", "0:a:0", "-af", filter, "-f", "null", "-")
 	log, err := cmd.StderrPipe()
@@ -111,22 +108,15 @@ func (t MediaTools) DetectSilence(ctx context.Context, path string, duration tim
 	return silence, nil
 }
 
-func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, interval audio.Interval, bitrateKbps int, gainDB float64) error {
+func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, interval audio.Interval, bitrateKbps int) error {
 	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || interval.Start < 0 ||
-		interval.End <= interval.Start || bitrateKbps < 8 || bitrateKbps > 320 || !audio.ValidGain(gainDB) {
+		interval.End <= interval.Start || bitrateKbps < 8 || bitrateKbps > 320 {
 		return fmt.Errorf("invalid MP3 encoding settings")
 	}
-	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error",
+	cmd := exec.CommandContext(ctx, t.FFmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
 		"-n", "-xerror", "-protocol_whitelist", "file", "-ss", secondsArg(interval.Start), "-i", source,
-		"-t", secondsArg(interval.End - interval.Start), "-map", "0:a:0", "-map_metadata", "-1"}
-	if gainDB != 0 {
-		// The gain is applied in floating point and the encoder takes it as
-		// it is, so the few samples allowed over the ceiling are not clipped
-		// here. The material keeps its rate and channels.
-		args = append(args, "-af", "aformat=sample_fmts=fltp,"+strings.TrimSuffix(gainFilter(gainDB), ","))
-	}
-	args = append(args, "-c:a", "libmp3lame", "-b:a", strconv.Itoa(bitrateKbps)+"k", "-f", "mp3", destination)
-	cmd := exec.CommandContext(ctx, t.FFmpeg, args...)
+		"-t", secondsArg(interval.End-interval.Start), "-map", "0:a:0", "-map_metadata", "-1",
+		"-c:a", "libmp3lame", "-b:a", strconv.Itoa(bitrateKbps)+"k", "-f", "mp3", destination)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("encode MP3: %w", err)
 	}
@@ -136,11 +126,8 @@ func (t MediaTools) EncodeMP3(ctx context.Context, source, destination string, i
 // EncodeRangesMP3 uses the same sample-aligned 16 kHz PCM composition as
 // Gemini. Whisper sends only one material at a time, so there is one tempo
 // conversion. Return the actual decoded duration for timestamp restoration.
-// gainDB is the recording's normalization gain when source is the recording
-// itself (a material file already has it).
-func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed, gainDB float64) (int64, error) {
-	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || len(ranges) == 0 || !speed.Valid() || bitrateKbps < 8 || bitrateKbps > 320 ||
-		!audio.ValidGain(gainDB) {
+func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) (int64, error) {
+	if !filepath.IsAbs(source) || !filepath.IsAbs(destination) || len(ranges) == 0 || !speed.Valid() || bitrateKbps < 8 || bitrateKbps > 320 {
 		return 0, fmt.Errorf("invalid MP3 encoding settings")
 	}
 	var cursor time.Duration
@@ -152,7 +139,7 @@ func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination str
 		}
 		start, end := interval.Start.Milliseconds(), interval.End.Milliseconds()
 		parts = append(parts, transcriptionbatch.Part{SourcePath: source, StartMS: length,
-			EndMS: length + end - start, SourceStartMS: start, SourceEndMS: end, GainDB: gainDB})
+			EndMS: length + end - start, SourceStartMS: start, SourceEndMS: end})
 		length += end - start
 		cursor = interval.End
 	}
@@ -196,16 +183,6 @@ func (t MediaTools) EncodeRangesMP3(ctx context.Context, source, destination str
 		return 0, fmt.Errorf("encode MP3 ranges: %w", err)
 	}
 	return sentMS, nil
-}
-
-// gainFilter is the filter, followed by a comma, that applies a recording's
-// normalization gain; empty when there is none. One gain for the whole
-// recording changes no sample's time.
-func gainFilter(gainDB float64) string {
-	if gainDB == 0 {
-		return ""
-	}
-	return "volume=" + strconv.FormatFloat(gainDB, 'f', 1, 64) + "dB,"
 }
 
 func secondsArg(duration time.Duration) string {

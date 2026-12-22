@@ -48,7 +48,7 @@ func (t MediaTools) RenderTranscriptionBatch(ctx context.Context, parts []transc
 		}
 		// The ranges of one file sent back to back are read in one decode.
 		last := first + 1
-		for last < len(parts) && parts[last].SourcePath == parts[first].SourcePath && parts[last].GainDB == parts[first].GainDB &&
+		for last < len(parts) && parts[last].SourcePath == parts[first].SourcePath &&
 			parts[last].StartMS == parts[last-1].EndMS && parts[last].SourceStartMS >= parts[last-1].SourceEndMS {
 			last++
 		}
@@ -161,7 +161,7 @@ func (t MediaTools) appendBatchRun(ctx context.Context, pcm *os.File, run []tran
 	defer cancel()
 	cmd := exec.CommandContext(decode, t.FFmpeg, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
 		"-ss", secondsArg(time.Duration(from)*time.Millisecond), "-i", run[0].SourcePath, "-map", "0:a:0",
-		"-af", gainFilter(run[0].GainDB)+fmt.Sprintf("aresample=16000,apad=whole_len=%s,atrim=end_sample=%s", samples, samples),
+		"-af", fmt.Sprintf("aresample=16000,apad=whole_len=%s,atrim=end_sample=%s", samples, samples),
 		"-ac", "1", "-f", "s16le", "pipe:1")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

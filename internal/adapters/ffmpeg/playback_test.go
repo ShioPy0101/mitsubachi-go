@@ -41,7 +41,7 @@ func TestRecognitionPlaybackPreservesPitchAndDuration(t *testing.T) {
 			t.Fatal(err)
 		}
 		whisperPath := filepath.Join(t.TempDir(), "whisper.mp3")
-		whisperDuration, err := media.EncodeRangesMP3(t.Context(), source, whisperPath, []audio.Interval{{End: 2 * time.Second}}, 64, speed, 0)
+		whisperDuration, err := media.EncodeRangesMP3(t.Context(), source, whisperPath, []audio.Interval{{End: 2 * time.Second}}, 64, speed)
 		if err != nil {
 			t.Fatal(err)
 		}

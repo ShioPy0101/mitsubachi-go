@@ -102,7 +102,7 @@ func TestMeasuredRecognitionTimelineAcrossRatesAndCompressedMaterials(t *testing
 			// are used in its independent request.
 			whisper := filepath.Join(dir, fmt.Sprintf("whisper-%v.mp3", speed))
 			sentMS, err := media.EncodeRangesMP3(t.Context(), first, whisper,
-				[]audio.Interval{{Start: 100 * time.Millisecond, End: 500 * time.Millisecond}, {Start: 2100 * time.Millisecond, End: 2500 * time.Millisecond}}, 64, speed, 0)
+				[]audio.Interval{{Start: 100 * time.Millisecond, End: 500 * time.Millisecond}, {Start: 2100 * time.Millisecond, End: 2500 * time.Millisecond}}, 64, speed)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -38,9 +38,6 @@ type Job struct {
 	// RecognitionRanges are the parts of the segment sent for recognition,
 	// in ms from the segment's start. Without them the whole segment is sent.
 	RecognitionRanges [][2]int64 `json:"recognition_ranges,omitempty"`
-	// VolumeGainDB is the recording's normalization gain, sent for a range
-	// of the recording itself: a material file was made with it already.
-	VolumeGainDB float64 `json:"volume_gain_db,omitempty"`
 }
 
 type SpeechSegment struct {
@@ -157,7 +154,7 @@ type Media interface {
 	CopyMP3(ctx context.Context, source, destination string, interval audio.Interval) error
 	// EncodeRangesMP3 joins the ranges of source, in order and without gaps,
 	// into one MP3.
-	EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed, gainDB float64) (int64, error)
+	EncodeRangesMP3(ctx context.Context, source, destination string, ranges []audio.Interval, bitrateKbps int, speed audio.PlaybackSpeed) (int64, error)
 }
 
 // rangeBitrateKbps encodes the chunks read from a range of a source, which may
@@ -253,10 +250,6 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	if !speed.Valid() {
 		return result, errors.New("invalid recognition playback speed")
 	}
-	gain := job.VolumeGainDB
-	if !audio.ValidGain(gain) {
-		return result, errors.New("invalid volume gain")
-	}
 	metadata, err := w.Media.Probe(ctx, job.SourcePath)
 	duration := time.Duration(job.DurationMS) * time.Millisecond
 	offset := time.Duration(job.SourceStartMS) * time.Millisecond
@@ -281,7 +274,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	// A material file sent whole in one request is read as it is; anything
 	// else is cut (and, for ranges, joined) into a temporary MP3.
 	whole := len(chunks) == 1 && len(chunks[0]) == 1 && chunks[0][0] == audio.Interval{End: duration}
-	staged := !whole || ranged || speed.Value() != 1 || gain != 0
+	staged := !whole || ranged || speed.Value() != 1
 	var texts []string
 	path := job.SourcePath
 	if staged {
@@ -300,12 +293,12 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		}
 		sentMS := originalMS
 		if staged {
-			if ranged || len(pieces) > 1 || recognition != nil || speed.Value() != 1 || gain != 0 {
+			if ranged || len(pieces) > 1 || recognition != nil || speed.Value() != 1 {
 				inSource := make([]audio.Interval, len(pieces))
 				for j, piece := range pieces {
 					inSource[j] = audio.Interval{Start: offset + piece.Start, End: offset + piece.End}
 				}
-				sentMS, err = w.Media.EncodeRangesMP3(ctx, job.SourcePath, path, inSource, rangeBitrateKbps, speed, gain)
+				sentMS, err = w.Media.EncodeRangesMP3(ctx, job.SourcePath, path, inSource, rangeBitrateKbps, speed)
 			} else {
 				err = w.Media.CopyMP3(ctx, job.SourcePath, path, pieces[0])
 			}
