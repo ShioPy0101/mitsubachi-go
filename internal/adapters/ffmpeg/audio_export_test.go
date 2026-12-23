@@ -42,7 +42,7 @@ func TestExportDisjointSourceRanges(t *testing.T) {
 			}
 			var target bytes.Buffer
 			ranges := []audio.Interval{{Start: time.Second, End: 2 * time.Second}, {Start: 6 * time.Second, End: 7500 * time.Millisecond}}
-			if err = media.Export(ctx, src, meta, ranges, &target); err != nil {
+			if err = media.Export(ctx, src, meta, ranges, 0, &target); err != nil {
 				t.Fatal(err)
 			}
 			output := filepath.Join(root, "output."+caseInfo.format)
@@ -83,12 +83,12 @@ func TestExportStopsOnCancellationAndDecodeFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var output bytes.Buffer
-	if err := media.Export(ctx, source, meta, ranges, &output); err == nil {
+	if err := media.Export(ctx, source, meta, ranges, 0, &output); err == nil {
 		t.Fatal("missing source was accepted")
 	}
 	cancelled, stop := context.WithCancel(ctx)
 	stop()
-	if err := media.Export(cancelled, source, meta, ranges, &output); err == nil {
+	if err := media.Export(cancelled, source, meta, ranges, 0, &output); err == nil {
 		t.Fatal("cancelled export succeeded")
 	}
 	files, err := os.ReadDir(dir)
@@ -143,10 +143,72 @@ func TestExportSeeksNearEndOfSixHourSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	if err = media.Export(ctx, path, meta, []audio.Interval{{Start: 6*time.Hour - time.Second, End: 6 * time.Hour}}, &output); err != nil {
+	if err = media.Export(ctx, path, meta, []audio.Interval{{Start: 6*time.Hour - time.Second, End: 6 * time.Hour}}, 0, &output); err != nil {
 		t.Fatal(err)
 	}
 	if output.Len() == 0 || output.Len() > 100000 {
 		t.Fatalf("unexpected output size %d", output.Len())
+	}
+}
+
+// The gain of the automatic playback volume is one value for the recording,
+// applied alike to every interval exported.
+func TestExportAppliesOneGainToEveryInterval(t *testing.T) {
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	probe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe unavailable")
+	}
+	media := MediaTools{FFmpeg: ff, FFprobe: probe}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	src := filepath.Join(root, "source.wav")
+	// A quiet tone (peak 0.2) from 0 to 2 s, a louder one (peak 0.4) from 2 to 4 s (lavfi sine peaks at 1/8).
+	if data, err := exec.CommandContext(ctx, ff, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-filter_complex",
+		"[0]volume=1.6[a];[1]volume=3.2[b];[a][b]concat=n=2:v=0:a=1", "-c:a", "pcm_s16le", src).CombinedOutput(); err != nil {
+		t.Fatalf("fixture: %v %s", err, data)
+	}
+	meta, err := media.Probe(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peak := func(gain float64, ranges []audio.Interval) float64 {
+		var target bytes.Buffer
+		if err := media.Export(ctx, src, meta, ranges, gain, &target); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, ff, "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "pipe:1")
+		cmd.Stdin = &target
+		decoded, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		maximum := 0
+		for i := 0; i+1 < len(decoded); i += 2 {
+			v := int(int16(binary.LittleEndian.Uint16(decoded[i:])))
+			if v < 0 {
+				v = -v
+			}
+			maximum = max(maximum, v)
+		}
+		return float64(maximum) / 32768
+	}
+	first := []audio.Interval{{Start: 500 * time.Millisecond, End: 1500 * time.Millisecond}}
+	both := append(first, audio.Interval{Start: 2500 * time.Millisecond, End: 3500 * time.Millisecond})
+	if p := peak(0, first); p < 0.19 || p > 0.21 {
+		t.Fatalf("unchanged peak %.3f", p)
+	}
+	// +6 dB doubles the amplitude of each interval: the quiet one is not raised
+	// more than the loud one (no per-interval normalization).
+	if p := peak(6, first); p < 0.38 || p > 0.42 {
+		t.Fatalf("quiet interval with gain %.3f", p)
+	}
+	if p := peak(6, both); p < 0.76 || p > 0.84 {
+		t.Fatalf("both intervals with gain %.3f", p)
 	}
 }

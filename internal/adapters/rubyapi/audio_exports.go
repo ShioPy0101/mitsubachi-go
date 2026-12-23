@@ -15,6 +15,8 @@ type AudioExport struct {
 	SourceDurationMS int64      `json:"source_duration_ms"`
 	Filename         string     `json:"filename"`
 	JobID            int64      `json:"job_id"`
+	// GainDB is the automatic playback volume of the whole recording (0-30 dB, 0 = unchanged).
+	GainDB float64 `json:"gain_db"`
 }
 
 func (c *Client) ClaimAudioExport(ctx context.Context, token string) (AudioExport, error) {
@@ -33,6 +35,6 @@ func (c *Client) ClaimAudioExport(ctx context.Context, token string) (AudioExpor
 	var reply struct {
 		Data AudioExport `json:"data"`
 	}
-	err = json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&reply)
+	err = json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&reply)
 	return reply.Data, err
 }
