@@ -7,7 +7,7 @@ import (
 )
 
 // A part's ends fade in and out over 3 ms, so that the step between two cut
-// parts does not click; the rest, its length and its activity are unchanged.
+// parts does not click; the rest and its length are unchanged.
 func TestPartsFadeAtTheirEnds(t *testing.T) {
 	const samples = 20 * pcmSamplesPerMS
 	source := make([]byte, samples*2)
@@ -15,9 +15,8 @@ func TestPartsFadeAtTheirEnds(t *testing.T) {
 		binary.LittleEndian.PutUint16(source[i*2:], uint16(int16(10000)))
 	}
 	var out bytes.Buffer
-	activity, err := copyPart(bytes.NewReader(source), &out, 20)
-	if err != nil || out.Len() != len(source) || !activity.Audible || activity.FirstMS != 0 || activity.LastMS != 20 {
-		t.Fatalf("copy: %d bytes, %+v, %v", out.Len(), activity, err)
+	if err := copyPart(bytes.NewReader(source), &out, 20); err != nil || out.Len() != len(source) {
+		t.Fatalf("copy: %d bytes, %v", out.Len(), err)
 	}
 	sample := func(i int) int16 { return int16(binary.LittleEndian.Uint16(out.Bytes()[i*2:])) }
 	if sample(0) != 0 || sample(samples-1) != 0 {
