@@ -445,6 +445,22 @@ func (s Store) RecordProviderPosts(ctx context.Context, job collectionreview.Job
 	return err
 }
 
+// RecordProviderResponse keeps an HTTP 2xx answer of the provider that could
+// not be used, as received, on the first review of the request.
+func (s Store) RecordProviderResponse(ctx context.Context, job collectionreview.Job, stage string, failure audioanalysis.Failure) error {
+	_, err := s.Exec(ctx, `
+		INSERT INTO ai_audit_events (organization_id, actor_user_id, audio_job_id, event, operation, details, created_at)
+		SELECT job.organization_id, membership.user_id, job.id, 'provider_response', 'collection_review',
+		    jsonb_strip_nulls(jsonb_build_object('stage', NULLIF($2::text, ''), 'gateway_request_id', NULLIF($3::text, ''),
+		        'model', NULLIF($4::text, ''), 'failure_code', $5::text, 'provider_status', $6::integer,
+		        'provider_response', $7::text)), now()
+		FROM ai_audio_jobs AS job
+		LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
+		WHERE job.id=$1
+	`, job.ID, stage, failure.RequestID, failure.Model, failure.Code, failure.ProviderStatus, failure.ProviderResponse)
+	return err
+}
+
 func (s Store) Checkpoint(ctx context.Context, job collectionreview.Job, input collectionreview.Input, result collectionreview.Result) error {
 	changed, err := s.Exec(ctx, `
 		UPDATE ai_audio_collection_reviews SET state='applying', input=$3, result=$4, updated_at=now()
@@ -476,7 +492,9 @@ func (s Store) Finish(ctx context.Context, job collectionreview.Job, code string
 		var upstream *audioanalysis.GatewayError
 		if errors.As(cause, &upstream) {
 			failure = upstream.Failure
-			failure.ProviderPosts = nil
+			// Both are recorded once for the request (RecordProviderPosts,
+			// RecordProviderResponse), not on every review it carried.
+			failure.ProviderPosts, failure.ProviderResponse = nil, ""
 			failure.Class = audioanalysis.ClassOf(failure)
 		}
 		// A provider failure, or an input the application could not serve,

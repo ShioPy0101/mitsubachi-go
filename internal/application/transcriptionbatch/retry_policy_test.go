@@ -127,7 +127,7 @@ func TestTimingFaultsInAnHTTP200AnswerAreKeptNotFailed(t *testing.T) {
 	}
 }
 
-func TestAProviderAnswerThatCannotBeReadIsSentAgain(t *testing.T) {
+func TestAProviderAnswerThatCannotBeReadIsKeptAndNeverSentAgain(t *testing.T) {
 	queue := &fakeQueue{jobs: []Job{{ID: 2, DurationMS: 10_000, Attempt: 1, SourcePath: "/s", Parts: []audio.RecognitionPart{{EndMS: 10_000, SourceEndMS: 10_000}}}}}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: gatewayFunc(func() (Transcript, error) {
 		return Transcript{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini",
@@ -136,9 +136,11 @@ func TestAProviderAnswerThatCannotBeReadIsSentAgain(t *testing.T) {
 	if _, err := w.RunOne(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(queue.failed) != 1 || !queue.failed[0].Retryable || queue.failed[0].RetryAt == nil ||
-		queue.failed[0].Class != audioanalysis.ClassProviderContract {
-		t.Fatalf("an unreadable answer should be tried again: %+v", queue.failed)
+	// The provider answered HTTP 200: what it answered is not a reason to ask
+	// again, whatever status the Gateway gave the failure.
+	if len(queue.failed) != 1 || queue.failed[0].Retryable || queue.failed[0].RetryAt != nil ||
+		queue.failed[0].Class != audioanalysis.ClassProviderContract || queue.failed[0].TranscriptionRequestID != 1 {
+		t.Fatalf("an unreadable answer must be kept, not tried again: %+v", queue.failed)
 	}
 }
 

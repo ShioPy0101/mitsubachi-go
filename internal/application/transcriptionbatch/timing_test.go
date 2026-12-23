@@ -33,7 +33,7 @@ func TestPlaceRestoresTheProviderTimesWithoutChangingThem(t *testing.T) {
 	}
 	p := place(pieces, sent, original, 1)
 	words := p.words[0]
-	if len(words) != 3 || p.ambiguous[0] {
+	if len(words) != 3 {
 		t.Fatalf("placed: %+v", p)
 	}
 	want := []struct{ start, end int64 }{{200, 400}, {600, 600}, {5000, 5200}}
@@ -171,11 +171,12 @@ func TestPlaceGivesTextBetweenRecordingsToNeitherUnlessTheOrderTells(t *testing.
 	}
 	if !reflect.DeepEqual(texts(p.words[0]), []string{"前", "間", "続き"}) || !reflect.DeepEqual(texts(p.words[1]), []string{"後"}) ||
 		p.words[0][1].Timing != TimingUnordered || *p.words[0][1].ProviderStartMS != 1100 ||
-		!reflect.DeepEqual(p.ambiguous, []bool{true, true}) || !reflect.DeepEqual(texts(p.unplaced), []string{"不明"}) {
+		!reflect.DeepEqual(texts(p.unplaced), []string{"不明"}) {
 		t.Fatalf("placement: %+v", p)
 	}
-	if got := p.superseded(1, "r"); len(got.Words) != 1 || len(got.Unplaced) != 1 || got.RequestID != "r" {
-		t.Fatalf("superseded: %+v", got)
+	// Kept once, with the batches it may belong to.
+	if got := p.unplacedWords(); len(got) != 1 || got[0].Text != "不明" || got[0].Batches != [2]int{0, 1} {
+		t.Fatalf("unplaced: %+v", got)
 	}
 }
 

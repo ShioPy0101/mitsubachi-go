@@ -50,6 +50,18 @@ func (c *Client) ReportBatches(ctx context.Context, reports []transcriptionbatch
 	return nil
 }
 
+// RecordRequest saves a provider request and its HTTP 2xx answer before the
+// answer is used, once for every batch it carried.
+func (c *Client) RecordRequest(ctx context.Context, request transcriptionbatch.ProviderRequest) (int64, error) {
+	var saved struct {
+		ID int64 `json:"id"`
+	}
+	if err := c.bulk(ctx, "requests", request, &saved, 4<<10); err != nil {
+		return 0, err
+	}
+	return saved.ID, nil
+}
+
 func (c *Client) bulk(ctx context.Context, action string, payload, into any, limit int64) error {
 	data, err := json.Marshal(payload)
 	if err != nil {

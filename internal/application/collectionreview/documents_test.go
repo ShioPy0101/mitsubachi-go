@@ -24,6 +24,7 @@ type groupStub struct {
 	requests  []Input
 	reply     func(stage string, documents []Document) (DocumentsResult, error)
 	expired   map[int64]bool
+	answers   []audioanalysis.Failure
 }
 
 type sharedRequest struct {
@@ -70,6 +71,12 @@ func (s *groupStub) SaveProgress(_ context.Context, job Job, _ Input, progress P
 	return nil
 }
 func (s *groupStub) RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error {
+	return nil
+}
+func (s *groupStub) RecordProviderResponse(_ context.Context, _ Job, _ string, failure audioanalysis.Failure) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.answers = append(s.answers, failure)
 	return nil
 }
 func (s *groupStub) Finish(_ context.Context, job Job, code string, _ error) error {
@@ -190,7 +197,7 @@ func TestOneRequestCorrectsAndOrganizesTheMembersRecordingsAndKeepsTheCorrection
 	}
 }
 
-func TestForeignItemsAreIgnoredAndTheFirstCopyOfADocumentIsKept(t *testing.T) {
+func TestForeignItemsAreIgnoredTheFirstCopyIsKeptAndNothingIsSentAgain(t *testing.T) {
 	stub := newGroupStub()
 	calls := 0
 	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
@@ -200,8 +207,8 @@ func TestForeignItemsAreIgnoredAndTheFirstCopyOfADocumentIsKept(t *testing.T) {
 			for i := range result.Documents {
 				switch result.Documents[i].ID {
 				case 1:
-					// Document 1 answers with an item of document 2: ignored,
-					// and its own item is asked for again.
+					// Document 1 answers with an item of document 2: ignored.
+					// Its own item was answered: it keeps its text and name.
 					result.Documents[i].Items[0].ID = 21
 				case 2:
 					// Document 2 is answered twice: the first copy is kept.
@@ -216,8 +223,11 @@ func TestForeignItemsAreIgnoredAndTheFirstCopyOfADocumentIsKept(t *testing.T) {
 	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
-	if len(stub.shared) != 2 || len(stub.shared[1].documents) != 1 || stub.shared[1].documents[0].ID != 1 {
-		t.Fatalf("only review 1 must be sent again: %+v", stub.shared)
+	if len(stub.shared) != 1 {
+		t.Fatalf("an HTTP 2xx answer must not be followed by another request: %+v", stub.shared)
+	}
+	if got := stub.progress[1].Answered; len(got) != 1 || got[0] != 11 {
+		t.Fatalf("the item left out must be kept as answered: %+v", stub.progress[1])
 	}
 	if folder := stub.progress[2].Organization.Folder; folder != nil && *folder == "二度目" {
 		t.Fatalf("a repeated document replaced the first: %q", *folder)
@@ -350,25 +360,62 @@ func TestAnInterruptedReviewDoesNotStopTheOthers(t *testing.T) {
 	}
 }
 
-func TestATruncatedSharedRequestIsSplit(t *testing.T) {
+func TestATruncatedAnswerIsKeptAndNothingIsSentAgain(t *testing.T) {
 	stub := newGroupStub()
 	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
-		if len(documents) > 1 {
-			return DocumentsResult{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Code: "provider_output_truncated"}}
+		return DocumentsResult{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_output_truncated",
+			Class: audioanalysis.ClassProviderContract, GatewayStatus: 422, ProviderStatus: 200, ProviderResponse: `{"candidates":[]}`,
+			RequestID: "0b6c7c43-6f0e-4b8e-9c1a-6a8f2d8b1e11"}}
+	}
+	if _, err := runGroup(t.Context(), worker(stub), stub); err == nil {
+		t.Fatal("expected the reviews to fail")
+	}
+	// One request: not split, not sent again. Its answer is kept once.
+	if len(stub.shared) != 1 || len(stub.answers) != 1 || stub.answers[0].ProviderResponse != `{"candidates":[]}` {
+		t.Fatalf("shared=%+v answers=%+v", stub.shared, stub.answers)
+	}
+	for id := int64(1); id <= 3; id++ {
+		if stub.finished[id] != "review_provider_failed" || len(stub.progress[id].Answered) == 0 {
+			t.Fatalf("review %d: %v %+v", id, stub.finished, stub.progress[id])
 		}
-		return answer(stage, documents)
+	}
+}
+
+func TestADocumentLeftOutOfAnAnswerIsNotSentAgain(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		result, _ := answer(stage, documents)
+		result.Documents = result.Documents[:1]
+		return result, nil
 	}
 	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
-	singles := 0
-	for _, request := range stub.shared {
-		if len(request.documents) == 1 {
-			singles++
-		}
+	if len(stub.shared) != 1 {
+		t.Fatalf("documents left out were sent again: %+v", stub.shared)
 	}
-	if singles != 3 || len(stub.requests) != 0 {
-		t.Fatalf("expected the request to be split down to each recording: %+v", stub.shared)
+	if got := stub.progress[2].Answered; len(got) != 2 || stub.finished[2] != "" || stub.finished[3] != "" {
+		t.Fatalf("progress=%+v finished=%v", stub.progress[2], stub.finished)
+	}
+}
+
+func TestAReviewResumedAfterAFailureDoesNotSendAnsweredItemsAgain(t *testing.T) {
+	stub := newGroupStub()
+	answered, _ := json.Marshal(Progress{Answered: []int64{21}})
+	input, _ := json.Marshal(stub.inputs[2])
+	stub.companion[0].Progress, stub.companion[0].Input = answered, input
+	stub.reply = answer
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range stub.shared {
+		for _, document := range request.documents {
+			for _, item := range document.Items {
+				if item.ID == 21 {
+					t.Fatalf("an answered item was sent again: %+v", request)
+				}
+			}
+		}
 	}
 }
 

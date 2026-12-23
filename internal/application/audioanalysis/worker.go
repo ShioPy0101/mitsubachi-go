@@ -38,6 +38,10 @@ type Job struct {
 	// RecognitionRanges are the parts of the segment sent for recognition,
 	// in ms from the segment's start. Without them the whole segment is sent.
 	RecognitionRanges [][2]int64 `json:"recognition_ranges,omitempty"`
+	// Partial is what an earlier run of this transcription obtained before
+	// it had to wait for a quota: the requests it lists as done were
+	// answered and are not sent again.
+	Partial *Transcript `json:"partial_result,omitempty"`
 }
 
 type SpeechSegment struct {
@@ -59,6 +63,10 @@ type Transcript struct {
 	AudioMS            int64           `json:"audio_ms"`
 	RequestCount       int             `json:"request_count"`
 	Segments           []SpeechSegment `json:"segments,omitempty"`
+	// Chunks is the number of requests the transcription is sent in;
+	// ChunksDone how many of them, in order, were answered.
+	Chunks     int `json:"chunks,omitempty"`
+	ChunksDone int `json:"chunks_done,omitempty"`
 	// SentAudioMS is the audio of the requests that reached (or may have
 	// reached) the provider, as cut here; PrepareMS the time spent cutting
 	// it and TranscribeMS the Gateway calls.
@@ -119,6 +127,13 @@ type Failure struct {
 	RetryAt   *time.Time `json:"retry_at,omitempty"`
 	// SentAudioMS is the audio a failed transcription had already sent.
 	SentAudioMS int64 `json:"sent_audio_ms,omitempty"`
+	// ProviderResponse is the provider's HTTP 2xx answer as received, when it
+	// could not be used. It is kept, never asked for again.
+	ProviderResponse string `json:"provider_response,omitempty"`
+	// Result is what the worker had obtained when the work failed after the
+	// provider answered: a result Ruby refused to save, or the answers to the
+	// requests before the one that failed. It is kept, never asked for again.
+	Result any `json:"result,omitempty"`
 }
 
 type GatewayError struct {
@@ -195,13 +210,21 @@ func (w Worker) RunOne(ctx context.Context) (bool, error) {
 		if summary, ok := result.(Summary); ok {
 			failure.ProviderPosts = summary.ProviderPosts
 		}
+		// The provider answered: what it answered is kept with the failure,
+		// never asked for again.
+		failure.Result = result
+	} else if transcript, ok := result.(Transcript); ok && transcript.RequestCount > 0 {
+		// The requests before the one that failed were answered: keep them.
+		failure.Result = transcript
 	}
 	var gatewayError *GatewayError
 	var allocation *AllocationWait
 	if errors.As(runErr, &gatewayError) {
 		// A quota wait carries its recovery time. Ruby keeps the analysis
 		// queued until then instead of failing it.
+		kept := failure.Result
 		failure = Classify(gatewayError.Failure, runErr, time.Now())
+		failure.Result = kept
 	} else if errors.As(runErr, &allocation) {
 		retryAt, _ := QuotaWait(runErr, time.Now())
 		failure = AllocationFailure(retryAt)
@@ -274,6 +297,15 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	// the source or the material, compressed and encoded into a temporary
 	// MP3. A material file is never sent as it is.
 	var texts []string
+	resumed := 0
+	if partial := job.Partial; partial != nil && partial.Chunks == len(chunks) && partial.ChunksDone > 0 && partial.ChunksDone < len(chunks) {
+		// The requests an earlier run had answered are kept, not sent again.
+		result, resumed = *partial, partial.ChunksDone
+		if result.Transcription != "" {
+			texts = []string{result.Transcription}
+		}
+	}
+	result.Chunks = len(chunks)
 	staging, err := os.MkdirTemp("", "mitsubachi-inference-")
 	if err != nil {
 		return result, err
@@ -281,6 +313,9 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 	defer os.RemoveAll(staging)
 	path := filepath.Join(staging, "chunk.mp3")
 	for i, pieces := range chunks {
+		if i < resumed {
+			continue
+		}
 		preparing := time.Now()
 		var originalMS int64
 		for _, piece := range pieces {
@@ -329,6 +364,8 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 		}
 		if text := strings.TrimSpace(chunk.Transcription); text != "" {
 			texts = append(texts, text)
+			// Kept as it grows, so a later request that fails does not lose it.
+			result.Transcription = strings.Join(texts, "\n")
 		}
 		for _, segment := range chunk.Segments {
 			// Times in the request are mapped back to the segment's timeline.
@@ -341,6 +378,7 @@ func (w Worker) transcribe(ctx context.Context, job Job, dispatched *bool) (Tran
 				result.Segments = append(result.Segments, SpeechSegment{Start: startSeconds, End: endSeconds, Text: segment.Text, SourceRanges: ranges, Estimated: segment.Estimated})
 			}
 		}
+		result.ChunksDone = i + 1
 	}
 	result.Transcription = strings.Join(texts, "\n")
 	result.TimedSpansComplete = true

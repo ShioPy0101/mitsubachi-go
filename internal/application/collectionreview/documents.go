@@ -47,21 +47,25 @@ type member struct {
 	// An answer clears it.
 	failure error
 	left    Left
+	// sent are the items sent in this run, answered or not. An item is
+	// sent once a run: one whose request failed without an answer is sent
+	// again only by a later attempt.
+	sent map[int64]bool
 }
 
 // together corrects and organizes the reviews of one member in shared
 // requests, each recording as its own document. What a request returns for
 // a review is checked against that review's own items, folder and
 // destinations, and saved as its own progress. A recording too long for one
-// request is sent in parts; what a request leaves out is sent again, shared
-// with the others; requests go on while they bring results, and stop after a
-// round that brought nothing twice. Only a quota wait is returned, for every
-// review to wait.
+// request is sent in parts, one per round. An item is sent once: what an
+// HTTP 2xx answer left out or returned unusable is not sent again (it keeps
+// its text and name). Only a quota wait is returned, for every review to
+// wait.
 func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
 	provider := w.AI.(DocumentProvider)
 	members := make([]*member, 0, len(jobs))
 	for _, job := range jobs {
-		m := &member{job: job, left: Left{}}
+		m := &member{job: job, left: Left{}, sent: map[int64]bool{}}
 		members = append(members, m)
 		input, err := w.Files.CollectionInput(ctx, *job)
 		if err != nil || len(input.Items) == 0 {
@@ -76,29 +80,16 @@ func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
 			}
 		}
 	}
-	retried := false
 	for {
+		// Every round sends items not sent before, so the rounds end.
 		packs := pack(members, requestCapacity)
 		if len(packs) == 0 {
 			break
 		}
-		progressed := false
 		for _, p := range packs {
-			saved, err := w.share(ctx, provider, p)
-			if err != nil {
+			if _, err := w.share(ctx, provider, p); err != nil {
 				return members, err
 			}
-			progressed = progressed || saved
-		}
-		if !progressed {
-			// Nothing came back: one more try, then each review keeps what
-			// it has (or reports the provider's failure).
-			if retried {
-				break
-			}
-			retried = true
-		} else {
-			retried = false
 		}
 	}
 	return members, nil
@@ -110,9 +101,13 @@ func (m *member) pending() []Item {
 		return nil
 	}
 	named := editsByID(m.progress.Organization.Items)
+	answered := make(map[int64]bool, len(m.progress.Answered))
+	for _, id := range m.progress.Answered {
+		answered[id] = true
+	}
 	var items []Item
 	for _, item := range m.input.Items {
-		if _, done := named[item.ID]; done {
+		if _, done := named[item.ID]; done || answered[item.ID] || m.sent[item.ID] {
 			continue
 		}
 		work := item
@@ -209,6 +204,9 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 		}
 		live.members = append(live.members, m)
 		live.documents = append(live.documents, p.documents[i])
+		for _, item := range p.documents[i].Items {
+			m.sent[item.ID] = true
+		}
 	}
 	if len(live.members) == 0 {
 		return false, nil
@@ -240,8 +238,18 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 		for _, m := range live.members {
 			m.failure = err
 		}
-		if errors.As(err, &denial) && denial.Failure.Code == "provider_output_truncated" {
-			return w.split(ctx, provider, live)
+		if errors.As(err, &denial) && audioanalysis.ProviderAnswered(denial.Failure) {
+			// An HTTP 2xx answer that could not be used, a cut-off output
+			// included: kept as received, once for the request, and its items
+			// are not sent again.
+			audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = w.Store.RecordProviderResponse(audit, *live.members[0].job, integratedStage, denial.Failure)
+			cancel()
+			for i, m := range live.members {
+				m.answered(live.documents[i])
+				m.saveAnswered(ctx, w.Store, StageRecord{Stage: integratedStage, RequestID: denial.Failure.RequestID,
+					Model: denial.Failure.Model, Documents: len(live.members)})
+			}
 		}
 		return false, nil
 	}
@@ -256,8 +264,13 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 		} else {
 			m.left.add("document_not_returned", 1)
 		}
+		// Items the answer left out keep their text and name: they are
+		// answered, not sent again.
+		m.answered(live.documents[i])
 		if accepted == 0 {
 			unsaved++
+			m.saveAnswered(ctx, w.Store, StageRecord{Stage: integratedStage, RequestID: result.RequestID, Model: result.Model,
+				Documents: len(live.members)})
 			continue
 		}
 		record := StageRecord{Stage: integratedStage, RequestID: result.RequestID, Model: result.Model, Saved: accepted,
@@ -279,33 +292,28 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 	return saved > 0, nil
 }
 
-// split sends a request whose response was cut off again in halves: by
-// recording, or a lone recording by its items.
-func (w Worker) split(ctx context.Context, provider DocumentProvider, p packed) (bool, error) {
-	var halves []packed
-	if len(p.members) > 1 {
-		middle := len(p.members) / 2
-		halves = []packed{
-			{members: p.members[:middle], documents: p.documents[:middle]},
-			{members: p.members[middle:], documents: p.documents[middle:]},
-		}
-	} else if items := p.documents[0].Items; len(items) > 1 {
-		m := p.members[0]
-		middle := len(items) / 2
-		// The second half is sent in a later round, after the first fixed the folder.
-		halves = []packed{{members: p.members, documents: []Document{m.document(items[:middle], true)}}}
-	} else {
-		return false, nil
+// answered notes the items of a document as answered by the provider.
+func (m *member) answered(document Document) {
+	known := make(map[int64]bool, len(m.progress.Answered))
+	for _, id := range m.progress.Answered {
+		known[id] = true
 	}
-	saved := false
-	for _, half := range halves {
-		ok, err := w.share(ctx, provider, half)
-		if err != nil {
-			return saved, err
+	for _, item := range document.Items {
+		if !known[item.ID] {
+			m.progress.Answered = append(m.progress.Answered, item.ID)
 		}
-		saved = saved || ok
 	}
-	return saved, nil
+}
+
+// saveAnswered saves the progress of a member an answer brought nothing to
+// keep, so a later attempt does not send its answered items again.
+func (m *member) saveAnswered(ctx context.Context, store Store, record StageRecord) {
+	if err := store.SaveProgress(ctx, *m.job, m.input, m.progress, record); err != nil {
+		m.dropped = true
+		return
+	}
+	m.job.Progress, _ = json.Marshal(m.progress)
+	m.job.Input, _ = json.Marshal(m.input)
 }
 
 // documentsByID keeps the first document returned for each id: a repeated

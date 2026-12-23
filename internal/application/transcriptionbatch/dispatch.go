@@ -23,6 +23,11 @@ const GroupPaddingMS = 250
 // for any request of the group (quota wait, transient outage) is applied to
 // every batch, so they come back at the same time and can be grouped again.
 //
+// A batch is never sent again because of what an answer held: the first
+// HTTP 2xx answer of the provider is used as it is, and saved before it is
+// used (see keep). A batch leased again with a saved answer takes its share
+// of it without a request.
+//
 // It returns when a provider quota recovers, if a quota wait was reported.
 func (w Worker) runDispatch(ctx context.Context, dispatch Dispatch) (time.Time, error) {
 	r := &reports{started: time.Now()}
@@ -45,6 +50,11 @@ func (w Worker) Dispatch(ctx context.Context, dispatch Dispatch) (time.Time, err
 func (w Worker) send(ctx context.Context, dispatch Dispatch, r *reports) string {
 	jobs := make([]Job, 0, len(dispatch.Batches))
 	for _, job := range dispatch.Batches {
+		if job.Saved != nil {
+			result, failure, err := fromSaved(job)
+			r.add(job, result, failure, err)
+			continue
+		}
 		if err := validateJob(job); err != nil {
 			r.add(job, Result{}, Failure{Reason: "invalid_batch"}, err)
 			continue
@@ -53,6 +63,9 @@ func (w Worker) send(ctx context.Context, dispatch Dispatch, r *reports) string 
 	}
 	switch len(jobs) {
 	case 0:
+		if len(dispatch.Batches) > 0 && dispatch.Batches[0].Saved != nil {
+			return "saved"
+		}
 		return "invalid"
 	case 1:
 		w.runAlone(ctx, jobs[0], r)
@@ -179,90 +192,146 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 			}
 			return "split:above_quota"
 		}
+		kept := w.keepUnusable(ctx, dispatch.ID, jobs, rendered.Parts, parts, rendered.DurationMS(), err)
 		return failAll(func(job Job) Failure {
 			m := measured(job)
 			fail := job.gatewayFailure(err, m.SpeedOutputMS)
 			fail.RenderMS, fail.TranscribeMS, fail.SentAudioMS, fail.RequestAudioMS = m.RenderMS, m.TranscribeMS, m.SentAudioMS, m.RequestAudioMS
 			fail.PlaybackMetrics = m.PlaybackMetrics
+			fail.Kept = kept.of(job, jobs)
 			return fail
 		}, err)
 	}
-	placed := placement{words: make([][]Word, len(jobs)), ambiguous: make([]bool, len(jobs))}
+	placed := placement{words: make([][]Word, len(jobs))}
+	var kept keptRequest
 	if sending {
+		// Each piece goes to the recording it was spoken in. Text that may
+		// belong to more than one is given to none: it is kept once, with the
+		// request. A recording left without text keeps the answer as it is.
 		placed = place(transcript.Pieces, rendered.Parts, parts, len(jobs))
-		// A recording with sound but no text in a shared answer may be
-		// silent, or the provider's answer may not have reached it (it can
-		// stop before the end of a long request). Sent alone, its answer
-		// tells which, so it goes again like ambiguous text.
-		if len(jobs) > 1 {
-			for i := range jobs {
-				if len(placed.words[i]) == 0 && audibleBatch(rendered.Activity, owners, i) {
-					placed.ambiguous[i] = true
-				}
-			}
-		}
+		kept = w.keep(ctx, dispatch.ID, jobs, rendered.Parts, parts, rendered.DurationMS(), transcript, placed)
 	}
-	// One provider request: its usage is counted once, on a batch that keeps
-	// this answer, or on the first one if every batch is sent again.
-	carrier := 0
-	for i := range jobs {
-		if !placed.ambiguous[i] {
-			carrier = i
-			break
-		}
-	}
+	// One provider request: its usage is counted once, on the first batch.
 	shared := Metrics{EstimatedInputTokens: transcript.EstimatedInputTokens, InputTokens: transcript.InputTokens,
 		OutputTokens: transcript.OutputTokens, RequestCount: transcript.RequestCount}
-	outcome := "completed"
 	for i, job := range jobs {
-		if placed.ambiguous[i] {
-			continue
-		}
-		result := placed.result(i, transcript, rendered, parts)
+		result := placed.result(i, transcript, rendered.Parts, parts, rendered.DurationMS())
 		result.Quiet = !sending
 		result.Metrics = measured(job)
 		result.GatewayRequestID, result.Model = transcript.GatewayRequestID, transcript.Model
+		result.Kept = kept.of(job, jobs)
 		if len(jobs) > 1 {
 			result.DispatchID, result.DispatchSize = dispatch.ID, len(jobs)
 		}
-		if i == carrier {
+		if i == 0 {
 			result.Metrics.addUsage(shared)
 		}
 		r.add(job, result, Failure{}, nil)
 	}
-	for i, job := range jobs {
-		if !placed.ambiguous[i] {
-			continue
-		}
-		// Text that may belong to either of two recordings is given to
-		// neither, and a recording the shared answer left without text is not
-		// taken as silent. Each batch is one recording, so sent alone its text
-		// cannot be ambiguous and its answer is its own: it goes again at
-		// once, keeping its attempt, and is never shared again (Exclusive), so
-		// this happens at most once. What
-		// the shared request answered for it is kept beside the new answer.
-		outcome = "partial:sent_alone"
-		job.Exclusive = true
-		w.runAlone(ctx, job, r)
-		r.amend(job.ID, func(metrics *Metrics, exclusive *bool, superseded **Superseded) {
-			*exclusive = true
-			*superseded = placed.superseded(i, transcript.GatewayRequestID)
-			if i == carrier {
-				metrics.addUsage(shared)
-			}
-		})
-	}
-	return outcome
+	return "completed"
 }
 
-// audibleBatch reports whether any part of batch i had sound.
-func audibleBatch(activity []Activity, owners []int, i int) bool {
-	for part, owner := range owners {
-		if owner == i && activity[part].Audible {
-			return true
-		}
+// keptRequest is a provider request saved with Ruby (id), or, when Ruby
+// could not save it, the request to carry on the first outcome.
+type keptRequest struct {
+	id      int64
+	request *ProviderRequest
+}
+
+// of is what job's outcome says of the saved request.
+func (k keptRequest) of(job Job, jobs []Job) Kept {
+	if k.id != 0 {
+		return Kept{TranscriptionRequestID: k.id}
 	}
-	return false
+	if k.request != nil && job.ID == jobs[0].ID {
+		return Kept{Request: k.request}
+	}
+	return Kept{}
+}
+
+// keep saves the provider's HTTP 2xx answer with Ruby, once for the whole
+// request, before the outcomes are reported: whatever fails after it, the
+// answer is not lost, and a batch leased again takes its share of it
+// instead of asking the provider again.
+func (w Worker) keep(ctx context.Context, dispatchID string, jobs []Job, sent, original []Part, requestMS int64,
+	transcript Transcript, placed placement) keptRequest {
+	times := "provider"
+	if transcript.Corrected {
+		times = "gateway"
+	}
+	pieces := transcript.Pieces
+	if pieces == nil {
+		pieces = []Piece{}
+	}
+	return w.record(ctx, ProviderRequest{DispatchID: dispatchID, GatewayRequestID: transcript.GatewayRequestID,
+		Model: transcript.Model, RequestMS: requestMS, Parts: savedParts(sent, original),
+		Response: &SavedTranscript{Pieces: pieces, NoSpeech: transcript.NoSpeech, ProviderTimes: times},
+		Unplaced: placed.unplacedWords()}, jobs)
+}
+
+// keepUnusable saves an HTTP 2xx answer that could not be used, as received,
+// once for the request. Nothing else is kept for another kind of failure.
+func (w Worker) keepUnusable(ctx context.Context, dispatchID string, jobs []Job, sent, original []Part, requestMS int64, err error) keptRequest {
+	var rejection *audioanalysis.GatewayError
+	if !errors.As(err, &rejection) || !audioanalysis.ProviderAnswered(rejection.Failure) {
+		return keptRequest{}
+	}
+	failure := rejection.Failure
+	return w.record(ctx, ProviderRequest{DispatchID: dispatchID, GatewayRequestID: failure.RequestID, Model: failure.Model,
+		RequestMS: requestMS, Parts: savedParts(sent, original),
+		Unusable: &UnusableAnswer{ProviderStatus: failure.ProviderStatus, FailureCode: failure.Code, Body: failure.ProviderResponse}}, jobs)
+}
+
+func (w Worker) record(ctx context.Context, request ProviderRequest, jobs []Job) keptRequest {
+	for _, job := range jobs {
+		request.Leases = append(request.Leases, RequestLease{ID: job.ID, Token: job.Token})
+	}
+	saving, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	id, err := w.Queue.RecordRequest(saving, request)
+	if err != nil || id <= 0 {
+		slog.Warn("provider answer not saved before use; it goes with the outcome", "dispatch_id", request.DispatchID,
+			"batch_count", len(jobs), "error", err)
+		return keptRequest{request: &request}
+	}
+	return keptRequest{id: id}
+}
+
+// fromSaved gives a batch leased again its share of the saved answer to the
+// request that carried it. Nothing is sent.
+func fromSaved(job Job) (Result, Failure, error) {
+	saved := job.Saved
+	if err := validateSaved(saved); err != nil {
+		return Result{}, Failure{Reason: "invalid_saved_response", Class: audioanalysis.ClassInternal}, err
+	}
+	sent, original := restoredParts(saved.Parts)
+	transcript := Transcript{Pieces: saved.Response.Pieces, NoSpeech: saved.Response.NoSpeech,
+		Corrected: saved.Response.ProviderTimes == "gateway"}
+	placed := place(transcript.Pieces, sent, original, saved.BatchCount)
+	result := placed.result(saved.Position, transcript, sent, original, saved.RequestMS)
+	result.GatewayRequestID, result.Model = saved.GatewayRequestID, saved.Model
+	result.TranscriptionRequestID = saved.ID
+	return result, Failure{}, nil
+}
+
+// validateSaved checks a saved request as Ruby gave it back: parts in order
+// on the audio sent, each of a batch of the request.
+func validateSaved(saved *SavedResponse) error {
+	if saved.ID <= 0 || saved.BatchCount <= 0 || saved.Position < 0 || saved.Position >= saved.BatchCount || len(saved.Parts) == 0 {
+		return errors.New("invalid saved transcription request")
+	}
+	var end int64
+	for _, part := range saved.Parts {
+		if part.Batch < 0 || part.Batch >= saved.BatchCount || part.SentStartMS < end || part.SentEndMS <= part.SentStartMS ||
+			part.SourceEndMS <= part.SourceStartMS {
+			return errors.New("invalid saved transcription part")
+		}
+		end = part.SentEndMS
+	}
+	if end > saved.RequestMS {
+		return errors.New("invalid saved transcription request length")
+	}
+	return nil
 }
 
 // combine lays the batches end to end on one request's timeline, with

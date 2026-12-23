@@ -319,11 +319,11 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 			MaximumAudioMS    int64                        `json:"maximum_audio_ms"`
 			RetryAfterSeconds int                          `json:"retry_after_seconds"`
 			ProviderPosts     []audioanalysis.ProviderPost `json:"provider_posts"`
+			ProviderResponse  string                       `json:"provider_response"`
 		}
-		errorLimit := int64(4 << 10)
-		if canHavePosts {
-			errorLimit = limit
-		}
+		// An error may carry the provider's answer as received (an HTTP 2xx
+		// answer that could not be used): it is read whole, like a result.
+		errorLimit := limit
 		authStatus := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
 		if authStatus && !c.devkit {
 			errorLimit = 4 << 10
@@ -364,6 +364,9 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 			case wire.FailureSource == "gemini" || wire.FailureSource == "workers_ai":
 				failure.Source, failure.Code, failure.ProviderStatus = wire.FailureSource, wire.FailureCode, wire.ProviderStatus
 				failure.ProviderRPCStatus = wire.ProviderRPCStatus
+				if audioanalysis.ProviderAnswered(failure) {
+					failure.ProviderResponse = wire.ProviderResponse
+				}
 				if wire.RetryAfterSeconds > 0 && wire.RetryAfterSeconds <= 301 {
 					failure.RetryAfterSeconds = wire.RetryAfterSeconds
 				}

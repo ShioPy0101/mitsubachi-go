@@ -12,6 +12,10 @@ import (
 type Progress struct {
 	Syntax       []Edit `json:"syntax"`
 	Organization Result `json:"organization"`
+	// Answered are the items sent in a request the provider answered with
+	// HTTP 2xx, whether or not the answer held a usable result for them.
+	// They are never sent again.
+	Answered []int64 `json:"answered,omitempty"`
 }
 
 // Left counts the values of a provider's answer that were not used, by
