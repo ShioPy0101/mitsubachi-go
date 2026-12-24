@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -315,5 +318,45 @@ func TestAnUnusableHTTP2xxAnswerIsKeptWholeAndNotRetried(t *testing.T) {
 	_, err = client.TranscribeBatch(t.Context(), nil, nil, nil)
 	if !errors.As(err, &denial) || denial.Failure.ProviderResponse != "" || !audioanalysis.Transient(err) {
 		t.Fatalf("%+v, err=%v", denial, err)
+	}
+}
+
+func TestDecideStationsSendsTheWholeResultAndKeepsSearchFailuresRetryable(t *testing.T) {
+	status, reply := http.StatusOK, `{"request_id":"00000000-0000-4000-8000-000000000001","model":"gemini-decision-2","skipped":null,
+		"decisions":[{"mention_ids":[1],"text":"鶴ガ","outcome":"replaced","station_id":7880,"station_name":"敦賀","probability":0.9}],
+		"patches":[{"item_id":null,"field":"folder_title","before":"鶴ガ","occurrence":1,"after":"敦賀","mention_id":1,"station_id":7880}],
+		"usage":{"input_tokens":5,"output_tokens":0}}`
+	var path, body string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent, _ := io.ReadAll(r.Body)
+		path, body = r.URL.Path, string(sent)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, reply)
+	}))
+	defer server.Close()
+	origin, _ := url.Parse(server.URL)
+	client := &Client{origin: origin, http: server.Client()}
+	question := collectionreview.StationQuestion{ID: 7, Items: []collectionreview.StationItem{{ID: 1, Text: "鶴ガです", Entities: []string{}, Keywords: []string{}}},
+		Mentions: []collectionreview.StationMention{{ID: 1, ItemID: 1, Text: "鶴ガ", Role: "next_stop"}}}
+	answer, err := client.DecideStations(t.Context(), question)
+	if err != nil || path != "/v1/station-decisions" || answer.Model != "gemini-decision-2" || answer.Usage.InputTokens != 5 || answer.Skipped != "" ||
+		len(answer.Patches) != 1 || answer.Patches[0].ItemID != nil || answer.Patches[0].After != "敦賀" || *answer.Decisions[0].StationName != "敦賀" {
+		t.Fatalf("%s %+v %v", path, answer, err)
+	}
+	// The Gateway requires every field, null when there is no value.
+	want := `{"document_id":7,"folder_title":null,"document_summary":null,"items":[{"id":1,"text":"鶴ガです","title":null,"summary":null,"formatted":null,"entities":[],"keywords":[]}],` +
+		`"mentions":[{"id":1,"item_id":1,"text":"鶴ガ","original":null,"reading":null,"role":"next_stop","route":null}]}`
+	if body != want {
+		t.Fatalf("body %s", body)
+	}
+
+	for code, transient := range map[string]bool{"station_search_failed": true, "station_index_not_configured": false} {
+		class := map[bool]string{true: "network", false: "internal"}[transient]
+		status, reply = http.StatusServiceUnavailable, `{"error":"station_search_unavailable","failure_source":"gateway","failure_code":"`+code+`","failure_class":"`+class+`"}`
+		_, err = client.DecideStations(t.Context(), question)
+		var rejection *audioanalysis.GatewayError
+		if !errors.As(err, &rejection) || rejection.Failure.Code != code || !rejection.RejectedBeforeInference || audioanalysis.Transient(err) != transient {
+			t.Fatalf("%s: %+v", code, err)
+		}
 	}
 }

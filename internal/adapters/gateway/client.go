@@ -23,6 +23,7 @@ var requestIDPattern = regexp.MustCompile(`^[0-9a-fA-F-]{36}$`)
 var productionTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 const collectionPath = "/v1/collection-reviews"
+const stationPath = "/v1/station-decisions"
 const batchPath = "/v1/batch-transcriptions"
 const quotaCheckPath = "/v1/quota/checks"
 const quotaPath = "/v1/quota"
@@ -132,6 +133,21 @@ func (c *Client) ReviewDocuments(ctx context.Context, stage string, documents []
 	}
 	result.Model = audioanalysis.CleanModel(result.Model)
 	return result, err
+}
+
+// DecideStations asks for the station names of one recording's finished text.
+func (c *Client) DecideStations(ctx context.Context, question collectionreview.StationQuestion) (collectionreview.StationAnswer, error) {
+	var answer collectionreview.StationAnswer
+	body, err := json.Marshal(question)
+	if err != nil {
+		return answer, err
+	}
+	err = c.request(ctx, stationPath, "application/json", body, &answer)
+	if !requestIDPattern.MatchString(answer.RequestID) {
+		answer.RequestID = ""
+	}
+	answer.Model = audioanalysis.CleanModel(answer.Model)
+	return answer, err
 }
 
 func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []transcriptionbatch.Part, activity []transcriptionbatch.Activity) (transcriptionbatch.Transcript, error) {
@@ -298,7 +314,7 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 	// not refused for its size. The batch bound covers the Gateway's 12 MB
 	// provider answer re-encoded as words.
 	limit := int64(128 << 10)
-	canHavePosts := path == collectionPath || path == "/v1/summaries"
+	canHavePosts := path == collectionPath || path == stationPath || path == "/v1/summaries"
 	if canHavePosts || path == batchPath {
 		limit = 32 << 20
 	}
@@ -354,7 +370,7 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 				rejected = true
 			case wire.Error == "usage_limit" || wire.Error == "development_limit" || wire.Error == "request_above_quota" ||
 				wire.Error == "quota_not_configured" || wire.Error == "meter_unavailable" || wire.Error == "inference_paused" ||
-				wire.Error == "development_settings_unavailable":
+				wire.Error == "development_settings_unavailable" || wire.Error == "station_search_unavailable":
 				// The Gateway refused before calling any provider.
 				failure.Code = wire.Error
 				if wire.FailureSource == "gateway" && wire.FailureCode != "" {

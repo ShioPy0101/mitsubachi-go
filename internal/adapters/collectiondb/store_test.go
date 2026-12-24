@@ -357,8 +357,8 @@ func TestCollectionQueue(t *testing.T) {
 	if err != nil || job == nil || !job.TwoStage {
 		t.Fatalf("queued group summaries did not become eligible: %+v %v", job, err)
 	}
-	progress := collectionreview.Progress{Syntax: []collectionreview.Edit{{ID: 11}, {ID: 12}}}
-	record := collectionreview.StageRecord{Stage: "syntax", RequestID: "", Saved: 2, Documents: 3, Primary: true,
+	progress := collectionreview.Progress{Text: collectionreview.TextProgress{Items: []collectionreview.Edit{{ID: 11}, {ID: 12}}, Complete: true}}
+	record := collectionreview.StageRecord{Stage: "text", RequestID: "", Saved: 2, Documents: 3, Primary: true,
 		Usage: &collectionreview.Usage{InputTokens: 120, OutputTokens: 40}}
 	if err := store.SaveProgress(ctx, *job, collectionreview.Input{Snapshot: "test"}, progress, record); err != nil {
 		t.Fatal(err)
@@ -369,9 +369,9 @@ func TestCollectionQueue(t *testing.T) {
 	execute(`SELECT retry_ai_audio_collection_review(1); UPDATE ai_audio_analyses SET summary_state='queued' WHERE ai_audio_segment_id IN (11,12)`)
 	job, err = claim(ctx, store)
 	if err != nil || job == nil || !job.TwoStage || len(job.Progress) == 0 || len(job.Plan) != 0 {
-		t.Fatalf("syntax progress not available after retry: %+v %v", job, err)
+		t.Fatalf("text checkpoint not available after retry: %+v %v", job, err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='stage_saved' AND details->>'stage'='syntax'
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='stage_saved' AND details->>'stage'='text'
 		AND details->>'aggregate_size'='3' AND details->>'request_count'='1' AND details->>'input_tokens'='120' AND details->>'output_tokens'='40'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("saved stage audit missing: %d %v", count, err)
 	}
