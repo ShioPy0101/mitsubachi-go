@@ -71,10 +71,15 @@ type Edit struct {
 	ID        int64    `json:"id"`
 	// Model is the model whose answer named and summarized the item; empty
 	// for an item that kept its name and text.
-	Model   string   `json:"model,omitempty"`
-	Text    *string  `json:"text"`
-	Title   *string  `json:"title"`
-	Changes []Change `json:"changes"`
+	Model string  `json:"model,omitempty"`
+	Text  *string `json:"text"`
+	Title *string `json:"title"`
+	// TextModelText is the transcript as the text model corrected it, before
+	// station names were decided. Rails keeps it for the history shown to
+	// system administrators. Only a plan has it, and only for an item the
+	// text model answered.
+	TextModelText *string  `json:"text_model_text,omitempty"`
+	Changes       []Change `json:"changes"`
 	// Breaks are the units (numbered from 1) where a sentence starts.
 	Breaks []int `json:"breaks,omitempty"`
 }

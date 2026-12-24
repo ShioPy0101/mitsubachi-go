@@ -441,6 +441,8 @@ func (m *member) result() Result {
 		if !ok {
 			missing++
 			edit = organize(item, Edit{ID: item.ID}, Left{})
+		} else if corrected := correctedText(item, edit); corrected != "" {
+			edit.TextModelText = &corrected
 		}
 		final.Items = append(final.Items, edit)
 	}

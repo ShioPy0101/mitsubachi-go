@@ -247,6 +247,9 @@ func TestForeignItemsAreIgnoredTheFirstCopyIsKeptAndNothingIsSentAgain(t *testin
 	if len(stub.shared) != 1 {
 		t.Fatalf("an HTTP 2xx answer must not be followed by another request: %+v", stub.shared)
 	}
+	if stub.plans[1].Items[0].TextModelText != nil {
+		t.Fatal("an item the text model left out has no result of it")
+	}
 	if got := stub.progress[1].Text.Answered; len(got) != 1 || got[0] != 11 {
 		t.Fatalf("the item left out must be kept as answered: %+v", stub.progress[1])
 	}

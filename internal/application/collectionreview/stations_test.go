@@ -76,6 +76,11 @@ func TestDecidedStationNamesReachEveryPartOfThePlan(t *testing.T) {
 		*plan.Folder != "敦賀駅放送" || *plan.DocumentSummary != "敦賀到着の放送" || strings.Join(item.Entities, ",") != "敦賀" || strings.Join(item.Keywords, ",") != "敦賀" {
 		t.Fatalf("station name missing somewhere: %+v %+v", plan, item)
 	}
+	// The text model's own correction is kept beside the final text, also for
+	// an item whose stations did not change.
+	if *item.TextModelText != "次は鶴ガです" || plan.Items[1].Text != nil || *plan.Items[1].TextModelText != "福井行きです" {
+		t.Fatalf("text model's result: %+v", plan.Items)
+	}
 	// Both stages' corrections are changes of the original transcript.
 	if len(item.Changes) != 2 || item.Changes[0].Reason != "表記" || item.Changes[1].Before != "鶴ガ" || item.Changes[1].After != "敦賀" {
 		t.Fatalf("changes: %+v", item.Changes)
@@ -174,6 +179,9 @@ func TestARecordingWithoutStationNamesFinishesWithoutADecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	progress := stub.progress[1]
+	if got := stub.plans[1].Items[0].TextModelText; got == nil || *got != "新得です" {
+		t.Fatalf("a skipped decision keeps the text model's result: %v", got)
+	}
 	if !progress.Text.Complete || progress.Stations == nil || progress.Stations.Skipped != "no_station_names" || stub.finished[1] != "" || len(stub.records[1]) != 1 {
 		t.Fatalf("progress %+v", progress)
 	}
