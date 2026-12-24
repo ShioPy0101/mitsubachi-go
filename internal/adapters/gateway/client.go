@@ -121,9 +121,9 @@ func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.In
 
 // ReviewDocuments sends one stage of several recordings of one member as
 // independent documents in one request.
-func (c *Client) ReviewDocuments(ctx context.Context, stage string, documents []collectionreview.Document) (collectionreview.DocumentsResult, error) {
+func (c *Client) ReviewDocuments(ctx context.Context, stage string, documents []collectionreview.Document, properNouns bool) (collectionreview.DocumentsResult, error) {
 	var result collectionreview.DocumentsResult
-	body, err := json.Marshal(map[string]any{"stage": stage, "documents": documents})
+	body, err := json.Marshal(map[string]any{"stage": stage, "documents": documents, "proper_noun_correction": properNouns})
 	if err != nil {
 		return result, err
 	}

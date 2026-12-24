@@ -357,6 +357,10 @@ func TestCollectionQueue(t *testing.T) {
 	if err != nil || job == nil || !job.TwoStage {
 		t.Fatalf("queued group summaries did not become eligible: %+v %v", job, err)
 	}
+	// The policy is the one the job was created with; without it, off.
+	if job.ProperNouns {
+		t.Fatal("a job without the setting must not correct proper nouns")
+	}
 	progress := collectionreview.Progress{Text: collectionreview.TextProgress{Items: []collectionreview.Edit{{ID: 11}, {ID: 12}}, Complete: true}}
 	record := collectionreview.StageRecord{Stage: "text", RequestID: "", Saved: 2, Documents: 3, Primary: true,
 		Usage: &collectionreview.Usage{InputTokens: 120, OutputTokens: 40}}
@@ -366,9 +370,10 @@ func TestCollectionQueue(t *testing.T) {
 	if err := store.Finish(ctx, *job, "review_provider_failed", nil); err != nil {
 		t.Fatal(err)
 	}
-	execute(`SELECT retry_ai_audio_collection_review(1); UPDATE ai_audio_analyses SET summary_state='queued' WHERE ai_audio_segment_id IN (11,12)`)
+	execute(`SELECT retry_ai_audio_collection_review(1); UPDATE ai_audio_analyses SET summary_state='queued' WHERE ai_audio_segment_id IN (11,12);
+		UPDATE ai_audio_jobs SET processing_options=processing_options || '{"proper_noun_correction":true}' WHERE id=1`)
 	job, err = claim(ctx, store)
-	if err != nil || job == nil || !job.TwoStage || len(job.Progress) == 0 || len(job.Plan) != 0 {
+	if err != nil || job == nil || !job.TwoStage || !job.ProperNouns || len(job.Progress) == 0 || len(job.Plan) != 0 {
 		t.Fatalf("text checkpoint not available after retry: %+v %v", job, err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=1 AND event='stage_saved' AND details->>'stage'='text'

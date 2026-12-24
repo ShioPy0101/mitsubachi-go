@@ -32,8 +32,9 @@ type groupStub struct {
 }
 
 type sharedRequest struct {
-	stage     string
-	documents []Document
+	stage       string
+	documents   []Document
+	properNouns bool
 }
 
 func (s *groupStub) requestsOf(stage string) []sharedRequest {
@@ -123,9 +124,9 @@ func (s *groupStub) ReviewCollection(_ context.Context, input Input) (Result, er
 	}
 	return result, nil
 }
-func (s *groupStub) ReviewDocuments(_ context.Context, stage string, documents []Document) (DocumentsResult, error) {
+func (s *groupStub) ReviewDocuments(_ context.Context, stage string, documents []Document, properNouns bool) (DocumentsResult, error) {
 	s.mu.Lock()
-	s.shared = append(s.shared, sharedRequest{stage, documents})
+	s.shared = append(s.shared, sharedRequest{stage, documents, properNouns})
 	s.mu.Unlock()
 	return s.reply(stage, documents)
 }

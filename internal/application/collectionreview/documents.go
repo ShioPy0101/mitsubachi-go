@@ -137,9 +137,7 @@ func (m *member) settle() {
 		}
 	}
 	m.progress.Text.Complete = true
-	if len(m.progress.Text.Mentions) == 0 {
-		m.progress.Stations = &StationProgress{Skipped: skippedNoNames}
-	}
+	m.skipStations()
 }
 
 // document is a member's part of a request.
@@ -207,7 +205,9 @@ func pack(members []*member, limit Capacity) []packed {
 			packs = append(packs, packed{members: []*member{m}, documents: []Document{m.document(part, true)}})
 			continue
 		}
-		if len(current.members) == limit.Documents || size+bytes > limit.Bytes || count+len(items) > limit.Items {
+		// The request extracts station names for all of its recordings or none.
+		mixed := len(current.members) > 0 && current.members[0].job.ProperNouns != m.job.ProperNouns
+		if mixed || len(current.members) == limit.Documents || size+bytes > limit.Bytes || count+len(items) > limit.Items {
 			flush()
 		}
 		current.members = append(current.members, m)
@@ -238,7 +238,7 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 		return false, nil
 	}
 	started := time.Now()
-	result, err := provider.ReviewDocuments(ctx, integratedStage, live.documents)
+	result, err := provider.ReviewDocuments(ctx, integratedStage, live.documents, live.members[0].job.ProperNouns)
 	var denial *audioanalysis.GatewayError
 	if err == nil || !errors.As(err, &denial) || !denial.RejectedBeforeInference {
 		for _, m := range live.members {
@@ -402,7 +402,9 @@ func (m *member) accept(sent Document, returned DocumentResult, model string) in
 		m.left.add("folder_differs", 1)
 	}
 	text.Items = append(text.Items, accepted...)
-	m.noteMentions(accepted, sent.Items, returned.Mentions)
+	if m.job.ProperNouns {
+		m.noteMentions(accepted, sent.Items, returned.Mentions)
+	}
 	return len(accepted)
 }
 
@@ -446,6 +448,7 @@ func (m *member) result() Result {
 		}
 		final.Items = append(final.Items, edit)
 	}
+	final.ProperNounsDecided = m.progress.Stations.decided()
 	final = m.progress.Stations.patched(m.input, final, m.left)
 	m.left.add("item_kept_unchanged", missing)
 	if len(m.left) > 0 {

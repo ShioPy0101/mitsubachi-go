@@ -67,8 +67,11 @@ func run(t *testing.T, stub *groupStub, job *Job) error {
 
 func TestDecidedStationNamesReachEveryPartOfThePlan(t *testing.T) {
 	stub := stationStub()
-	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true}); err != nil {
+	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true, ProperNouns: true}); err != nil {
 		t.Fatal(err)
+	}
+	if !stub.shared[0].properNouns || !stub.plans[1].ProperNounsDecided {
+		t.Fatal("the job's policy must reach the text model, and the decision the plan")
 	}
 	plan := stub.plans[1]
 	item := plan.Items[0]
@@ -111,7 +114,7 @@ func TestAFailedDecisionResumesWithoutAskingTheTextModelAgain(t *testing.T) {
 			stub := stationStub()
 			decide := stub.decide
 			stub.decide = func(StationQuestion) (StationAnswer, error) { return StationAnswer{}, failure }
-			if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true}); err == nil {
+			if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true, ProperNouns: true}); err == nil {
 				t.Fatal("expected the decision to fail")
 			}
 			if stub.finished[1] != "review_provider_failed" || len(stub.plans) != 0 || len(stub.applied) != 0 {
@@ -128,7 +131,7 @@ func TestAFailedDecisionResumesWithoutAskingTheTextModelAgain(t *testing.T) {
 			progress, _ := json.Marshal(saved)
 			input, _ := json.Marshal(stub.inputs[1])
 			stub.decide = decide
-			if err := run(t, stub, &Job{ID: 1, Token: "b", TwoStage: true, Progress: progress, Input: input}); err != nil {
+			if err := run(t, stub, &Job{ID: 1, Token: "b", TwoStage: true, ProperNouns: true, Progress: progress, Input: input}); err != nil {
 				t.Fatal(err)
 			}
 			if len(stub.shared) != 1 || len(stub.questions) != 2 || *stub.plans[1].Items[0].Text != "次は敦賀です" || len(stub.applied) != 1 {
@@ -136,7 +139,7 @@ func TestAFailedDecisionResumesWithoutAskingTheTextModelAgain(t *testing.T) {
 			}
 			// A decision once saved is not asked for again either.
 			progress, _ = json.Marshal(stub.progress[1])
-			if err := run(t, stub, &Job{ID: 1, Token: "c", TwoStage: true, Progress: progress, Input: input}); err != nil {
+			if err := run(t, stub, &Job{ID: 1, Token: "c", TwoStage: true, ProperNouns: true, Progress: progress, Input: input}); err != nil {
 				t.Fatal(err)
 			}
 			if len(stub.shared) != 1 || len(stub.questions) != 2 || *stub.plans[1].Folder != "敦賀駅放送" {
@@ -155,10 +158,10 @@ func TestAnAnswerThatCannotBeUsedKeepsTheTextModelsResult(t *testing.T) {
 		stub.decide = func(StationQuestion) (StationAnswer, error) {
 			return StationAnswer{}, &audioanalysis.GatewayError{Failure: failure}
 		}
-		if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true}); err != nil {
+		if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true, ProperNouns: true}); err != nil {
 			t.Fatal(err)
 		}
-		if *stub.plans[1].Items[0].Title != "鶴ガ到着" || stub.progress[1].Stations.Skipped != name || (len(stub.answers) == 1) != (name == skippedUnusable) {
+		if stub.plans[1].ProperNounsDecided || *stub.plans[1].Items[0].Title != "鶴ガ到着" || stub.progress[1].Stations.Skipped != name || (len(stub.answers) == 1) != (name == skippedUnusable) {
 			t.Fatalf("%s: %+v %+v", name, stub.plans[1], stub.progress[1].Stations)
 		}
 	}
@@ -175,7 +178,7 @@ func TestARecordingWithoutStationNamesFinishesWithoutADecision(t *testing.T) {
 		t.Fatal("no decision expected")
 		return StationAnswer{}, nil
 	}
-	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true}); err != nil {
+	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true, ProperNouns: true}); err != nil {
 		t.Fatal(err)
 	}
 	progress := stub.progress[1]
@@ -184,6 +187,37 @@ func TestARecordingWithoutStationNamesFinishesWithoutADecision(t *testing.T) {
 	}
 	if !progress.Text.Complete || progress.Stations == nil || progress.Stations.Skipped != "no_station_names" || stub.finished[1] != "" || len(stub.records[1]) != 1 {
 		t.Fatalf("progress %+v", progress)
+	}
+}
+
+func TestAPolicyWithoutProperNounCorrectionTakesTheTextModelsResultAsFinal(t *testing.T) {
+	stub := stationStub()
+	stub.decide = func(StationQuestion) (StationAnswer, error) {
+		t.Fatal("no station search or decision expected")
+		return StationAnswer{}, nil
+	}
+	// The answer lists names although none were asked for: they are not used.
+	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true}); err != nil {
+		t.Fatal(err)
+	}
+	progress, plan := stub.progress[1], stub.plans[1]
+	if stub.shared[0].properNouns || len(progress.Text.Mentions) != 0 || !progress.Text.Complete || progress.Stations.Skipped != "disabled" || len(stub.records[1]) != 1 {
+		t.Fatalf("progress %+v", progress)
+	}
+	if plan.ProperNounsDecided || *plan.Items[0].Text != "次は鶴ガです" || *plan.Folder != "鶴ガ駅放送" || *plan.Items[0].TextModelText != "次は鶴ガです" || len(stub.applied) != 1 {
+		t.Fatalf("plan %+v", plan)
+	}
+}
+
+func TestRecordingsOfDifferentPoliciesDoNotShareARequest(t *testing.T) {
+	stub := newGroupStub()
+	stub.reply = answer
+	stub.companion[1].ProperNouns = true
+	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
+		t.Fatal(err)
+	}
+	if len(stub.shared) != 2 || stub.shared[0].properNouns || len(stub.shared[0].documents) != 2 || !stub.shared[1].properNouns || stub.shared[1].documents[0].ID != 3 {
+		t.Fatalf("requests %+v", stub.shared)
 	}
 }
 
@@ -201,6 +235,7 @@ func TestOneRecordingWaitingForItsDecisionDoesNotHoldTheOthers(t *testing.T) {
 	stub.decide = func(StationQuestion) (StationAnswer, error) {
 		return StationAnswer{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "quota_rpm", GatewayStatus: 429}}
 	}
+	stub.companion[0].ProperNouns = true
 	if _, err := runGroup(t.Context(), worker(stub), stub); err == nil {
 		t.Fatal("expected review 2 to wait")
 	}
@@ -225,7 +260,7 @@ func TestALongRecordingIsDecidedOnceWithTheRoutesOfEveryPart(t *testing.T) {
 		return result, err
 	}
 	stub.decide = func(StationQuestion) (StationAnswer, error) { return StationAnswer{}, nil }
-	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true}); err != nil {
+	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true, ProperNouns: true}); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.shared) < 2 || stub.shared[0].documents[0].KnownRoutes != nil && len(stub.shared[0].documents[0].KnownRoutes) != 0 {

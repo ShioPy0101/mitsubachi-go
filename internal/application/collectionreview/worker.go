@@ -93,7 +93,10 @@ type Result struct {
 	DocumentSummary *string                      `json:"document_summary,omitempty"`
 	Items           []Edit                       `json:"items"`
 	Context         *GroupContext                `json:"context,omitempty"`
-	Usage           *Usage                       `json:"usage,omitempty"`
+	// ProperNounsDecided tells Rails that the decision model answered, so the
+	// text model's result is a step of its own in the history.
+	ProperNounsDecided bool   `json:"proper_nouns_decided,omitempty"`
+	Usage              *Usage `json:"usage,omitempty"`
 }
 
 type GroupContext struct {
@@ -110,6 +113,10 @@ type ContextPoint struct {
 type Job struct {
 	MayHaveInferred bool
 	TwoStage        bool
+	// ProperNouns is the organization's AI policy when the job was created:
+	// whether station names are decided after the text model. Later changes of
+	// the policy do not reach a job already created.
+	ProperNouns bool
 	// Owner and readiness, filled when the pool leases the review.
 	OrganizationID int64
 	MembershipID   int64
@@ -191,7 +198,8 @@ type DocumentsResult struct {
 // DocumentProvider corrects and organizes several independent recordings of
 // one member in one request, and then decides the station names of each.
 type DocumentProvider interface {
-	ReviewDocuments(ctx context.Context, stage string, documents []Document) (DocumentsResult, error)
+	// properNouns asks for the station names that DecideStations needs.
+	ReviewDocuments(ctx context.Context, stage string, documents []Document, properNouns bool) (DocumentsResult, error)
 	DecideStations(ctx context.Context, question StationQuestion) (StationAnswer, error)
 }
 

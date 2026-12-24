@@ -101,6 +101,7 @@ type StationProgress struct {
 }
 
 const (
+	skippedDisabled = "disabled"
 	skippedNoNames  = "no_station_names"
 	skippedUnusable = "answer_unusable"
 	skippedRefused  = "request_refused"
@@ -173,6 +174,20 @@ func (m *member) routes() []Route {
 	return routes[max(0, len(routes)-200):]
 }
 
+// skipStations finishes the second stage where there is nothing to decide:
+// the policy of the job leaves it out, or the recording names no station.
+func (m *member) skipStations() {
+	switch {
+	case !m.job.ProperNouns:
+		m.progress.Stations = &StationProgress{Skipped: skippedDisabled}
+	case len(m.progress.Text.Mentions) == 0:
+		m.progress.Stations = &StationProgress{Skipped: skippedNoNames}
+	}
+}
+
+// decided reports that the decision model answered, whatever it chose.
+func (s *StationProgress) decided() bool { return s != nil && s.Skipped == "" }
+
 func (m *member) stationQuestion() StationQuestion {
 	text := m.progress.Text
 	question := StationQuestion{ID: m.job.ID, Folder: text.Folder, DocumentSummary: text.DocumentSummary, Mentions: text.Mentions}
@@ -202,8 +217,7 @@ func (w Worker) decideStations(ctx context.Context, m *member) error {
 		return nil
 	}
 	m.progress.Text.Complete = true
-	if len(m.progress.Text.Mentions) == 0 {
-		m.progress.Stations = &StationProgress{Skipped: skippedNoNames}
+	if m.skipStations(); m.progress.Stations != nil {
 		return nil
 	}
 	if err := w.Store.RenewLease(ctx, *m.job); err != nil {

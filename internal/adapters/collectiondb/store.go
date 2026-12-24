@@ -297,7 +297,8 @@ func (s Store) LeaseReviews(ctx context.Context, limit, perOwner int) ([]collect
 		     ai_audio_jobs AS job
 		WHERE review.audio_job_id=numbered.audio_job_id AND job.id=review.audio_job_id
 		RETURNING review.audio_job_id, review.lease_token, review.input, review.result,
-		          coalesce(job.processing_options->>'collection_pipeline'='two_stage', false), review.stage_progress,
+		          coalesce(job.processing_options->>'collection_pipeline'='two_stage', false),
+		          coalesce(job.processing_options->>'proper_noun_correction'='true', false), review.stage_progress,
 		          job.organization_id, job.organization_membership_id, coalesce(job.submission_id::text, ''), numbered.ready_at,
 		          size.segments, size.bytes
 	`, limit, max(perOwner, 1), tokens)
@@ -308,7 +309,7 @@ func (s Store) LeaseReviews(ctx context.Context, limit, perOwner int) ([]collect
 	var jobs []collectionreview.Job
 	for rows.Next() {
 		var job collectionreview.Job
-		if err := rows.Scan(&job.ID, &job.Token, &job.Input, &job.Plan, &job.TwoStage, &job.Progress,
+		if err := rows.Scan(&job.ID, &job.Token, &job.Input, &job.Plan, &job.TwoStage, &job.ProperNouns, &job.Progress,
 			&job.OrganizationID, &job.MembershipID, &job.SubmissionID, &job.ReadyAt, &job.Segments, &job.TextBytes); err != nil {
 			return nil, err
 		}
