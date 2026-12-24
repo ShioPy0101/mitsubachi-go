@@ -25,11 +25,16 @@ type groupStub struct {
 	reply     func(stage string, documents []Document) (DocumentsResult, error)
 	expired   map[int64]bool
 	answers   []audioanalysis.Failure
+	plans     map[int64]Result
+	applied   []int64
+	questions []StationQuestion
+	decide    func(StationQuestion) (StationAnswer, error)
 }
 
 type sharedRequest struct {
-	stage     string
-	documents []Document
+	stage       string
+	documents   []Document
+	properNouns bool
 }
 
 func (s *groupStub) requestsOf(stage string) []sharedRequest {
@@ -62,7 +67,12 @@ func (s *groupStub) RenewLease(_ context.Context, job Job) error {
 	}
 	return nil
 }
-func (s *groupStub) Checkpoint(context.Context, Job, Input, Result) error { return nil }
+func (s *groupStub) Checkpoint(_ context.Context, job Job, _ Input, result Result) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.plans[job.ID] = result
+	return nil
+}
 func (s *groupStub) SaveProgress(_ context.Context, job Job, _ Input, progress Progress, record StageRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -88,7 +98,18 @@ func (s *groupStub) Finish(_ context.Context, job Job, code string, _ error) err
 func (s *groupStub) CollectionInput(_ context.Context, job Job) (Input, error) {
 	return s.inputs[job.ID], nil
 }
-func (s *groupStub) ApplyCollection(context.Context, Job) error { return nil }
+func (s *groupStub) ApplyCollection(_ context.Context, job Job) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applied = append(s.applied, job.ID)
+	return nil
+}
+func (s *groupStub) DecideStations(_ context.Context, question StationQuestion) (StationAnswer, error) {
+	s.mu.Lock()
+	s.questions = append(s.questions, question)
+	s.mu.Unlock()
+	return s.decide(question)
+}
 func (s *groupStub) ReviewCollection(_ context.Context, input Input) (Result, error) {
 	s.mu.Lock()
 	s.requests = append(s.requests, input)
@@ -103,9 +124,9 @@ func (s *groupStub) ReviewCollection(_ context.Context, input Input) (Result, er
 	}
 	return result, nil
 }
-func (s *groupStub) ReviewDocuments(_ context.Context, stage string, documents []Document) (DocumentsResult, error) {
+func (s *groupStub) ReviewDocuments(_ context.Context, stage string, documents []Document, properNouns bool) (DocumentsResult, error) {
 	s.mu.Lock()
-	s.shared = append(s.shared, sharedRequest{stage, documents})
+	s.shared = append(s.shared, sharedRequest{stage, documents, properNouns})
 	s.mu.Unlock()
 	return s.reply(stage, documents)
 }
@@ -125,6 +146,7 @@ func newGroupStub() *groupStub {
 		records:   map[int64][]StageRecord{},
 		progress:  map[int64]Progress{},
 		expired:   map[int64]bool{},
+		plans:     map[int64]Result{},
 	}
 }
 
@@ -163,11 +185,11 @@ func TestOneRequestCorrectsAndOrganizesTheMembersRecordingsAndKeepsTheCorrection
 		t.Fatalf("each document must carry only its own folder and destinations: %+v", documents)
 	}
 	progress := stub.progress[1]
-	if progress.Organization.DocumentSummary == nil || *progress.Organization.DocumentSummary != "a.wavの全体要約" || *stub.progress[2].Organization.DocumentSummary != "b.wavの全体要約" {
+	if progress.Text.DocumentSummary == nil || *progress.Text.DocumentSummary != "a.wavの全体要約" || *stub.progress[2].Text.DocumentSummary != "b.wavの全体要約" {
 		t.Fatal("document summaries were not preserved per recording")
 	}
-	if len(progress.Syntax) != 1 || progress.Syntax[0].Text == nil || *progress.Syntax[0].Text != "新得です" ||
-		len(progress.Organization.Items) != 1 {
+	if len(progress.Text.Items) != 1 || progress.Text.Items[0].Text == nil || *progress.Text.Items[0].Text != "新得です" ||
+		progress.Text.Items[0].Title == nil || !progress.Text.Complete {
 		t.Fatalf("the correction must be kept with the names: %+v", progress)
 	}
 	for id := int64(1); id <= 3; id++ {
@@ -179,7 +201,7 @@ func TestOneRequestCorrectsAndOrganizesTheMembersRecordingsAndKeepsTheCorrection
 	primaries := 0
 	for _, records := range stub.records {
 		for _, record := range records {
-			if record.Documents != 3 || record.Stage != "full" {
+			if record.Documents != 3 || record.Stage != "text" {
 				t.Fatalf("aggregate not recorded: %+v", record)
 			}
 			if record.Primary {
@@ -226,10 +248,13 @@ func TestForeignItemsAreIgnoredTheFirstCopyIsKeptAndNothingIsSentAgain(t *testin
 	if len(stub.shared) != 1 {
 		t.Fatalf("an HTTP 2xx answer must not be followed by another request: %+v", stub.shared)
 	}
-	if got := stub.progress[1].Answered; len(got) != 1 || got[0] != 11 {
+	if stub.plans[1].Items[0].TextModelText != nil {
+		t.Fatal("an item the text model left out has no result of it")
+	}
+	if got := stub.progress[1].Text.Answered; len(got) != 1 || got[0] != 11 {
 		t.Fatalf("the item left out must be kept as answered: %+v", stub.progress[1])
 	}
-	if folder := stub.progress[2].Organization.Folder; folder != nil && *folder == "二度目" {
+	if folder := stub.progress[2].Text.Folder; folder != nil && *folder == "二度目" {
 		t.Fatalf("a repeated document replaced the first: %q", *folder)
 	}
 	if stub.finished[1] != "" || stub.finished[2] != "" || stub.finished[3] != "" {
@@ -260,11 +285,11 @@ func TestUnusableValuesAreLeftOutWithoutFailingTheReview(t *testing.T) {
 	if stub.finished[3] != "" {
 		t.Fatalf("review 3 must finish: %v", stub.finished)
 	}
-	organization := stub.progress[3].Organization
+	organization := stub.progress[3].Text
 	item := organization.Items[0]
 	if *item.Title != "..／x： 名前？" || *organization.Folder != "a／b" || organization.DestinationID != nil ||
-		*item.Summary != "四" || *item.Formatted != "四" || stub.progress[3].Syntax[0].Text != nil {
-		t.Fatalf("unexpected: %+v %+v", organization, stub.progress[3].Syntax)
+		*item.Summary != "四" || *item.Formatted != "四" || item.Text != nil {
+		t.Fatalf("unexpected: %+v", organization)
 	}
 }
 
@@ -298,7 +323,7 @@ func TestAShortUtteranceStandsInForItsOwnSummary(t *testing.T) {
 	if _, err := runGroup(t.Context(), worker(stub), stub); err != nil {
 		t.Fatal(err)
 	}
-	names := stub.progress[2].Organization.Items
+	names := stub.progress[2].Text.Items
 	if len(names) != 2 || names[0].Summary == nil || *names[0].Summary != "二" || *names[1].Formatted != "三" {
 		t.Fatalf("expected the transcript as summary and formatted text: %+v", names)
 	}
@@ -375,7 +400,7 @@ func TestATruncatedAnswerIsKeptAndNothingIsSentAgain(t *testing.T) {
 		t.Fatalf("shared=%+v answers=%+v", stub.shared, stub.answers)
 	}
 	for id := int64(1); id <= 3; id++ {
-		if stub.finished[id] != "review_provider_failed" || len(stub.progress[id].Answered) == 0 {
+		if stub.finished[id] != "review_provider_failed" || len(stub.progress[id].Text.Answered) == 0 {
 			t.Fatalf("review %d: %v %+v", id, stub.finished, stub.progress[id])
 		}
 	}
@@ -394,14 +419,14 @@ func TestADocumentLeftOutOfAnAnswerIsNotSentAgain(t *testing.T) {
 	if len(stub.shared) != 1 {
 		t.Fatalf("documents left out were sent again: %+v", stub.shared)
 	}
-	if got := stub.progress[2].Answered; len(got) != 2 || stub.finished[2] != "" || stub.finished[3] != "" {
+	if got := stub.progress[2].Text.Answered; len(got) != 2 || stub.finished[2] != "" || stub.finished[3] != "" {
 		t.Fatalf("progress=%+v finished=%v", stub.progress[2], stub.finished)
 	}
 }
 
 func TestAReviewResumedAfterAFailureDoesNotSendAnsweredItemsAgain(t *testing.T) {
 	stub := newGroupStub()
-	answered, _ := json.Marshal(Progress{Answered: []int64{21}})
+	answered, _ := json.Marshal(Progress{Text: TextProgress{Answered: []int64{21}}})
 	input, _ := json.Marshal(stub.inputs[2])
 	stub.companion[0].Progress, stub.companion[0].Input = answered, input
 	stub.reply = answer
@@ -448,7 +473,7 @@ func TestTheModelThatAnsweredIsKeptOnEachItemAndItsRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id := int64(1); id <= 3; id++ {
-		for _, item := range stub.progress[id].Organization.Items {
+		for _, item := range stub.progress[id].Text.Items {
 			if item.Model != "gemini-3.5-flash-lite" {
 				t.Fatalf("review %d item %d: model %q", id, item.ID, item.Model)
 			}

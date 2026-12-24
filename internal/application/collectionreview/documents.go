@@ -10,9 +10,15 @@ import (
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 )
 
-// integratedStage is the stage name of a request that corrects and
+// integratedStage names, to the Gateway, a request that corrects and
 // organizes in one go.
 const integratedStage = "full"
+
+// The stages of a review as recorded in the audit log.
+const (
+	textStage    = "text"
+	stationStage = "station_names"
+)
 
 // Capacity bounds one request.
 type Capacity struct {
@@ -100,9 +106,9 @@ func (m *member) pending() []Item {
 	if !m.loaded || m.dropped {
 		return nil
 	}
-	named := editsByID(m.progress.Organization.Items)
-	answered := make(map[int64]bool, len(m.progress.Answered))
-	for _, id := range m.progress.Answered {
+	named := editsByID(m.progress.Text.Items)
+	answered := make(map[int64]bool, len(m.progress.Text.Answered))
+	for _, id := range m.progress.Text.Answered {
 		answered[id] = true
 	}
 	var items []Item
@@ -117,20 +123,38 @@ func (m *member) pending() []Item {
 	return items
 }
 
+// settle marks the text complete once every item was answered, and with it a
+// recording without station names finished: both are saved with the answer
+// that brought them.
+func (m *member) settle() {
+	answered := make(map[int64]bool, len(m.progress.Text.Answered))
+	for _, id := range m.progress.Text.Answered {
+		answered[id] = true
+	}
+	for _, item := range m.input.Items {
+		if !answered[item.ID] {
+			return
+		}
+	}
+	m.progress.Text.Complete = true
+	m.skipStations()
+}
+
 // document is a member's part of a request.
 func (m *member) document(items []Item, partial bool) Document {
 	document := Document{ID: m.job.ID, Source: m.input.Source, Folder: m.input.Folder,
 		Destinations: m.input.Destinations, Items: items}
-	if len(m.progress.Organization.Items) > 0 {
+	if len(m.progress.Text.Items) > 0 {
 		// Names already saved fixed the folder: the rest must follow it.
-		document.FolderHint = m.progress.Organization.Folder
+		document.FolderHint = m.progress.Text.Folder
 		if document.FolderHint == nil {
 			document.FolderHint = &m.input.Folder
 		}
 	}
 	if partial || document.FolderHint != nil {
 		// A part of a recording keeps sight of the whole through excerpts.
-		document.GroupContext = excerpts(m.input.Items, editsByID(m.progress.Syntax))
+		document.GroupContext = excerpts(m.input.Items, editsByID(m.progress.Text.Items))
+		document.KnownRoutes = m.routes()
 	}
 	return document
 }
@@ -181,7 +205,9 @@ func pack(members []*member, limit Capacity) []packed {
 			packs = append(packs, packed{members: []*member{m}, documents: []Document{m.document(part, true)}})
 			continue
 		}
-		if len(current.members) == limit.Documents || size+bytes > limit.Bytes || count+len(items) > limit.Items {
+		// The request extracts station names for all of its recordings or none.
+		mixed := len(current.members) > 0 && current.members[0].job.ProperNouns != m.job.ProperNouns
+		if mixed || len(current.members) == limit.Documents || size+bytes > limit.Bytes || count+len(items) > limit.Items {
 			flush()
 		}
 		current.members = append(current.members, m)
@@ -212,7 +238,7 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 		return false, nil
 	}
 	started := time.Now()
-	result, err := provider.ReviewDocuments(ctx, integratedStage, live.documents)
+	result, err := provider.ReviewDocuments(ctx, integratedStage, live.documents, live.members[0].job.ProperNouns)
 	var denial *audioanalysis.GatewayError
 	if err == nil || !errors.As(err, &denial) || !denial.RejectedBeforeInference {
 		for _, m := range live.members {
@@ -226,7 +252,7 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 	if len(posts) > 0 {
 		audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		// The request is recorded once, on the first review that shared it.
-		_ = w.Store.RecordProviderPosts(audit, *live.members[0].job, integratedStage, posts)
+		_ = w.Store.RecordProviderPosts(audit, *live.members[0].job, textStage, posts)
 		cancel()
 	}
 	if err != nil {
@@ -243,11 +269,11 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 			// included: kept as received, once for the request, and its items
 			// are not sent again.
 			audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = w.Store.RecordProviderResponse(audit, *live.members[0].job, integratedStage, denial.Failure)
+			_ = w.Store.RecordProviderResponse(audit, *live.members[0].job, textStage, denial.Failure)
 			cancel()
 			for i, m := range live.members {
 				m.answered(live.documents[i])
-				m.saveAnswered(ctx, w.Store, StageRecord{Stage: integratedStage, RequestID: denial.Failure.RequestID,
+				m.saveAnswered(ctx, w.Store, StageRecord{Stage: textStage, RequestID: denial.Failure.RequestID,
 					Model: denial.Failure.Model, Documents: len(live.members)})
 			}
 		}
@@ -267,13 +293,14 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 		// Items the answer left out keep their text and name: they are
 		// answered, not sent again.
 		m.answered(live.documents[i])
+		m.settle()
 		if accepted == 0 {
 			unsaved++
-			m.saveAnswered(ctx, w.Store, StageRecord{Stage: integratedStage, RequestID: result.RequestID, Model: result.Model,
+			m.saveAnswered(ctx, w.Store, StageRecord{Stage: textStage, RequestID: result.RequestID, Model: result.Model,
 				Documents: len(live.members)})
 			continue
 		}
-		record := StageRecord{Stage: integratedStage, RequestID: result.RequestID, Model: result.Model, Saved: accepted,
+		record := StageRecord{Stage: textStage, RequestID: result.RequestID, Model: result.Model, Saved: accepted,
 			Documents: len(live.members), Primary: saved == 0}
 		if record.Primary {
 			record.Usage = result.Usage
@@ -294,13 +321,13 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 
 // answered notes the items of a document as answered by the provider.
 func (m *member) answered(document Document) {
-	known := make(map[int64]bool, len(m.progress.Answered))
-	for _, id := range m.progress.Answered {
+	known := make(map[int64]bool, len(m.progress.Text.Answered))
+	for _, id := range m.progress.Text.Answered {
 		known[id] = true
 	}
 	for _, item := range document.Items {
 		if !known[item.ID] {
-			m.progress.Answered = append(m.progress.Answered, item.ID)
+			m.progress.Text.Answered = append(m.progress.Text.Answered, item.ID)
 		}
 	}
 }
@@ -334,7 +361,7 @@ func documentsByID(documents []DocumentResult) map[int64]DocumentResult {
 // is not a candidate is left out on its own; the rest of the item is kept.
 func (m *member) accept(sent Document, returned DocumentResult, model string) int {
 	edits := editsByID(returned.Items)
-	var corrections, names []Edit
+	var accepted []Edit
 	for _, item := range sent.Items {
 		edit, ok := edits[item.ID]
 		if !ok {
@@ -346,38 +373,27 @@ func (m *member) accept(sent Document, returned DocumentResult, model string) in
 		if correction.Text != nil {
 			named.Corrected, named.Raw = correction.Text, ""
 		}
-		name := organize(named, edit, m.left)
-		name.Model = model
-		corrections, names = append(corrections, correction), append(names, name)
+		result := organize(named, edit, m.left)
+		result.Text, result.Changes, result.Model = correction.Text, correction.Changes, model
+		accepted = append(accepted, result)
 	}
-	if len(names) == 0 {
+	if len(accepted) == 0 {
 		return 0
 	}
-	// A correction saved earlier for the same item is replaced.
-	replaced := map[int64]bool{}
-	for _, correction := range corrections {
-		replaced[correction.ID] = true
-	}
-	kept := m.progress.Syntax[:0:0]
-	for _, correction := range m.progress.Syntax {
-		if !replaced[correction.ID] {
-			kept = append(kept, correction)
-		}
-	}
-	m.progress.Syntax = append(kept, corrections...)
-	if len(m.progress.Organization.Items) == 0 {
+	text := &m.progress.Text
+	if len(text.Items) == 0 {
 		// The folder and destination come with the first names saved.
 		folder, cleaned := cleanName(returned.Folder)
 		if cleaned {
 			m.left.add("folder_cleaned", 1)
 		}
-		m.progress.Organization.Folder = folder
+		text.Folder = folder
 		// The first request has the whole recording or excerpts of every material.
 		if returned.DocumentSummary != nil && len([]rune(*returned.DocumentSummary)) <= 4000 {
-			m.progress.Organization.DocumentSummary = returned.DocumentSummary
+			text.DocumentSummary = returned.DocumentSummary
 		}
 		if returned.DestinationID != nil && m.allows(*returned.DestinationID) {
-			m.progress.Organization.DestinationID = returned.DestinationID
+			text.DestinationID = returned.DestinationID
 		} else if returned.DestinationID != nil {
 			m.left.add("destination_not_a_candidate", 1)
 		}
@@ -385,8 +401,11 @@ func (m *member) accept(sent Document, returned DocumentResult, model string) in
 		// The folder was fixed by the names saved first; the names are kept.
 		m.left.add("folder_differs", 1)
 	}
-	m.progress.Organization.Items = append(m.progress.Organization.Items, names...)
-	return len(names)
+	text.Items = append(text.Items, accepted...)
+	if m.job.ProperNouns {
+		m.noteMentions(accepted, sent.Items, returned.Mentions)
+	}
+	return len(accepted)
 }
 
 func (m *member) allows(destination int64) bool {
@@ -398,28 +417,39 @@ func (m *member) allows(destination int64) bool {
 	return false
 }
 
-// result assembles the member's final plan. An item the provider never
-// returned a result for keeps its name and text, with the transcript as its
-// summary. Only when the provider's last answer for the review was a failure
-// (not an answer) is that failure returned instead.
-func (m *member) result() (Result, error) {
-	names := editsByID(m.progress.Organization.Items)
-	corrections := editsByID(m.progress.Syntax)
-	final := m.progress.Organization
-	final.Items = make([]Edit, 0, len(m.input.Items))
+// unanswered returns the provider's failure when its last answer for the
+// review was a failure (not an answer) that left items without a result.
+func (m *member) unanswered() error {
+	edits := editsByID(m.progress.Text.Items)
+	for _, item := range m.input.Items {
+		if _, ok := edits[item.ID]; !ok {
+			return m.failure
+		}
+	}
+	return nil
+}
+
+// result assembles the member's final plan: the text model's result with the
+// decided station names. An item the provider never returned a result for
+// keeps its name and text, with the transcript as its summary.
+func (m *member) result() Result {
+	text := m.progress.Text
+	edits := editsByID(text.Items)
+	final := Result{Folder: text.Folder, DocumentSummary: text.DocumentSummary, DestinationID: text.DestinationID,
+		Items: make([]Edit, 0, len(m.input.Items))}
 	missing := 0
 	for _, item := range m.input.Items {
-		edit, ok := names[item.ID]
+		edit, ok := edits[item.ID]
 		if !ok {
 			missing++
 			edit = organize(item, Edit{ID: item.ID}, Left{})
+		} else if corrected := correctedText(item, edit); corrected != "" {
+			edit.TextModelText = &corrected
 		}
-		edit.Text, edit.Changes = corrections[item.ID].Text, corrections[item.ID].Changes
 		final.Items = append(final.Items, edit)
 	}
-	if missing > 0 && m.failure != nil {
-		return Result{}, m.failure
-	}
+	final.ProperNounsDecided = m.progress.Stations.decided()
+	final = m.progress.Stations.patched(m.input, final, m.left)
 	m.left.add("item_kept_unchanged", missing)
 	if len(m.left) > 0 {
 		args := []any{"collection_review_id", m.job.ID}
@@ -428,7 +458,7 @@ func (m *member) result() (Result, error) {
 		}
 		slog.Info("collection review values left out", args...)
 	}
-	return final, nil
+	return final
 }
 
 func failureClassOf(err error) string {

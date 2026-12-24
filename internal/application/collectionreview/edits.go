@@ -7,11 +7,25 @@ import (
 	"unicode/utf8"
 )
 
-// Progress is what a review has saved so far: the corrections and the
-// organization (folder, destination and names) of its items.
+// Progress is what a review has saved so far, by the stage that made it. It is
+// a checkpoint to continue from: only the final plan (Checkpoint) is applied
+// or shown.
 type Progress struct {
-	Syntax       []Edit `json:"syntax"`
-	Organization Result `json:"organization"`
+	Text TextProgress `json:"text"`
+	// Stations is nil until the station names of the finished text are decided.
+	Stations *StationProgress `json:"stations,omitempty"`
+}
+
+// TextProgress is the text model's result: the corrected transcript, its
+// summary and names, and the station names it listed.
+type TextProgress struct {
+	Folder          *string          `json:"folder_title"`
+	DocumentSummary *string          `json:"document_summary,omitempty"`
+	DestinationID   *int64           `json:"destination_id,omitempty"`
+	Items           []Edit           `json:"items"`
+	Mentions        []StationMention `json:"station_mentions,omitempty"`
+	// Complete is set once nothing is left to send to the text model.
+	Complete bool `json:"complete,omitempty"`
 	// Answered are the items sent in a request the provider answered with
 	// HTTP 2xx, whether or not the answer held a usable result for them.
 	// They are never sent again.
@@ -58,16 +72,29 @@ func correct(item Item, changes []Change, left Left) Edit {
 	if len(changes) == 0 {
 		return edit
 	}
-	base := item.Raw
-	if item.Corrected != nil && strings.TrimSpace(*item.Corrected) != "" {
-		base = *item.Corrected
-	}
+	base := baseText(item)
 	text, applied, skipped := applyChanges(base, changes)
 	left.add("change_not_applicable", skipped)
 	if len(applied) > 0 {
 		edit.Text, edit.Changes = &text, applied
 	}
 	return edit
+}
+
+// baseText is the transcript an item's changes apply to.
+func baseText(item Item) string {
+	if item.Corrected != nil && strings.TrimSpace(*item.Corrected) != "" {
+		return *item.Corrected
+	}
+	return item.Raw
+}
+
+// correctedText is the item's transcript with its correction.
+func correctedText(item Item, edit Edit) string {
+	if edit.Text != nil {
+		return *edit.Text
+	}
+	return baseText(item)
 }
 
 // organize keeps everything the provider returned for an item's names and
@@ -150,17 +177,10 @@ func editsByID(edits []Edit) map[int64]Edit {
 
 // A bounded excerpt of every segment keeps split requests grounded in the
 // source collection without duplicating full transcripts in every request.
-func excerpts(items []Item, syntax map[int64]Edit) []string {
+func excerpts(items []Item, edits map[int64]Edit) []string {
 	context := make([]string, 0, len(items))
 	for _, item := range items {
-		text := item.Raw
-		if item.Corrected != nil {
-			text = *item.Corrected
-		}
-		if edit := syntax[item.ID]; edit.Text != nil {
-			text = *edit.Text
-		}
-		runes := []rune(strings.TrimSpace(text))
+		runes := []rune(strings.TrimSpace(correctedText(item, edits[item.ID])))
 		context = append(context, fmt.Sprintf("%d %s", item.ID, string(runes[:min(len(runes), 70)])))
 	}
 	return context

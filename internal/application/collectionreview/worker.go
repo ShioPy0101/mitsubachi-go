@@ -71,10 +71,15 @@ type Edit struct {
 	ID        int64    `json:"id"`
 	// Model is the model whose answer named and summarized the item; empty
 	// for an item that kept its name and text.
-	Model   string   `json:"model,omitempty"`
-	Text    *string  `json:"text"`
-	Title   *string  `json:"title"`
-	Changes []Change `json:"changes"`
+	Model string  `json:"model,omitempty"`
+	Text  *string `json:"text"`
+	Title *string `json:"title"`
+	// TextModelText is the transcript as the text model corrected it, before
+	// station names were decided. Rails keeps it for the history shown to
+	// system administrators. Only a plan has it, and only for an item the
+	// text model answered.
+	TextModelText *string  `json:"text_model_text,omitempty"`
+	Changes       []Change `json:"changes"`
 	// Breaks are the units (numbered from 1) where a sentence starts.
 	Breaks []int `json:"breaks,omitempty"`
 }
@@ -88,7 +93,10 @@ type Result struct {
 	DocumentSummary *string                      `json:"document_summary,omitempty"`
 	Items           []Edit                       `json:"items"`
 	Context         *GroupContext                `json:"context,omitempty"`
-	Usage           *Usage                       `json:"usage,omitempty"`
+	// ProperNounsDecided tells Rails that the decision model answered, so the
+	// text model's result is a step of its own in the history.
+	ProperNounsDecided bool   `json:"proper_nouns_decided,omitempty"`
+	Usage              *Usage `json:"usage,omitempty"`
 }
 
 type GroupContext struct {
@@ -105,6 +113,10 @@ type ContextPoint struct {
 type Job struct {
 	MayHaveInferred bool
 	TwoStage        bool
+	// ProperNouns is the organization's AI policy when the job was created:
+	// whether station names are decided after the text model. Later changes of
+	// the policy do not reach a job already created.
+	ProperNouns bool
 	// Owner and readiness, filled when the pool leases the review.
 	OrganizationID int64
 	MembershipID   int64
@@ -151,7 +163,10 @@ type Document struct {
 	FolderHint   *string       `json:"folder_hint,omitempty"`
 	Destinations []Destination `json:"destinations,omitempty"`
 	GroupContext []string      `json:"group_context,omitempty"`
-	Items        []Item        `json:"items"`
+	// KnownRoutes lets a later part of a long recording continue the routes
+	// of the parts before it.
+	KnownRoutes []Route `json:"known_routes,omitempty"`
+	Items       []Item  `json:"items"`
 }
 
 // DocumentResult is one document's part of an integrated response.
@@ -161,6 +176,8 @@ type DocumentResult struct {
 	DocumentSummary *string `json:"document_summary,omitempty"`
 	DestinationID   *int64  `json:"destination_id"`
 	Items           []Edit  `json:"items"`
+	// Mentions are the station names for the station search, as spoken.
+	Mentions []StationMention `json:"station_mentions"`
 }
 
 // Usage is what the provider reported for one request.
@@ -179,9 +196,11 @@ type DocumentsResult struct {
 }
 
 // DocumentProvider corrects and organizes several independent recordings of
-// one member in one request.
+// one member in one request, and then decides the station names of each.
 type DocumentProvider interface {
-	ReviewDocuments(ctx context.Context, stage string, documents []Document) (DocumentsResult, error)
+	// properNouns asks for the station names that DecideStations needs.
+	ReviewDocuments(ctx context.Context, stage string, documents []Document, properNouns bool) (DocumentsResult, error)
+	DecideStations(ctx context.Context, question StationQuestion) (StationAnswer, error)
 }
 
 // StageRecord describes the request whose results a progress save holds.
@@ -253,7 +272,9 @@ func (w Worker) fail(ctx context.Context, job *Job, code string, cause error) er
 	return errors.Join(cause, w.Store.Finish(finish, *job, code, cause))
 }
 
-// complete checks, saves and applies the plan of an integrated review.
+// complete decides the station names of an integrated review, then checks,
+// saves and applies its plan. A decision that has to wait puts back this
+// review alone: the text model's quota and the other reviews go on.
 func (w Worker) complete(ctx context.Context, m *member) error {
 	if !m.loaded {
 		_, err := w.Files.CollectionInput(ctx, *m.job)
@@ -262,10 +283,13 @@ func (w Worker) complete(ctx context.Context, m *member) error {
 		}
 		return w.fail(ctx, m.job, "review_source_unavailable", err)
 	}
-	result, err := m.result()
-	if err != nil {
+	if err := m.unanswered(); err != nil {
 		return w.fail(ctx, m.job, "review_provider_failed", err)
 	}
+	if err := w.decideStations(ctx, m); err != nil {
+		return w.fail(ctx, m.job, "review_provider_failed", err)
+	}
+	result := m.result()
 	if err := Validate(m.input, result); err != nil {
 		return w.fail(ctx, m.job, "review_invalid", err)
 	}
