@@ -31,6 +31,10 @@ type Job struct {
 	Attempt        int                     `json:"attempt"`
 	SourcePath     string                  `json:"source_path"`
 	Parts          []audio.RecognitionPart `json:"parts"`
+	// SubmissionID and DispatchGroup name the planned request of a batch
+	// submission this batch belongs to (0 for a batch grouped by time).
+	SubmissionID  int64 `json:"submission_id,omitempty"`
+	DispatchGroup int64 `json:"dispatch_group,omitempty"`
 	// Saved is the provider's answer to a request that already carried this
 	// batch, saved before it was used. A batch leased again with it takes its
 	// share of that answer: the provider is not asked again.

@@ -165,6 +165,21 @@ func TestDispatchSendsTheOtherBatchesAloneWhenOneSourceCannotBeDecoded(t *testin
 	}
 }
 
+func TestDispatchKeepsTheReadableBatchesInOneRequestWhenOneSourceCannotBeDecoded(t *testing.T) {
+	jobs := groupOf()
+	third := jobs[0]
+	third.ID, third.JobID, third.SourcePath = 3, 30, "/recordings/third.wav"
+	queue := &fakeQueue{groups: [][]Job{append(jobs, third)}}
+	gateway := &recordingGateway{}
+	w := Worker{Queue: queue, Media: &selectiveMedia{broken: "/recordings/other.wav"}, Gateway: gateway}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(queue.finished, []int64{1, 3}) || queue.failures[2].Reason != "prepare_failed" || len(gateway.requests) != 1 {
+		t.Fatalf("finished=%v failed=%+v requests=%d", queue.finished, queue.failures, len(gateway.requests))
+	}
+}
+
 func TestDispatchNeverSendsAudioOfABatchThatIsNoLongerPermitted(t *testing.T) {
 	queue := &fakeQueue{groups: [][]Job{groupOf()}, permits: map[int64]string{2: "rejected"}}
 	media := &selectiveMedia{}
@@ -493,11 +508,11 @@ func TestSchedulerNeverGroupsABatchWithASavedAnswer(t *testing.T) {
 	jobs := groupOf()
 	jobs[1].Saved = &SavedResponse{ID: 1}
 	s := Scheduler{MaxBatches: 10}
-	waiting := map[owner]*held{{3, 0}: {jobs: jobs}}
-	if first := s.take(waiting, owner{3, 0}); len(first.Batches) != 1 || first.Batches[0].ID != 1 {
+	waiting := map[groupKey]*held{{owner: owner{3, 0}}: {jobs: jobs}}
+	if first := s.take(waiting, groupKey{owner: owner{3, 0}}); len(first.Batches) != 1 || first.Batches[0].ID != 1 {
 		t.Fatalf("first: %+v", first)
 	}
-	if second := s.take(waiting, owner{3, 0}); len(second.Batches) != 1 || second.Batches[0].ID != 2 {
+	if second := s.take(waiting, groupKey{owner: owner{3, 0}}); len(second.Batches) != 1 || second.Batches[0].ID != 2 {
 		t.Fatalf("second: %+v", second)
 	}
 }

@@ -17,9 +17,9 @@ const GroupPaddingMS = 250
 // can, and saves every outcome in one call. Only the request is shared:
 // permission, retry decisions and stored results stay per batch.
 //
-// A failure that belongs to one batch (its sources no longer decode, or the
-// request is larger than the quota admits) does not fail the others: the
-// group is broken up and each batch runs alone. A failure that would recur
+// A failure that belongs to one batch does not fail the others: one whose
+// sources no longer decode is left out, and a request larger than the quota
+// admits is broken up and each batch runs alone. A failure that would recur
 // for any request of the group (quota wait, transient outage) is applied to
 // every batch, so they come back at the same time and can be grouped again.
 //
@@ -143,9 +143,28 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 				return Failure{Reason: "prepare_failed", Retryable: retryable, RetryAt: backoff(job.Attempt)}
 			}, err)
 		}
-		// Find the batch whose sources fail; the others still run.
+		// Find the batches whose sources fail. Rendering is local, so the
+		// others still go in one request instead of one each.
+		readable := make([]Job, 0, len(jobs))
 		for _, job := range jobs {
-			w.runAlone(ctx, job, r)
+			own, _ := combine([]Job{job})
+			if _, err := w.Media.RenderTranscriptionBatch(work, own, job.AudioSpeed); err != nil {
+				retryable := work.Err() != nil
+				r.add(job, Result{}, Failure{Reason: "prepare_failed", Class: audioanalysis.ClassInternal, Retryable: retryable,
+					RetryAt: backoff(job.Attempt)}, err)
+				continue
+			}
+			readable = append(readable, job)
+		}
+		switch len(readable) {
+		case 0:
+		case len(jobs):
+			// Each is fine alone: only their combination failed.
+			for _, job := range jobs {
+				w.runAlone(ctx, job, r)
+			}
+		default:
+			w.sendPermitted(ctx, dispatch, readable, r)
 		}
 		return "split:prepare_failed"
 	}
