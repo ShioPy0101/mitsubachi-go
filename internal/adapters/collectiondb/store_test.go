@@ -52,7 +52,8 @@ func TestCollectionQueue(t *testing.T) {
 	}
 	execute(`
 		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint,
-			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb, submission_id uuid);
+			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb, submission_id uuid, ai_audio_submission_id bigint);
+		CREATE TABLE ai_audio_submissions(id bigint PRIMARY KEY, processing_mode text, preparation_timeout_ms integer);
 		CREATE TABLE organization_memberships(id bigint PRIMARY KEY, user_id bigint);
 		CREATE TABLE ai_audit_events(organization_id bigint, actor_user_id bigint, audio_job_id bigint,
 			event text, operation text, details jsonb, created_at timestamptz);
@@ -594,7 +595,8 @@ func TestLeaseReviewsTakesReadyReviewsOfEveryUploadUpToEachOwnersShare(t *testin
 	}
 	execute(`
 		CREATE TABLE ai_audio_jobs(id bigint PRIMARY KEY, state text, output_folder_id bigint,
-			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb, submission_id uuid);
+			organization_id bigint, organization_membership_id bigint, source_id bigint, processing_options jsonb, submission_id uuid, ai_audio_submission_id bigint);
+		CREATE TABLE ai_audio_submissions(id bigint PRIMARY KEY, processing_mode text, preparation_timeout_ms integer);
 		CREATE TABLE organization_memberships(id bigint PRIMARY KEY, user_id bigint);
 		CREATE TABLE ai_audit_events(organization_id bigint, actor_user_id bigint, audio_job_id bigint,
 			event text, operation text, details jsonb, created_at timestamptz);
@@ -655,6 +657,7 @@ func TestLeaseReviewsTakesReadyReviewsOfEveryUploadUpToEachOwnersShare(t *testin
 	if again, err := store.LeaseReviews(ctx, 10, 5); err != nil || len(again) != 1 || again[0].ID != 2 {
 		t.Fatalf("a released review must be leased again: %+v %v", again, err)
 	}
+	checkSubmissionReviews(ctx, t, store, execute)
 	if err := store.RecordDispatch(ctx, []collectionreview.Job{owners[1], owners[3]},
 		collectionreview.Decision{ID: "d1", Reason: "window", Waited: 5 * time.Second, Segments: 2, Bytes: 246}); err != nil {
 		t.Fatal(err)
@@ -670,6 +673,61 @@ func TestLeaseReviewsTakesReadyReviewsOfEveryUploadUpToEachOwnersShare(t *testin
 	if err != nil || len(lost) != 1 || lost[0] != 3 {
 		t.Fatalf("renewal must report the lost lease only: %v %v", lost, err)
 	}
+}
+
+// The reviews of a batch submission become ready together, are not taken for
+// stalled while they wait, and do not wait for a batch that stopped moving.
+func checkSubmissionReviews(ctx context.Context, t *testing.T, store Store, execute func(string)) {
+	t.Helper()
+	execute(`
+		INSERT INTO ai_audio_submissions VALUES (90,'batch',3600000),(91,'drive',NULL);
+		INSERT INTO ai_audio_jobs SELECT id,'completed',id,9,19,id,'{"collection_pipeline":"two_stage"}',NULL,
+			CASE WHEN id < 94 THEN 90 ELSE 91 END FROM generate_series(91,95) AS id;
+		INSERT INTO ai_audio_segments SELECT id,id FROM generate_series(91,95) AS id;
+		INSERT INTO ai_audio_analyses(ai_audio_segment_id,transcription_state,transcription,summary_state,updated_at)
+			SELECT id, CASE WHEN id IN (93,95) THEN 'queued' ELSE 'succeeded' END, '案内', CASE WHEN id IN (93,95) THEN 'idle' ELSE 'queued' END,
+				now() - interval '40 minutes' FROM generate_series(91,95) AS id;
+		INSERT INTO ai_audio_transcription_batches VALUES
+			(93,'queued',now() - interval '40 minutes',NULL,now() - interval '40 minutes'),
+			(95,'queued',now(),NULL,now());
+		SELECT enqueue_ai_audio_collection_review(id) FROM generate_series(91,95) AS id;
+		UPDATE ai_audio_collection_reviews SET updated_at=now() - interval '40 minutes' WHERE audio_job_id BETWEEN 91 AND 93;
+	`)
+	leased := func() map[int64]bool {
+		t.Helper()
+		jobs, err := store.LeaseReviews(ctx, 10, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := map[int64]bool{}
+		for _, job := range jobs {
+			ids[job.ID] = true
+		}
+		if err := store.ReleaseReviews(ctx, jobs); err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	// 94 is ready beside a transcribing sibling (95), but was started from the drive.
+	if ids := leased(); !ids[94] || ids[91] || ids[92] || ids[93] {
+		t.Fatalf("a batch submission must wait for its recordings: %v", ids)
+	}
+	var failed int
+	if err := store.QueryRow(ctx, `SELECT count(*) FROM ai_audio_collection_reviews WHERE audio_job_id BETWEEN 91 AND 95 AND state<>'waiting'`).Scan(&failed); err != nil || failed != 0 {
+		t.Fatalf("waiting reviews were taken for stalled: %d %v", failed, err)
+	}
+	execute(`UPDATE ai_audio_transcription_batches SET updated_at=now() - interval '2 hours' WHERE ai_audio_job_id=93`)
+	if ids := leased(); !ids[91] || !ids[92] {
+		t.Fatalf("a batch that stopped moving held the others back: %v", ids)
+	}
+	execute(`
+		UPDATE ai_audio_transcription_batches SET state='completed', updated_at=now() WHERE ai_audio_job_id=93;
+		UPDATE ai_audio_analyses SET transcription_state='succeeded', summary_state='queued' WHERE ai_audio_segment_id=93;
+	`)
+	if ids := leased(); !ids[91] || !ids[92] || !ids[93] {
+		t.Fatalf("the reviews did not become ready together: %v", ids)
+	}
+	execute(`DELETE FROM ai_audio_collection_reviews WHERE audio_job_id BETWEEN 91 AND 95`)
 }
 
 // claim leases the next ready review, as the pool does one at a time.

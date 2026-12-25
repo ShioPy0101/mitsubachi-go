@@ -144,6 +144,31 @@ const readyReview = `
 			)
 `
 
+// submissionTranscribing holds a review of a batch submission back while
+// other recordings of the submission are still being transcribed, so that
+// the reviews become ready together and share requests. Recordings still
+// being split are not waited for: Ruby plans the transcription once they are
+// all ready, or left them behind. A batch that has not moved for the
+// submission's own waiting time is not waited for either.
+const submissionTranscribing = `EXISTS (
+			    SELECT 1 FROM ai_audio_submissions AS submission
+			    JOIN ai_audio_jobs AS sibling ON sibling.ai_audio_submission_id=submission.id AND sibling.id<>job.id
+			    JOIN ai_audio_transcription_batches AS batch ON batch.ai_audio_job_id=sibling.id
+			    WHERE submission.id=job.ai_audio_submission_id AND submission.processing_mode='batch'
+			      AND batch.state IN ('queued','running')
+			      AND batch.updated_at > now() - submission.preparation_timeout_ms * interval '1 millisecond'
+			  )`
+
+// submissionQueued is true while a batch submission's own transcription is
+// queued: it waits for the other recordings to be planned with them, or for
+// its request's turn. Nothing of the job moves then, and that is no stall.
+const submissionQueued = `EXISTS (
+			        SELECT 1 FROM ai_audio_submissions AS submission
+			        JOIN ai_audio_transcription_batches AS batch ON batch.ai_audio_job_id=job.id
+			        WHERE submission.id=job.ai_audio_submission_id AND submission.processing_mode='batch'
+			          AND batch.state='queued'
+			      )`
+
 // upkeep fails expired leases and reviews whose prerequisites failed, and
 // skips reviews of jobs without segments. It runs before every claim.
 func (s Store) upkeep(ctx context.Context) error {
@@ -185,11 +210,21 @@ func (s Store) upkeep(ctx context.Context) error {
 			      -- Stalled: nothing of the job moved for 30 minutes and
 			      -- nothing is waiting for a reason. A quota wait, a
 			      -- scheduled retry, an allocation wait or work under a
-			      -- live lease is waiting, however long it takes.
+			      -- live lease is waiting, however long it takes. So are a
+			      -- batch submission's recordings while they wait for the
+			      -- others, before their transcription or after it.
 			      review.updated_at < now() - interval '30 minutes'
 			      AND (review.next_attempt_at IS NULL OR review.next_attempt_at <= now())
 			      AND NOT EXISTS (SELECT 1 FROM ai_browser_audio_runs WHERE audio_job_id=job.id
 			        AND state='active' AND expires_at > now())
+			      AND NOT `+submissionQueued+`
+			      AND NOT (EXISTS (SELECT 1 FROM ai_audio_submissions WHERE id=job.ai_audio_submission_id AND processing_mode='batch') AND NOT EXISTS (
+			        SELECT 1 FROM ai_audio_segments AS segment
+			        LEFT JOIN ai_audio_analyses AS analysis ON analysis.ai_audio_segment_id=segment.id
+			        WHERE segment.ai_audio_job_id=job.id
+			          AND (analysis.transcription_state IS DISTINCT FROM 'succeeded'
+			            OR (coalesce(analysis.transcription, '') <> '' AND analysis.summary_state NOT IN ('queued','succeeded')))
+			      ))
 			      AND NOT EXISTS (
 			        SELECT 1 FROM ai_audio_segments AS segment
 			        JOIN ai_audio_analyses AS analysis ON analysis.ai_audio_segment_id=segment.id
@@ -272,7 +307,7 @@ func (s Store) LeaseReviews(ctx context.Context, limit, perOwner int) ([]collect
 			                          ORDER BY coalesce(review.next_attempt_at, review.updated_at), review.audio_job_id) AS owner_rank
 			FROM ai_audio_collection_reviews AS review
 			JOIN ai_audio_jobs AS job ON job.id=review.audio_job_id
-	`+readyReview+`
+	`+readyReview+` AND NOT `+submissionTranscribing+`
 		), candidate AS (
 			SELECT review.audio_job_id, coalesce(review.next_attempt_at, review.updated_at) AS ready_at
 			FROM ai_audio_collection_reviews AS review JOIN ready USING (audio_job_id)
