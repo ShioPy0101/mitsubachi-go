@@ -1,5 +1,12 @@
 package collectionreview
 
+import (
+	"context"
+	"time"
+
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+)
+
 // Tag is a tag the organization already has. Aliases are earlier names of a
 // renamed tag, by which the Gateway recognizes it.
 type Tag struct {
@@ -9,7 +16,7 @@ type Tag struct {
 }
 
 // Tagging asks the Gateway to select tags in the request that decides the
-// station names. The worker knows nothing of what the tags mean.
+// station names, or in one of their own when no name needs a decision. The worker knows nothing of what the tags mean.
 type Tagging struct {
 	Tags []Tag `json:"tags"`
 	// Items are the materials without station names. They stay apart from the
@@ -30,6 +37,21 @@ type SelectedTag struct {
 	ItemID int64  `json:"item_id"`
 	ID     *int64 `json:"tag_id"`
 	Name   string `json:"name"`
+}
+
+// offersTags reports that a recording without station names still has
+// something to select: the tags of the organization. New candidates come only
+// from station names.
+func (m *member) offersTags() bool { return m.input.Tags != nil && len(*m.input.Tags) > 0 }
+
+// tagsAlone reports that a failed request was only about tags, so the
+// recording is finished without them: its text and names are complete. The
+// Gateway does the same for a recording whose names need no decision. Here it
+// matters when the Gateway itself cannot answer. A quota wait is still waited
+// for, and a review that was interrupted is taken up again.
+func (m *member) tagsAlone(ctx context.Context, err error) bool {
+	_, wait := audioanalysis.QuotaWait(err, time.Now())
+	return len(m.progress.Text.Mentions) == 0 && !wait && ctx.Err() == nil
 }
 
 // tagging returns what the Gateway needs to select tags, or nil where Rails
