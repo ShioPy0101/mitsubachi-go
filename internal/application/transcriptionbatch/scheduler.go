@@ -19,6 +19,12 @@ import (
 // The member, and before that the organization, whose last request started
 // longest ago goes first, so one heavy user does not hold the queue.
 //
+// Batch submissions are not grouped by time: their recordings finish the
+// split at different times, and a window would send them apart. Ruby holds
+// them until the whole submission is ready, the Worker plans the fewest
+// requests for it (see plan.go), and each planned request is leased and sent
+// as it is, at once. Both kinds take turns in the same order.
+//
 // The database stays authoritative. Every held batch is leased in Ruby, so
 // no other process takes it, and a crash only delays it until its lease
 // expires. Holding is bounded to what idle workers can send, which keeps
@@ -40,6 +46,18 @@ type Scheduler struct {
 }
 
 type owner struct{ organization, membership int64 }
+
+// groupKey is a member's batches grouped by time, or one planned request.
+type groupKey struct {
+	owner
+	submission, request int64
+}
+
+func (k groupKey) planned() bool { return k.submission != 0 }
+
+func keyOf(job Job) groupKey {
+	return groupKey{owner{job.OrganizationID, job.MembershipID}, job.SubmissionID, job.DispatchGroup}
+}
 
 type held struct {
 	jobs  []Job
@@ -76,10 +94,20 @@ func (s Scheduler) Run(ctx context.Context) {
 	}
 
 	idle := s.Workers
-	waiting := map[owner]*held{}
+	waiting := map[groupKey]*held{}
 	served := map[owner]time.Time{}
 	organizations := map[int64]time.Time{}
 	var gate time.Time
+	submissions, _ := s.Worker.Queue.(SubmissionQueue)
+	hold := func(jobs []Job) {
+		for _, job := range jobs {
+			key := keyOf(job)
+			if waiting[key] == nil {
+				waiting[key] = &held{since: now()}
+			}
+			waiting[key].jobs = append(waiting[key].jobs, job)
+		}
+	}
 	defer func() {
 		close(work)
 		for range s.Workers {
@@ -91,20 +119,25 @@ func (s Scheduler) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		// Lease only what idle workers can send: a held batch never waits
 		// behind more than one request.
-		if room := idle*s.MaxBatches - count(waiting); room > 0 && !now().Before(gate) {
+		batches, requests := count(waiting)
+		if submissions != nil && idle > requests && !now().Before(gate) {
+			lease, cancel := context.WithTimeout(ctx, 10*time.Second)
+			s.Worker.planSubmissions(lease, submissions)
+			jobs, err := submissions.LeaseRequests(lease, idle-requests)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("planned audio request lease failed")
+			}
+			hold(jobs)
+		}
+		if room := idle*s.MaxBatches - batches; room > 0 && !now().Before(gate) {
 			lease, cancel := context.WithTimeout(ctx, 10*time.Second)
 			jobs, err := s.Worker.Queue.LeaseBatches(lease, Lease{Limit: min(room, maxLease), PerOwner: s.MaxBatches, Order: s.Policy})
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("audio batch lease failed")
 			}
-			for _, job := range jobs {
-				key := owner{job.OrganizationID, job.MembershipID}
-				if waiting[key] == nil {
-					waiting[key] = &held{since: now()}
-				}
-				waiting[key].jobs = append(waiting[key].jobs, job)
-			}
+			hold(jobs)
 		}
 		for idle > 0 {
 			key, ok := s.next(waiting, served, organizations, now())
@@ -112,7 +145,7 @@ func (s Scheduler) Run(ctx context.Context) {
 				break
 			}
 			dispatch := s.take(waiting, key)
-			served[key], organizations[key.organization] = now(), now()
+			served[key.owner], organizations[key.organization] = now(), now()
 			work <- dispatch
 			idle--
 		}
@@ -121,7 +154,11 @@ func (s Scheduler) Run(ctx context.Context) {
 		if remaining := gate.Sub(now()); remaining > wait {
 			wait = remaining
 		}
-		for _, group := range waiting {
+		for key, group := range waiting {
+			if key.planned() {
+				// Goes as soon as a worker is free, which wakes the loop.
+				continue
+			}
 			// Ask once more just before the window closes, so batches that
 			// arrived meanwhile can join.
 			if remaining := group.since.Add(s.Window).Sub(now()); remaining < wait {
@@ -147,16 +184,16 @@ func (s Scheduler) Run(ctx context.Context) {
 // next picks the member whose group is ready and who was served least
 // recently, first by organization. A group is ready when its window closed
 // or it is full.
-func (s Scheduler) next(waiting map[owner]*held, served map[owner]time.Time, organizations map[int64]time.Time, now time.Time) (owner, bool) {
-	var ready []owner
+func (s Scheduler) next(waiting map[groupKey]*held, served map[owner]time.Time, organizations map[int64]time.Time, now time.Time) (groupKey, bool) {
+	var ready []groupKey
 	for key, group := range waiting {
-		if len(group.jobs) >= s.MaxBatches || groupDuration(group.jobs)+GroupPaddingMS+1000 > MaximumMS ||
+		if key.planned() || len(group.jobs) >= s.MaxBatches || groupDuration(group.jobs)+GroupPaddingMS+1000 > MaximumMS ||
 			!now.Before(group.since.Add(s.Window)) {
 			ready = append(ready, key)
 		}
 	}
 	if len(ready) == 0 {
-		return owner{}, false
+		return groupKey{}, false
 	}
 	sort.Slice(ready, func(i, j int) bool {
 		a, b := ready[i], ready[j]
@@ -164,7 +201,7 @@ func (s Scheduler) next(waiting map[owner]*held, served map[owner]time.Time, org
 			if x, y := organizations[a.organization], organizations[b.organization]; !x.Equal(y) {
 				return x.Before(y)
 			}
-			if x, y := served[a], served[b]; !x.Equal(y) {
+			if x, y := served[a.owner], served[b.owner]; !x.Equal(y) {
 				return x.Before(y)
 			}
 		}
@@ -177,14 +214,16 @@ func (s Scheduler) next(waiting map[owner]*held, served map[owner]time.Time, org
 }
 
 // take removes the batches of one request from the member's group: as many
-// as fit, in lease order. The rest stay held and go next.
-func (s Scheduler) take(waiting map[owner]*held, key owner) Dispatch {
+// as fit, in lease order. The rest stay held and go next. A planned request
+// is within the policy's own number of recordings, so MaxBatches does not
+// cut it.
+func (s Scheduler) take(waiting map[groupKey]*held, key groupKey) Dispatch {
 	group := waiting[key]
 	taken := group.jobs[:1]
 	for _, job := range group.jobs[1:] {
 		// A batch with a saved answer is not sent: it is not grouped.
 		if taken[0].Saved != nil || job.Saved != nil ||
-			job.AudioSpeed.Value() != taken[0].AudioSpeed.Value() || len(taken) >= s.MaxBatches || groupDuration(append(taken[:len(taken):len(taken)], job)) >= MaximumMS {
+			job.AudioSpeed.Value() != taken[0].AudioSpeed.Value() || !key.planned() && len(taken) >= s.MaxBatches || groupDuration(append(taken[:len(taken):len(taken)], job)) >= MaximumMS {
 			break
 		}
 		taken = append(taken, job)
@@ -197,7 +236,7 @@ func (s Scheduler) take(waiting map[owner]*held, key owner) Dispatch {
 }
 
 // release gives held batches back unused when the scheduler stops.
-func (s Scheduler) release(ctx context.Context, waiting map[owner]*held) {
+func (s Scheduler) release(ctx context.Context, waiting map[groupKey]*held) {
 	var list []Report
 	for _, group := range waiting {
 		for _, job := range group.jobs {
@@ -215,12 +254,18 @@ func (s Scheduler) release(ctx context.Context, waiting map[owner]*held) {
 	}
 }
 
-func count(waiting map[owner]*held) int {
-	total := 0
-	for _, group := range waiting {
-		total += len(group.jobs)
+// count is how many batches grouped by time and how many planned requests
+// are held. Each kind has its own room, so neither keeps the other from
+// being leased; next decides which goes first.
+func count(waiting map[groupKey]*held) (batches, requests int) {
+	for key, group := range waiting {
+		if key.planned() {
+			requests++
+		} else {
+			batches += len(group.jobs)
+		}
 	}
-	return total
+	return batches, requests
 }
 
 func newDispatchID() string {

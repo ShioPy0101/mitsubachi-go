@@ -17,9 +17,9 @@ const GroupPaddingMS = 250
 // can, and saves every outcome in one call. Only the request is shared:
 // permission, retry decisions and stored results stay per batch.
 //
-// A failure that belongs to one batch (its sources no longer decode, or the
-// request is larger than the quota admits) does not fail the others: the
-// group is broken up and each batch runs alone. A failure that would recur
+// A failure that belongs to one batch does not fail the others: one whose
+// sources no longer decode is left out, and a request larger than the quota
+// admits is broken up and each batch runs alone. A failure that would recur
 // for any request of the group (quota wait, transient outage) is applied to
 // every batch, so they come back at the same time and can be grouped again.
 //
@@ -81,12 +81,7 @@ func (w Worker) send(ctx context.Context, dispatch Dispatch, r *reports) string 
 		return "split:" + reason
 	}
 	failAll := func(group []Job, failure func(Job) Failure, cause error) string {
-		for _, job := range group {
-			fail := failure(job)
-			fail.DispatchID, fail.DispatchSize = dispatch.ID, len(group)
-			r.add(job, Result{}, fail, cause)
-		}
-		return "failed:" + failure(group[0]).Reason
+		return failTogether(dispatch, group, failure, cause, r)
 	}
 
 	for _, job := range jobs[1:] {
@@ -120,17 +115,34 @@ func (w Worker) send(ctx context.Context, dispatch Dispatch, r *reports) string 
 	return w.sendPermitted(ctx, dispatch, jobs, r)
 }
 
+// failTogether reports one failure on every batch of the request. They share
+// the latest retry time: each computes its own a moment apart, and a request
+// asked for in between would carry only the batches already due.
+func failTogether(dispatch Dispatch, jobs []Job, failure func(Job) Failure, cause error, r *reports) string {
+	failures := make([]Failure, len(jobs))
+	var latest *time.Time
+	for i, job := range jobs {
+		failures[i] = schedule(failure(job), job.Attempt)
+		failures[i].DispatchID, failures[i].DispatchSize = dispatch.ID, len(jobs)
+		if at := failures[i].RetryAt; at != nil && (latest == nil || at.After(*latest)) {
+			latest = at
+		}
+	}
+	for i, job := range jobs {
+		if failures[i].RetryAt != nil {
+			failures[i].RetryAt = latest
+		}
+		r.add(job, Result{}, failures[i], cause)
+	}
+	return "failed:" + failures[0].Reason
+}
+
 // sendPermitted renders, sends and distributes batches Ruby has permitted.
 func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job, r *reports) string {
 	work, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	failAll := func(failure func(Job) Failure, cause error) string {
-		for _, job := range jobs {
-			fail := failure(job)
-			fail.DispatchID, fail.DispatchSize = dispatch.ID, len(jobs)
-			r.add(job, Result{}, fail, cause)
-		}
-		return "failed:" + failure(jobs[0]).Reason
+		return failTogether(dispatch, jobs, failure, cause, r)
 	}
 	parts, owners := combine(jobs)
 	rendering := time.Now()
@@ -143,9 +155,28 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 				return Failure{Reason: "prepare_failed", Retryable: retryable, RetryAt: backoff(job.Attempt)}
 			}, err)
 		}
-		// Find the batch whose sources fail; the others still run.
+		// Find the batches whose sources fail. Rendering is local, so the
+		// others still go in one request instead of one each.
+		readable := make([]Job, 0, len(jobs))
 		for _, job := range jobs {
-			w.runAlone(ctx, job, r)
+			own, _ := combine([]Job{job})
+			if _, err := w.Media.RenderTranscriptionBatch(work, own, job.AudioSpeed); err != nil {
+				retryable := work.Err() != nil
+				r.add(job, Result{}, Failure{Reason: "prepare_failed", Class: audioanalysis.ClassInternal, Retryable: retryable,
+					RetryAt: backoff(job.Attempt)}, err)
+				continue
+			}
+			readable = append(readable, job)
+		}
+		switch len(readable) {
+		case 0:
+		case len(jobs):
+			// Each is fine alone: only their combination failed.
+			for _, job := range jobs {
+				w.runAlone(ctx, job, r)
+			}
+		default:
+			w.sendPermitted(ctx, dispatch, readable, r)
 		}
 		return "split:prepare_failed"
 	}

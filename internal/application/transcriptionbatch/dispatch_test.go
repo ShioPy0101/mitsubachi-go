@@ -135,6 +135,25 @@ func TestDispatchQuotaWaitDefersEveryBatchToTheSameTimeWithoutRendering(t *testi
 	}
 }
 
+// Batches of one request may have been tried a different number of times, so
+// their backoffs differ. The request must still come back whole.
+func TestDispatchRetriesEveryBatchOfARequestAtTheSameTime(t *testing.T) {
+	jobs := groupOf()
+	jobs[1].Attempt = 2
+	queue := &fakeQueue{groups: [][]Job{jobs}}
+	provider := &recordingGateway{err: func([]Part) error {
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_unavailable", GatewayStatus: 503, ProviderStatus: 503}}
+	}}
+	w := Worker{Queue: queue, Media: &countingMedia{}, Gateway: provider}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	first, second := queue.failures[1].RetryAt, queue.failures[2].RetryAt
+	if first == nil || second == nil || !first.Equal(*second) {
+		t.Fatalf("the batches must be due together: %v, %v", first, second)
+	}
+}
+
 type selectiveMedia struct {
 	broken string
 	calls  [][]Part
@@ -162,6 +181,21 @@ func TestDispatchSendsTheOtherBatchesAloneWhenOneSourceCannotBeDecoded(t *testin
 		queue.failures[2].Retryable || len(gateway.requests) != 1 || len(gateway.requests[0]) != 2 {
 		t.Fatalf("only the broken batch may fail: finished=%v failed=%+v requests=%d",
 			queue.finished, queue.failures, len(gateway.requests))
+	}
+}
+
+func TestDispatchKeepsTheReadableBatchesInOneRequestWhenOneSourceCannotBeDecoded(t *testing.T) {
+	jobs := groupOf()
+	third := jobs[0]
+	third.ID, third.JobID, third.SourcePath = 3, 30, "/recordings/third.wav"
+	queue := &fakeQueue{groups: [][]Job{append(jobs, third)}}
+	gateway := &recordingGateway{}
+	w := Worker{Queue: queue, Media: &selectiveMedia{broken: "/recordings/other.wav"}, Gateway: gateway}
+	if _, err := w.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(queue.finished, []int64{1, 3}) || queue.failures[2].Reason != "prepare_failed" || len(gateway.requests) != 1 {
+		t.Fatalf("finished=%v failed=%+v requests=%d", queue.finished, queue.failures, len(gateway.requests))
 	}
 }
 
@@ -493,11 +527,11 @@ func TestSchedulerNeverGroupsABatchWithASavedAnswer(t *testing.T) {
 	jobs := groupOf()
 	jobs[1].Saved = &SavedResponse{ID: 1}
 	s := Scheduler{MaxBatches: 10}
-	waiting := map[owner]*held{{3, 0}: {jobs: jobs}}
-	if first := s.take(waiting, owner{3, 0}); len(first.Batches) != 1 || first.Batches[0].ID != 1 {
+	waiting := map[groupKey]*held{{owner: owner{3, 0}}: {jobs: jobs}}
+	if first := s.take(waiting, groupKey{owner: owner{3, 0}}); len(first.Batches) != 1 || first.Batches[0].ID != 1 {
 		t.Fatalf("first: %+v", first)
 	}
-	if second := s.take(waiting, owner{3, 0}); len(second.Batches) != 1 || second.Batches[0].ID != 2 {
+	if second := s.take(waiting, groupKey{owner: owner{3, 0}}); len(second.Batches) != 1 || second.Batches[0].ID != 2 {
 		t.Fatalf("second: %+v", second)
 	}
 }
