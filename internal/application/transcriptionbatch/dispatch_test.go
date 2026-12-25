@@ -135,6 +135,25 @@ func TestDispatchQuotaWaitDefersEveryBatchToTheSameTimeWithoutRendering(t *testi
 	}
 }
 
+// Batches of one request may have been tried a different number of times, so
+// their backoffs differ. The request must still come back whole.
+func TestDispatchRetriesEveryBatchOfARequestAtTheSameTime(t *testing.T) {
+	jobs := groupOf()
+	jobs[1].Attempt = 2
+	queue := &fakeQueue{groups: [][]Job{jobs}}
+	provider := &recordingGateway{err: func([]Part) error {
+		return &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_unavailable", GatewayStatus: 503, ProviderStatus: 503}}
+	}}
+	w := Worker{Queue: queue, Media: &countingMedia{}, Gateway: provider}
+	if claimed, err := w.RunOne(context.Background()); !claimed || err != nil {
+		t.Fatalf("claimed=%t err=%v", claimed, err)
+	}
+	first, second := queue.failures[1].RetryAt, queue.failures[2].RetryAt
+	if first == nil || second == nil || !first.Equal(*second) {
+		t.Fatalf("the batches must be due together: %v, %v", first, second)
+	}
+}
+
 type selectiveMedia struct {
 	broken string
 	calls  [][]Part
