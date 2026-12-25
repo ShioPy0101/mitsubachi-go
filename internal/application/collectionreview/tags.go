@@ -1,0 +1,76 @@
+package collectionreview
+
+// Tag is a tag the organization already has. Aliases are earlier names of a
+// renamed tag, by which the Gateway recognizes it.
+type Tag struct {
+	ID      int64    `json:"id"`
+	Name    string   `json:"name"`
+	Aliases []string `json:"aliases,omitempty"`
+}
+
+// Tagging asks the Gateway to select tags in the request that decides the
+// station names. The worker knows nothing of what the tags mean.
+type Tagging struct {
+	Tags []Tag `json:"tags"`
+	// Items are the materials without station names. They stay apart from the
+	// question's own items, so that the station decision is asked as before.
+	Items []TagItem `json:"items"`
+}
+
+// TagItem is a material as the text model left it.
+type TagItem struct {
+	ID    int64   `json:"id"`
+	Title *string `json:"title"`
+	Text  string  `json:"text"`
+}
+
+// SelectedTag is a tag selected for one material. ID is nil for a tag the
+// organization does not have yet.
+type SelectedTag struct {
+	ItemID int64  `json:"item_id"`
+	ID     *int64 `json:"tag_id"`
+	Name   string `json:"name"`
+}
+
+// tagging returns what the Gateway needs to select tags, or nil where Rails
+// sent no tags because the organization's policy leaves them out.
+func (m *member) tagging(mentioned map[int64]bool) *Tagging {
+	if m.input.Tags == nil {
+		return nil
+	}
+	tagging := &Tagging{Tags: *m.input.Tags, Items: []TagItem{}}
+	edits := editsByID(m.progress.Text.Items)
+	for _, item := range m.input.Items {
+		if !mentioned[item.ID] {
+			edit := edits[item.ID]
+			tagging.Items = append(tagging.Items, TagItem{ID: item.ID, Title: edit.Title, Text: correctedText(item, edit)})
+		}
+	}
+	return tagging
+}
+
+// selectedTags are the tags of the plan: those the Gateway selected among what
+// it was sent. An id that was not sent, or an unknown material, is left out.
+// Nil means that no selection was made, which is not the same as none selected.
+func (m *member) selectedTags() *[]SelectedTag {
+	if m.input.Tags == nil || m.progress.Stations == nil || m.progress.Stations.Tags == nil {
+		return nil
+	}
+	sent := make(map[int64]bool, len(*m.input.Tags))
+	for _, tag := range *m.input.Tags {
+		sent[tag.ID] = true
+	}
+	items := make(map[int64]bool, len(m.input.Items))
+	for _, item := range m.input.Items {
+		items[item.ID] = true
+	}
+	selected := []SelectedTag{}
+	for _, tag := range *m.progress.Stations.Tags {
+		if !items[tag.ItemID] || (tag.ID != nil && !sent[*tag.ID]) || (tag.ID == nil && tag.Name == "") {
+			m.left.add("tag_not_offered", 1)
+			continue
+		}
+		selected = append(selected, tag)
+	}
+	return &selected
+}

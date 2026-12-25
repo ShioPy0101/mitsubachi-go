@@ -106,7 +106,8 @@ func (c *Client) Summarize(ctx context.Context, transcript string, segments []au
 
 func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.Input) (collectionreview.Result, error) {
 	var result collectionreview.Result
-	input.Snapshot = ""
+	// Tags are selected with the station names, which this request does not decide.
+	input.Snapshot, input.Tags = "", nil
 	body, err := json.Marshal(input)
 	if err != nil {
 		return result, err

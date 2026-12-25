@@ -45,6 +45,7 @@ type StationQuestion struct {
 	DocumentSummary *string          `json:"document_summary"`
 	Items           []StationItem    `json:"items"`
 	Mentions        []StationMention `json:"mentions"`
+	Tagging         *Tagging         `json:"tagging,omitempty"`
 }
 
 type StationItem struct {
@@ -98,6 +99,8 @@ type StationProgress struct {
 	Skipped   string            `json:"skipped,omitempty"`
 	Decisions []StationDecision `json:"decisions,omitempty"`
 	Patches   []Patch           `json:"patches,omitempty"`
+	// Tags is nil when the Gateway asked the model about no tag.
+	Tags *[]SelectedTag `json:"tags,omitempty"`
 }
 
 const (
@@ -205,6 +208,7 @@ func (m *member) stationQuestion() StationQuestion {
 			Summary: edit.Summary, Formatted: edit.Formatted,
 			Entities: append([]string{}, edit.Entities...), Keywords: append([]string{}, edit.Keywords...)})
 	}
+	question.Tagging = m.tagging(mentioned)
 	return question
 }
 
