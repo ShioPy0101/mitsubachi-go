@@ -178,22 +178,27 @@ func (m *member) routes() []Route {
 }
 
 // skipStations finishes the second stage where there is nothing to decide:
-// the policy of the job leaves it out, or the recording names no station.
+// the policy of the job leaves it out, or the recording names no station and
+// the organization has no tag to select. Whether names that were found need
+// the decision model, only the Gateway can tell.
 func (m *member) skipStations() {
 	switch {
 	case !m.job.ProperNouns:
 		m.progress.Stations = &StationProgress{Skipped: skippedDisabled}
-	case len(m.progress.Text.Mentions) == 0:
+	case len(m.progress.Text.Mentions) == 0 && !m.offersTags():
 		m.progress.Stations = &StationProgress{Skipped: skippedNoNames}
 	}
 }
 
-// decided reports that the decision model answered, whatever it chose.
+// decided reports that the decision model answered about the station names,
+// whatever it chose. An answer about the tags alone does not count.
 func (s *StationProgress) decided() bool { return s != nil && s.Skipped == "" }
 
 func (m *member) stationQuestion() StationQuestion {
 	text := m.progress.Text
-	question := StationQuestion{ID: m.job.ID, Folder: text.Folder, DocumentSummary: text.DocumentSummary, Mentions: text.Mentions}
+	// A recording without station names has neither: the Gateway wants empty lists, not null.
+	question := StationQuestion{ID: m.job.ID, Folder: text.Folder, DocumentSummary: text.DocumentSummary,
+		Items: []StationItem{}, Mentions: append([]StationMention{}, text.Mentions...)}
 	mentioned := map[int64]bool{}
 	for _, mention := range text.Mentions {
 		mentioned[mention.ItemID] = true
@@ -246,6 +251,9 @@ func (w Worker) decideStations(ctx context.Context, m *member) error {
 		slog.Info("station decision failed", "collection_review_id", m.job.ID, "failure_class", failureClassOf(err),
 			"elapsed_ms", time.Since(started).Milliseconds())
 		reason := stationsGivenUp(denial)
+		if reason == "" && m.tagsAlone(ctx, err) {
+			reason = skippedNoNames
+		}
 		if reason == "" {
 			return err
 		}
@@ -255,7 +263,10 @@ func (w Worker) decideStations(ctx context.Context, m *member) error {
 			cancel()
 		}
 		progress = StationProgress{Skipped: reason}
-		record = StageRecord{Stage: stationStage, RequestID: denial.Failure.RequestID, Model: denial.Failure.Model}
+		record = StageRecord{Stage: stationStage}
+		if denial != nil {
+			record.RequestID, record.Model = denial.Failure.RequestID, denial.Failure.Model
+		}
 	}
 	for _, decision := range progress.Decisions {
 		if decision.Outcome == "replaced" {
