@@ -346,8 +346,16 @@ func TestDecideStationsSendsTheWholeResultAndKeepsSearchFailuresRetryable(t *tes
 	// The Gateway requires every field, null when there is no value.
 	want := `{"document_id":7,"folder_title":null,"document_summary":null,"items":[{"id":1,"text":"鶴ガです","title":null,"summary":null,"formatted":null,"entities":[],"keywords":[]}],` +
 		`"mentions":[{"id":1,"item_id":1,"text":"鶴ガ","original":null,"reading":null,"role":"next_stop","route":null}]}`
-	if body != want {
+	if body != want || answer.Tags != nil {
 		t.Fatalf("body %s", body)
+	}
+
+	question.Tagging = &collectionreview.Tagging{Tags: []collectionreview.Tag{{ID: 5, Name: "車内放送", Aliases: []string{}}}, Items: []collectionreview.TagItem{}}
+	reply = `{"skipped":null,"decisions":[],"patches":[],"tags":[]}`
+	answer, err = client.DecideStations(t.Context(), question)
+	if err != nil || answer.Tags == nil || len(*answer.Tags) != 0 ||
+		body != strings.TrimSuffix(want, "}")+`,"tagging":{"tags":[{"id":5,"name":"車内放送"}],"items":[]}}` {
+		t.Fatalf("body %s answer %+v %v", body, answer, err)
 	}
 
 	for code, transient := range map[string]bool{"station_search_failed": true, "station_index_not_configured": false} {

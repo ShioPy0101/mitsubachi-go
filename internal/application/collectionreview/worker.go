@@ -54,6 +54,9 @@ type Input struct {
 	Source       string        `json:"source_filename"`
 	Folder       string        `json:"folder_name"`
 	Items        []Item        `json:"items"`
+	// Tags are the organization's tags. Nil: its policy does not tag
+	// automatically. Empty: it does, and there is no tag yet.
+	Tags *[]Tag `json:"tags,omitempty"`
 }
 
 type Change struct {
@@ -95,8 +98,10 @@ type Result struct {
 	Context         *GroupContext                `json:"context,omitempty"`
 	// ProperNounsDecided tells Rails that the decision model answered, so the
 	// text model's result is a step of its own in the history.
-	ProperNounsDecided bool   `json:"proper_nouns_decided,omitempty"`
-	Usage              *Usage `json:"usage,omitempty"`
+	ProperNounsDecided bool `json:"proper_nouns_decided,omitempty"`
+	// Tags are those selected for the materials; nil when none were asked about.
+	Tags  *[]SelectedTag `json:"tags,omitempty"`
+	Usage *Usage         `json:"usage,omitempty"`
 }
 
 type GroupContext struct {
