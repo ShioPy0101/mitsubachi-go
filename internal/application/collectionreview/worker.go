@@ -25,16 +25,19 @@ var ErrSourceChanged = errors.New("collection materials changed after the review
 var ErrSourceUnavailable = errors.New("collection source temporarily unavailable")
 
 type Item struct {
-	ID               int64    `json:"id"`
-	Position         int      `json:"position"`
-	StartMS          int64    `json:"start_ms"`
-	EndMS            int64    `json:"end_ms"`
-	Filename         string   `json:"filename"`
-	Raw              string   `json:"raw"`
-	Corrected        *string  `json:"corrected"`
-	Formatted        *string  `json:"formatted"`
-	ProposedFilename *string  `json:"proposed_filename"`
-	Entities         []string `json:"entities"`
+	ID       int64  `json:"id"`
+	Position int    `json:"position"`
+	StartMS  int64  `json:"start_ms"`
+	EndMS    int64  `json:"end_ms"`
+	Filename string `json:"filename"`
+	Raw      string `json:"raw"`
+	// TranscriptMissing tells that part of the item's audio has no transcript
+	// (which is not silence), so that nothing is made up for it.
+	TranscriptMissing bool     `json:"transcript_missing,omitempty"`
+	Corrected         *string  `json:"corrected"`
+	Formatted         *string  `json:"formatted"`
+	ProposedFilename  *string  `json:"proposed_filename"`
+	Entities          []string `json:"entities"`
 	// Units are the timed transcript rows of the item, in order. The review
 	// may group them into sentences; their times stay those stored by Rails.
 	Units []string `json:"units,omitempty"`
