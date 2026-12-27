@@ -166,6 +166,10 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 	}
 	headers := http.Header{}
 	headers.Set("X-Transcript-Format", "pieces")
+	// An answer the provider did not finish is wanted too: what it lacks is
+	// told apart from silence here (see transcriptionbatch.Recovery). A Gateway
+	// only gives one to a worker that says so.
+	headers.Set("X-Accept-Incomplete", "true")
 	if len(parts) > 0 {
 		headers.Set("X-Recognition-Duration-Ms", strconv.FormatInt(parts[len(parts)-1].EndMS, 10))
 	}
