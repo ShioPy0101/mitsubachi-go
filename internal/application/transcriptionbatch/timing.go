@@ -71,6 +71,10 @@ type placement struct {
 	owners []int
 }
 
+// heardAt is what a piece proves was heard, on the audio sent. end is the
+// provider's end only where it was restored to the source too; otherwise it
+// is the start: an end past the word's own stream says nothing of the audio
+// it runs over, which may be another recording's.
 type heardAt struct {
 	start, end int64
 	ok         bool
@@ -135,8 +139,8 @@ func placeDoubting(pieces []Piece, doubtful []bool, sent, original []Part, batch
 					}
 					times[i] = known{start: start, end: end, last: last, batch: batch, ok: true}
 					p.heard[i] = heardAt{start: *piece.StartMS, end: *piece.StartMS, ok: true}
-					if piece.EndMS != nil {
-						p.heard[i].end = max(*piece.StartMS, *piece.EndMS)
+					if word.EndMS != nil {
+						p.heard[i].end = *piece.EndMS
 					}
 				}
 			}

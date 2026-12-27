@@ -306,3 +306,58 @@ func TestOneRecordingAloneIsRecoveredTheSameWay(t *testing.T) {
 		t.Fatalf("missing: %+v", got)
 	}
 }
+
+// The provider's end of the last word is no evidence of what it heard after
+// that word: an end the timeline rules refuse must not hide the recordings
+// that have no transcript.
+func TestAnEndThatCannotBeTrustedDoesNotHideMissingRecordings(t *testing.T) {
+	const start = 57_100
+	for name, c := range map[string]struct {
+		end *int64
+		// from is where the transcript of the first recording surely stops.
+		from int64
+	}{
+		"at the end of the third recording": {at(requestEnd), start},
+		"in the second recording":           {at(secondStart + 30_000), start},
+		"in the silence between recordings": {at(60_100), start},
+		"past all the audio":                {at(requestEnd + 50_000), start},
+		"before its start":                  {at(start - 5_000), start},
+		"missing":                           {nil, start},
+		"as it should be":                   {at(start + 300), start + 300},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := append(spokenAt(100, 300, slices.Repeat(speech, 19)...), Piece{Text: "Goodbye.", StartMS: at(start), EndMS: c.end})
+			queue := answerOf(t, "incomplete", raw)
+			if !reflect.DeepEqual(queue.finished, []int64{1}) {
+				t.Fatalf("recordings without a transcript were completed: finished=%v", queue.finished)
+			}
+			for _, id := range []int64{2, 3} {
+				if got := queue.failures[id]; got.Reason != "transcription_missing" ||
+					!reflect.DeepEqual(got.Recovery.Missing, []SourceRange{{StartMS: 0, EndMS: 60_000}}) {
+					t.Fatalf("batch %d: %+v", id, got)
+				}
+			}
+			first := queue.results[1]
+			if len(first.Words) != 191 || first.Recovery.Status != RecoveryPartial ||
+				!reflect.DeepEqual(first.Recovery.Missing, []SourceRange{{StartMS: c.from, EndMS: 60_000}}) {
+				t.Fatalf("first: %d words, %+v", len(first.Words), first.Recovery)
+			}
+			// What the provider gave stays as it gave it.
+			if last := first.Words[190]; *last.ProviderStartMS != start || !reflect.DeepEqual(last.ProviderEndMS, c.end) ||
+				!reflect.DeepEqual(queue.requests[0].Response.Pieces, raw) {
+				t.Fatalf("the provider's times were changed: %+v", last)
+			}
+		})
+	}
+}
+
+func TestAnEndThatCannotBeTrustedDoesNotHideWhatARepetitionReplaced(t *testing.T) {
+	last := timedPiece("Goodbye.", 50_000, thirdStart+19_000)
+	queue := answerOf(t, "completed", spokenAt(100, 300, speech...), []Piece{last}, looped(50_300, 1020), spokenAt(thirdStart+20_000, 300, speech...))
+	if !reflect.DeepEqual(queue.finished, []int64{1, 3}) || queue.failures[2].Reason != "transcription_missing" {
+		t.Fatalf("finished=%v failures=%+v", queue.finished, queue.failures)
+	}
+	if got := queue.requests[0].Recovery.Repetitions[0].Batches; !reflect.DeepEqual(got, []int{0, 1, 2}) {
+		t.Fatalf("affected: %v", got)
+	}
+}
