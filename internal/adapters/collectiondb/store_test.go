@@ -471,14 +471,17 @@ func TestCollectionQueue(t *testing.T) {
 		Destination: "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent",
 		SentAt:      time.Now(), GatewayRequestID: "request-id",
 		Body: []byte(`{"contents":[null]}`), RespondedAt: "2026-12-28T00:00:01.000Z", Response: `{"candidates":[]}`,
+		Verdict: "unusable", FailureCode: "provider_invalid_decisions", ProviderStateAbsent: true, Validation: []byte(`{"stage":"content"}`),
 	}}
 	if err := store.RecordProviderPosts(ctx, *job, "organization", posts); err != nil {
 		t.Fatal(err)
 	}
-	var stage, body, answer string
-	if err := pool.QueryRow(ctx, `SELECT details->>'stage', details->'provider_posts'->0->'body'->>'contents', details->'provider_posts'->0->>'response'
+	var stage, body, answer, outcome string
+	if err := pool.QueryRow(ctx, `SELECT details->>'stage', details->'provider_posts'->0->'body'->>'contents', details->'provider_posts'->0->>'response',
+		concat_ws(' ', details->'provider_posts'->0->>'verdict', details->'provider_posts'->0->>'failure_code',
+		    details->'provider_posts'->0->>'provider_state_absent', details->'provider_posts'->0->'validation'->>'stage')
 		FROM ai_audit_events WHERE audio_job_id=1 AND organization_id=7 AND actor_user_id=27 AND event='provider_post'`).
-		Scan(&stage, &body, &answer); err != nil || answer != `{"candidates":[]}` || stage != "organization" || body != "[null]" {
+		Scan(&stage, &body, &answer, &outcome); err != nil || outcome != "unusable provider_invalid_decisions true content" || answer != `{"candidates":[]}` || stage != "organization" || body != "[null]" {
 		t.Fatalf("provider POST audit missing: %q %q %v", stage, body, err)
 	}
 
