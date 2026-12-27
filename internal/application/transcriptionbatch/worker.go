@@ -116,6 +116,12 @@ type Transcript struct {
 	// Corrected tells that the Gateway answered with times it had corrected
 	// (an older Gateway): they are not the provider's own.
 	Corrected bool
+	// Exchange is what the Gateway reported of the provider request, to be
+	// saved with its answer.
+	Exchange *audioanalysis.Exchange `json:"-"`
+	// AnswerGzip is the provider's answer as received, packed by the Gateway
+	// (gzip in base64). It is only passed on to be kept, never opened here.
+	AnswerGzip string `json:"-"`
 	Metrics
 }
 
@@ -164,6 +170,11 @@ type ProviderRequest struct {
 	Response         *SavedTranscript `json:"response,omitempty"`
 	Unplaced         []UnplacedWord   `json:"unplaced,omitempty"`
 	Unusable         *UnusableAnswer  `json:"unusable,omitempty"`
+	// Exchange is recorded beside the answer: times, statuses and the check
+	// that refused it.
+	Exchange *audioanalysis.Exchange `json:"exchange,omitempty"`
+	// AnswerGzip is the answer behind Response, as received (see Transcript).
+	AnswerGzip string `json:"answer_gzip,omitempty"`
 }
 
 type RequestLease struct {
@@ -227,6 +238,9 @@ type Failure struct {
 	GatewayStatus     int        `json:"gateway_status,omitempty"`
 	ProviderStatus    int        `json:"provider_status,omitempty"`
 	ProviderRPCStatus string     `json:"provider_rpc_status,omitempty"`
+	// Exchange is set for a request the provider refused or left without a
+	// usable answer: nothing else records when it was sent.
+	Exchange *audioanalysis.Exchange `json:"exchange,omitempty"`
 	// Replacement is set when the request was too large: the batch's ranges
 	// planned again into batches of the size that fits.
 	Replacement []audio.RecognitionBatch `json:"replacement,omitempty"`
@@ -550,6 +564,7 @@ func gatewayFailure(err error, attempt int) Failure {
 	fail.ProviderRPCStatus = rejection.Failure.ProviderRPCStatus
 	fail.GatewayRequestID = rejection.Failure.RequestID
 	fail.Model = rejection.Failure.Model
+	fail.Exchange = rejection.Failure.Exchange
 	if fromGemini {
 		fail.RequestCount = 1
 	}

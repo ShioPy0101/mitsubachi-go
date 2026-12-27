@@ -315,7 +315,7 @@ func (g *untimedGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Pa
 			timedPiece("一", parts[0].StartMS+10, parts[0].StartMS+200),
 			{Text: "どちら"},
 			timedPiece("三", parts[2].StartMS+10, parts[2].StartMS+200),
-		}, Metrics: Metrics{RequestCount: 1, GatewayRequestID: "shared"}}, nil
+		}, AnswerGzip: "packed", Metrics: Metrics{RequestCount: 1, GatewayRequestID: "shared"}}, nil
 	}
 	var pieces []Piece
 	for _, part := range parts {
@@ -354,7 +354,7 @@ func TestDispatchUsesTheFirstAnswerOfASharedRequestAsItIsAndKeepsUnplacedTextOnc
 	}
 	// The answer is saved once for the request, with the unplaced word and
 	// the batches it may belong to; each outcome names it.
-	if len(queue.requests) != 1 {
+	if len(queue.requests) != 1 || queue.requests[0].AnswerGzip != "packed" {
 		t.Fatalf("requests saved: %+v", queue.requests)
 	}
 	saved := queue.requests[0]
@@ -471,7 +471,8 @@ func TestDispatchKeepsAnUnusableAnswerOnceForTheRequest(t *testing.T) {
 	queue := &fakeQueue{groups: [][]Job{groupOf()}}
 	err := &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gemini", Code: "provider_incomplete_transcription",
 		Class: audioanalysis.ClassProviderContract, GatewayStatus: 422, ProviderStatus: 200, ProviderResponse: "raw answer",
-		RequestID: "0b6c7c43-6f0e-4b8e-9c1a-6a8f2d8b1e11"}}
+		RequestID: "0b6c7c43-6f0e-4b8e-9c1a-6a8f2d8b1e11",
+		Exchange:  &audioanalysis.Exchange{ProviderStatus: 200, ProviderState: "incomplete", GatewayStatus: 422}}}
 	w := Worker{Queue: queue, Media: fakeMedia{}, Gateway: answeredGateway{err: err}}
 	if _, runErr := w.RunOne(context.Background()); runErr != nil {
 		t.Fatal(runErr)
@@ -479,6 +480,9 @@ func TestDispatchKeepsAnUnusableAnswerOnceForTheRequest(t *testing.T) {
 	if len(queue.requests) != 1 || queue.requests[0].Unusable == nil || queue.requests[0].Unusable.Body != "raw answer" ||
 		queue.requests[0].Unusable.ProviderStatus != 200 || queue.requests[0].Response != nil {
 		t.Fatalf("saved: %+v", queue.requests)
+	}
+	if exchange := queue.requests[0].Exchange; exchange == nil || exchange.ProviderState != "incomplete" || exchange.GatewayStatus != 422 {
+		t.Fatalf("the exchange was not saved with the answer: %+v", exchange)
 	}
 	if queue.failures[1].TranscriptionRequestID != 1 || queue.failures[2].TranscriptionRequestID != 1 || queue.failures[1].Retryable {
 		t.Fatalf("failures: %+v", queue.failures)

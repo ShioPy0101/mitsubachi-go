@@ -97,6 +97,21 @@ type ProviderPost struct {
 	ProviderRequestID string          `json:"provider_request_id,omitempty"`
 	Status            *int            `json:"status"`
 	Body              json.RawMessage `json:"body"`
+	// RespondedAt and Response are only passed on to be recorded: when the
+	// answer arrived, and an HTTP 2xx answer not kept elsewhere, as received.
+	// ResponseOmitted says why such an answer is not here.
+	RespondedAt     string `json:"responded_at,omitempty"`
+	Response        string `json:"response,omitempty"`
+	ResponseOmitted string `json:"response_omitted,omitempty"`
+	// What became of this one call. A Gateway request may make several, and
+	// may succeed although a call did not, so it is not the request's result.
+	Verdict             string          `json:"verdict,omitempty"`
+	FailureCode         string          `json:"failure_code,omitempty"`
+	Validation          json.RawMessage `json:"validation,omitempty"`
+	ProviderState       string          `json:"provider_state,omitempty"`
+	ProviderStateAbsent bool            `json:"provider_state_absent,omitempty"`
+	InputTokens         *int            `json:"input_tokens,omitempty"`
+	OutputTokens        *int            `json:"output_tokens,omitempty"`
 }
 
 type Failure struct {
@@ -130,6 +145,11 @@ type Failure struct {
 	// ProviderResponse is the provider's HTTP 2xx answer as received, when it
 	// could not be used. It is kept, never asked for again.
 	ProviderResponse string `json:"provider_response,omitempty"`
+	// Validation says which check of the Gateway refused that answer.
+	Validation json.RawMessage `json:"validation,omitempty"`
+	// Exchange is what is known of the provider request (see Exchange). It is
+	// recorded with a transcription request, not with the failure.
+	Exchange *Exchange `json:"-"`
 	// Result is what the worker had obtained when the work failed after the
 	// provider answered: a result Ruby refused to save, or the answers to the
 	// requests before the one that failed. It is kept, never asked for again.

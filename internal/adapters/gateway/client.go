@@ -157,9 +157,12 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 		// Pointers tell a missing or null field apart from an empty value.
 		Pieces *[]transcriptionbatch.Piece `json:"pieces"`
 		// Words come from an older Gateway, which corrects the times first.
-		Words     *[]legacyWord `json:"words"`
-		NoSpeech  *bool         `json:"no_speech"`
-		RequestID string        `json:"request_id"`
+		Words     *[]legacyWord   `json:"words"`
+		NoSpeech  *bool           `json:"no_speech"`
+		RequestID string          `json:"request_id"`
+		Exchange  json.RawMessage `json:"provider_exchange"`
+		// AnswerGzip is missing from an older Gateway.
+		AnswerGzip string `json:"provider_answer_gzip"`
 	}
 	headers := http.Header{}
 	headers.Set("X-Transcript-Format", "pieces")
@@ -206,6 +209,10 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 	if err != nil {
 		return result.Transcript, err
 	}
+	if result.Transcript.Exchange = audioanalysis.ReadExchange(result.Exchange, http.StatusOK); result.Transcript.Exchange != nil {
+		result.Transcript.Exchange.InputTokens = result.Transcript.InputTokens
+		result.Transcript.Exchange.OutputTokens = result.Transcript.OutputTokens
+	}
 	// Structure, not content, decides whether the response is complete. An
 	// empty list is a valid result (no speech in any part); a missing list,
 	// or no_speech contradicting the text, breaks the contract.
@@ -220,6 +227,7 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 		}}
 	}
 	result.Transcript.Pieces = pieces
+	result.Transcript.AnswerGzip = result.AnswerGzip
 	result.Transcript.NoSpeech = !spoken
 	return result.Transcript, nil
 }
@@ -337,6 +345,8 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 			RetryAfterSeconds int                          `json:"retry_after_seconds"`
 			ProviderPosts     []audioanalysis.ProviderPost `json:"provider_posts"`
 			ProviderResponse  string                       `json:"provider_response"`
+			ProviderExchange  json.RawMessage              `json:"provider_exchange"`
+			Validation        json.RawMessage              `json:"validation"`
 		}
 		// An error may carry the provider's answer as received (an HTTP 2xx
 		// answer that could not be used): it is read whole, like a result.
@@ -358,6 +368,8 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 		if decoded {
 			failure.Model = audioanalysis.CleanModel(wire.Model)
 			failure.ProviderPosts = wire.ProviderPosts
+			failure.Exchange = audioanalysis.ReadExchange(wire.ProviderExchange, resp.StatusCode)
+			failure.Validation = audioanalysis.CleanValidation(wire.Validation)
 			if requestIDPattern.MatchString(wire.RequestID) {
 				failure.RequestID = wire.RequestID
 			}

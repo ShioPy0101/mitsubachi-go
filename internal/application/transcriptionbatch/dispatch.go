@@ -297,7 +297,7 @@ func (w Worker) keep(ctx context.Context, dispatchID string, jobs []Job, sent, o
 	return w.record(ctx, ProviderRequest{DispatchID: dispatchID, GatewayRequestID: transcript.GatewayRequestID,
 		Model: transcript.Model, RequestMS: requestMS, Parts: savedParts(sent, original),
 		Response: &SavedTranscript{Pieces: pieces, NoSpeech: transcript.NoSpeech, ProviderTimes: times},
-		Unplaced: placed.unplacedWords()}, jobs)
+		Unplaced: placed.unplacedWords(), Exchange: transcript.Exchange, AnswerGzip: transcript.AnswerGzip}, jobs)
 }
 
 // keepUnusable saves an HTTP 2xx answer that could not be used, as received,
@@ -309,7 +309,7 @@ func (w Worker) keepUnusable(ctx context.Context, dispatchID string, jobs []Job,
 	}
 	failure := rejection.Failure
 	return w.record(ctx, ProviderRequest{DispatchID: dispatchID, GatewayRequestID: failure.RequestID, Model: failure.Model,
-		RequestMS: requestMS, Parts: savedParts(sent, original),
+		RequestMS: requestMS, Parts: savedParts(sent, original), Exchange: failure.Exchange,
 		Unusable: &UnusableAnswer{ProviderStatus: failure.ProviderStatus, FailureCode: failure.Code, Body: failure.ProviderResponse}}, jobs)
 }
 
