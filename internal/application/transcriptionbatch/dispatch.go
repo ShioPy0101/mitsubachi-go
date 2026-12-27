@@ -233,30 +233,38 @@ func (w Worker) sendPermitted(ctx context.Context, dispatch Dispatch, jobs []Job
 			return fail
 		}, err)
 	}
-	placed := placement{words: make([][]Word, len(jobs))}
+	placed := answer{placement: placement{words: make([][]Word, len(jobs))}}
 	var kept keptRequest
 	if sending {
 		// Each piece goes to the recording it was spoken in. Text that may
 		// belong to more than one is given to none: it is kept once, with the
 		// request. A recording left without text keeps the answer as it is.
-		placed = place(transcript.Pieces, rendered.Parts, parts, len(jobs))
+		// One the answer broke off before, or lost to a runaway repetition, is
+		// not left as silence: it fails, and the others are used.
+		placed = interpret(transcript, rendered.Parts, parts, len(jobs), rendered.DurationMS())
 		kept = w.keep(ctx, dispatch.ID, jobs, rendered.Parts, parts, rendered.DurationMS(), transcript, placed)
 	}
 	// One provider request: its usage is counted once, on the first batch.
 	shared := Metrics{EstimatedInputTokens: transcript.EstimatedInputTokens, InputTokens: transcript.InputTokens,
 		OutputTokens: transcript.OutputTokens, RequestCount: transcript.RequestCount}
 	for i, job := range jobs {
-		result := placed.result(i, transcript, rendered.Parts, parts, rendered.DurationMS())
-		result.Quiet = !sending
-		result.Metrics = measured(job)
-		result.GatewayRequestID, result.Model = transcript.GatewayRequestID, transcript.Model
-		result.Kept = kept.of(job, jobs)
+		metrics := measured(job)
+		metrics.GatewayRequestID, metrics.Model = transcript.GatewayRequestID, transcript.Model
 		if len(jobs) > 1 {
-			result.DispatchID, result.DispatchSize = dispatch.ID, len(jobs)
+			metrics.DispatchID, metrics.DispatchSize = dispatch.ID, len(jobs)
 		}
 		if i == 0 {
-			result.Metrics.addUsage(shared)
+			metrics.addUsage(shared)
 		}
+		if fail, ok := placed.missing(i, transcript); ok {
+			fail.Metrics, fail.Kept = metrics, kept.of(job, jobs)
+			r.add(job, Result{}, fail, errMissing)
+			continue
+		}
+		result := placed.result(i, transcript, rendered.Parts, parts, rendered.DurationMS())
+		result.Quiet = !sending
+		result.Metrics = metrics
+		result.Kept = kept.of(job, jobs)
 		r.add(job, result, Failure{}, nil)
 	}
 	return "completed"
@@ -285,7 +293,7 @@ func (k keptRequest) of(job Job, jobs []Job) Kept {
 // answer is not lost, and a batch leased again takes its share of it
 // instead of asking the provider again.
 func (w Worker) keep(ctx context.Context, dispatchID string, jobs []Job, sent, original []Part, requestMS int64,
-	transcript Transcript, placed placement) keptRequest {
+	transcript Transcript, placed answer) keptRequest {
 	times := "provider"
 	if transcript.Corrected {
 		times = "gateway"
@@ -296,7 +304,8 @@ func (w Worker) keep(ctx context.Context, dispatchID string, jobs []Job, sent, o
 	}
 	return w.record(ctx, ProviderRequest{DispatchID: dispatchID, GatewayRequestID: transcript.GatewayRequestID,
 		Model: transcript.Model, RequestMS: requestMS, Parts: savedParts(sent, original),
-		Response: &SavedTranscript{Pieces: pieces, NoSpeech: transcript.NoSpeech, ProviderTimes: times},
+		Response: &SavedTranscript{Pieces: pieces, NoSpeech: transcript.NoSpeech, ProviderTimes: times, ProviderState: transcript.ProviderState},
+		Recovery: placed.recovery,
 		Unplaced: placed.unplacedWords(), Exchange: transcript.Exchange, AnswerGzip: transcript.AnswerGzip}, jobs)
 }
 
@@ -337,8 +346,12 @@ func fromSaved(job Job) (Result, Failure, error) {
 	}
 	sent, original := restoredParts(saved.Parts)
 	transcript := Transcript{Pieces: saved.Response.Pieces, NoSpeech: saved.Response.NoSpeech,
-		Corrected: saved.Response.ProviderTimes == "gateway"}
-	placed := place(transcript.Pieces, sent, original, saved.BatchCount)
+		Corrected: saved.Response.ProviderTimes == "gateway", ProviderState: saved.Response.ProviderState}
+	placed := interpret(transcript, sent, original, saved.BatchCount, saved.RequestMS)
+	if fail, ok := placed.missing(saved.Position, transcript); ok {
+		fail.GatewayRequestID, fail.Model, fail.TranscriptionRequestID = saved.GatewayRequestID, saved.Model, saved.ID
+		return Result{}, fail, errMissing
+	}
 	result := placed.result(saved.Position, transcript, sent, original, saved.RequestMS)
 	result.GatewayRequestID, result.Model = saved.GatewayRequestID, saved.Model
 	result.TranscriptionRequestID = saved.ID

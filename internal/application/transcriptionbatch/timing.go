@@ -13,7 +13,8 @@ const (
 	// source timeline.
 	TimingTimed = "timed"
 	// TimingUnordered: the provider's start contradicts the order of its
-	// transcript (the order is kept, the time is not trusted).
+	// transcript, or collapsed together with a runaway repetition beside it
+	// (the order is kept, the time is not trusted).
 	TimingUnordered = "unordered"
 	// TimingOutside: the provider's start lies on no recording's audio (the
 	// silence between recordings, or past the end).
@@ -64,6 +65,15 @@ type placement struct {
 	words    [][]Word
 	unplaced []Word
 	between  [][2]int
+	// For each piece given: its trusted time on the audio sent, and the batch
+	// it went to (-1: none).
+	heard  []heardAt
+	owners []int
+}
+
+type heardAt struct {
+	start, end int64
+	ok         bool
 }
 
 // place works out, for each piece, its time on the source and its batch.
@@ -77,8 +87,16 @@ type placement struct {
 // a piece without one goes by the order of the transcript, between the
 // trusted pieces around it.
 func place(pieces []Piece, sent, original []Part, batches int) placement {
-	p := placement{words: make([][]Word, batches)}
-	ordered := inOrder(pieces)
+	return placeDoubting(pieces, make([]bool, len(pieces)), sent, original, batches)
+}
+
+// placeDoubting is place for pieces some of which have times that are not to
+// be trusted. Such a time never becomes a time on the source. It only names
+// the batch where the trusted pieces around leave two or more, and only when
+// it agrees with the nearest of them on one side.
+func placeDoubting(pieces []Piece, doubtful []bool, sent, original []Part, batches int) placement {
+	p := placement{words: make([][]Word, batches), heard: make([]heardAt, len(pieces)), owners: make([]int, len(pieces))}
+	ordered := inOrder(pieces, doubtful)
 	type known struct {
 		start, end int64
 		// Where the word's audio surely stops: its end, or the end of its
@@ -116,6 +134,10 @@ func place(pieces []Piece, sent, original []Part, batches int) placement {
 						}
 					}
 					times[i] = known{start: start, end: end, last: last, batch: batch, ok: true}
+					p.heard[i] = heardAt{start: *piece.StartMS, end: *piece.StartMS, ok: true}
+					if piece.EndMS != nil {
+						p.heard[i].end = max(*piece.StartMS, *piece.EndMS)
+					}
 				}
 			}
 		}
@@ -153,6 +175,13 @@ func place(pieces []Piece, sent, original []Part, batches int) placement {
 		if batch < 0 && from == to {
 			batch = from
 		}
+		if batch < 0 && doubtful[i] && pieces[i].StartMS != nil {
+			if _, part, ok := mapPoint(sent, original, *pieces[i].StartMS, false); ok &&
+				(original[part].Batch == from || original[part].Batch == to) {
+				batch = original[part].Batch
+			}
+		}
+		p.owners[i] = batch
 		if batch < 0 {
 			p.unplaced = append(p.unplaced, word)
 			p.between = append(p.between, [2]int{from, to})
@@ -179,11 +208,11 @@ func place(pieces []Piece, sent, original []Part, batches int) placement {
 }
 
 // inOrder marks the pieces whose starts form the longest run that never
-// goes backwards (ties are in order), among those with a start.
-func inOrder(pieces []Piece) []bool {
+// goes backwards (ties are in order), among those with a start not in doubt.
+func inOrder(pieces []Piece, doubtful []bool) []bool {
 	var indices []int
 	for i, piece := range pieces {
-		if piece.StartMS != nil {
+		if piece.StartMS != nil && !doubtful[i] {
 			indices = append(indices, i)
 		}
 	}
@@ -291,8 +320,8 @@ func timeline(sent, original []Part, batch int) []TimelineSegment {
 // result is batch's share of a request's answer. sent are the parts on the
 // audio sent, original the same parts before the change of speed, and
 // requestMS the length of the audio sent.
-func (p placement) result(batch int, transcript Transcript, sent, original []Part, requestMS int64) Result {
-	words := p.words[batch]
+func (a answer) result(batch int, transcript Transcript, sent, original []Part, requestMS int64) Result {
+	words := a.words[batch]
 	if words == nil {
 		words = []Word{}
 	}
@@ -301,7 +330,7 @@ func (p placement) result(batch int, transcript Transcript, sent, original []Par
 		times = "gateway"
 	}
 	return Result{Words: words, Timeline: timeline(sent, original, batch), RequestMS: requestMS,
-		NoSpeech: transcript.NoSpeech, ProviderTimes: times, Metrics: transcript.Metrics}
+		NoSpeech: transcript.NoSpeech, ProviderTimes: times, Recovery: a.of(batch), Metrics: transcript.Metrics}
 }
 
 // unplacedWords is the text no batch could be given, with the batches (places
