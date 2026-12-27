@@ -350,13 +350,15 @@ func (s scan) untimedParts(r run, states []int, known []part) []part {
 }
 
 // room is the audio between the timed words around a part, or all of it when
-// those times contradict each other.
+// those times contradict each other. It is measured from the start of the
+// word before: its end may be wrong, and too little room would take out words
+// that were spoken.
 func (s scan) room(p part) int64 {
 	var from int64
 	to := s.audio.LengthMS
 	for i := s.index[p.first] - 1; i >= 0; i-- {
-		if s.words[i].EndMS != nil {
-			from = *s.words[i].EndMS
+		if s.words[i].StartMS != nil {
+			from = *s.words[i].StartMS
 			break
 		}
 	}

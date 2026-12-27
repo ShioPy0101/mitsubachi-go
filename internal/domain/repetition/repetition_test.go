@@ -220,6 +220,19 @@ func TestFindWithMissingTimes(t *testing.T) {
 	}
 }
 
+// The end of the word before says little: it may lie anywhere up to the next
+// one. A repetition must not be taken out because of it.
+func TestFindDoesNotTrustTheEndOfTheWordBeforeUntimedWords(t *testing.T) {
+	recording := (&tape{}).say(300, before...).untimed(4, boarding)
+	recording.now += 60_000
+	end := recording.now - 100
+	recording.words[len(before)-1].EndMS = &end
+	recording.say(280, after...)
+	if found := recording.find(); len(found) != 0 {
+		t.Fatalf("sections: %+v", found)
+	}
+}
+
 func TestFindNamesTheWordsBesideASectionWhoseTimesCollapsedToo(t *testing.T) {
 	recording := (&tape{}).say(300, before...).repeat(60, 1, boarding).say(0, after[:4]...).say(280, after[4:]...)
 	found := recording.find()
