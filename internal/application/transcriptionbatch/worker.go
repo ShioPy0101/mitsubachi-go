@@ -116,6 +116,10 @@ type Transcript struct {
 	// Corrected tells that the Gateway answered with times it had corrected
 	// (an older Gateway): they are not the provider's own.
 	Corrected bool
+	// ProviderState is the state the provider gave its answer, as it named
+	// it ("incomplete": it stopped before the end). Empty when the Gateway
+	// did not say, which an older one does only for a finished answer.
+	ProviderState string `json:"provider_state"`
 	// Exchange is what the Gateway reported of the provider request, to be
 	// saved with its answer.
 	Exchange *audioanalysis.Exchange `json:"-"`
@@ -142,6 +146,8 @@ type Result struct {
 	// ProviderTimes is "provider" when the times are the provider's own,
 	// "gateway" when an older Gateway corrected them first.
 	ProviderTimes string `json:"provider_times,omitempty"`
+	// Recovery tells what is missing from Words (see Recovery).
+	Recovery *BatchRecovery `json:"recovery,omitempty"`
 	Kept
 	Metrics
 }
@@ -170,6 +176,9 @@ type ProviderRequest struct {
 	Response         *SavedTranscript `json:"response,omitempty"`
 	Unplaced         []UnplacedWord   `json:"unplaced,omitempty"`
 	Unusable         *UnusableAnswer  `json:"unusable,omitempty"`
+	// Recovery is what was made of an answer that was not whole. Response
+	// stays as received.
+	Recovery *Recovery `json:"recovery,omitempty"`
 	// Exchange is recorded beside the answer: times, statuses and the check
 	// that refused it.
 	Exchange *audioanalysis.Exchange `json:"exchange,omitempty"`
@@ -197,6 +206,7 @@ type SavedTranscript struct {
 	Pieces        []Piece `json:"pieces"`
 	NoSpeech      bool    `json:"no_speech"`
 	ProviderTimes string  `json:"provider_times"`
+	ProviderState string  `json:"provider_state,omitempty"`
 }
 
 // UnplacedWord is text of a shared request that may belong to any batch
@@ -244,6 +254,8 @@ type Failure struct {
 	// Replacement is set when the request was too large: the batch's ranges
 	// planned again into batches of the size that fits.
 	Replacement []audio.RecognitionBatch `json:"replacement,omitempty"`
+	// Recovery is set when the answer had no usable text for the batch.
+	Recovery *BatchRecovery `json:"recovery,omitempty"`
 	Kept
 	Metrics
 }
@@ -504,8 +516,12 @@ func (w Worker) process(ctx context.Context, job Job) (Result, Failure, error) {
 		return Result{}, fail, err
 	}
 	// One batch is one recording: every piece is its own.
-	placed := place(transcript.Pieces, rendered.Parts, parts, 1)
+	placed := interpret(transcript, rendered.Parts, parts, 1, sentMS)
 	kept := w.keep(ctx, "", jobs, rendered.Parts, parts, sentMS, transcript, placed)
+	if fail, ok := placed.missing(0, transcript); ok {
+		fail.Metrics, fail.Kept = transcript.Metrics, kept.of(job, jobs)
+		return Result{}, fail, errMissing
+	}
 	result := placed.result(0, transcript, rendered.Parts, parts, sentMS)
 	result.Kept = kept.of(job, jobs)
 	return result, Failure{}, nil

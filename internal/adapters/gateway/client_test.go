@@ -400,3 +400,20 @@ func TestDecideStationsSendsTheWholeResultAndKeepsSearchFailuresRetryable(t *tes
 		}
 	}
 }
+
+func TestTranscribeBatchAsksForUnfinishedAnswersAndKeepsTheProvidersState(t *testing.T) {
+	client, err := New("http://127.0.0.1:8787", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("X-Accept-Incomplete") != "true" {
+			t.Error("an unfinished answer was not asked for")
+		}
+		return response(200, `{"provider_state":"incomplete","pieces":[{"text":"a","start_ms":1,"end_ms":2}],"no_speech":false}`), nil
+	})
+	transcript, err := client.TranscribeBatch(t.Context(), nil, nil, nil)
+	if err != nil || transcript.ProviderState != "incomplete" || len(transcript.Pieces) != 1 {
+		t.Fatalf("%+v %v", transcript, err)
+	}
+}

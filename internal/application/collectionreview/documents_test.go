@@ -485,3 +485,14 @@ func TestTheModelThatAnsweredIsKeptOnEachItemAndItsRecord(t *testing.T) {
 		}
 	}
 }
+
+func TestAnItemWithoutPartOfItsTranscriptSaysSoToTheModel(t *testing.T) {
+	var items []Item
+	if err := json.Unmarshal([]byte(`[{"id":1,"raw":"a","transcript_missing":true},{"id":2,"raw":"b"}]`), &items); err != nil {
+		t.Fatal(err)
+	}
+	sent, _ := json.Marshal((&member{job: &Job{}, input: Input{Items: items}, loaded: true}).pending())
+	if text := string(sent); strings.Count(text, `"transcript_missing"`) != 1 || !strings.Contains(text, `"transcript_missing":true`) {
+		t.Fatalf("sent: %s", text)
+	}
+}
