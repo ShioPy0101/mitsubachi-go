@@ -120,17 +120,18 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("provider failure audit missing: %s %s %v", source, code, err)
 	}
 	unusable := audioanalysis.Failure{Source: "gemini", Code: "provider_output_truncated", ProviderStatus: 200, GatewayStatus: 422,
-		RequestID: "00000000-0000-4000-8000-000000000001", Model: "gemini-3.1-flash-lite", ProviderResponse: `{"candidates":[`}
+		RequestID: "00000000-0000-4000-8000-000000000001", Model: "gemini-3.1-flash-lite", ProviderResponse: `{"candidates":[`,
+		Validation: []byte(`{"stage":"provider_state","detail":"MAX_TOKENS"}`)}
 	if err := store.RecordProviderResponse(ctx, *job, "documents", unusable); err != nil {
 		t.Fatal(err)
 	}
-	var kept, keptStage string
+	var kept, keptStage, keptCheck string
 	var keptStatus int
 	if err := pool.QueryRow(ctx, `
-		SELECT details->>'provider_response', details->>'stage', (details->>'provider_status')::int
+		SELECT details->>'provider_response', details->>'stage', (details->>'provider_status')::int, details->'validation'->>'detail'
 		FROM ai_audit_events WHERE audio_job_id=2 AND event='provider_response' AND operation='collection_review'
 		  AND organization_id=7 AND actor_user_id=27
-	`).Scan(&kept, &keptStage, &keptStatus); err != nil || kept != unusable.ProviderResponse || keptStage != "documents" || keptStatus != 200 {
+	`).Scan(&kept, &keptStage, &keptStatus, &keptCheck); err != nil || keptCheck != "MAX_TOKENS" || kept != unusable.ProviderResponse || keptStage != "documents" || keptStatus != 200 {
 		t.Fatalf("unusable answer was not kept as received: %q %q %d %v", kept, keptStage, keptStatus, err)
 	}
 	execute(`SELECT retry_ai_audio_collection_review(2)`)
@@ -469,15 +470,15 @@ func TestCollectionQueue(t *testing.T) {
 	posts := []audioanalysis.ProviderPost{{
 		Destination: "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent",
 		SentAt:      time.Now(), GatewayRequestID: "request-id",
-		Body: []byte(`{"contents":[null]}`),
+		Body: []byte(`{"contents":[null]}`), RespondedAt: "2026-12-28T00:00:01.000Z", Response: `{"candidates":[]}`,
 	}}
 	if err := store.RecordProviderPosts(ctx, *job, "organization", posts); err != nil {
 		t.Fatal(err)
 	}
-	var stage, body string
-	if err := pool.QueryRow(ctx, `SELECT details->>'stage', details->'provider_posts'->0->'body'->>'contents'
+	var stage, body, answer string
+	if err := pool.QueryRow(ctx, `SELECT details->>'stage', details->'provider_posts'->0->'body'->>'contents', details->'provider_posts'->0->>'response'
 		FROM ai_audit_events WHERE audio_job_id=1 AND organization_id=7 AND actor_user_id=27 AND event='provider_post'`).
-		Scan(&stage, &body); err != nil || stage != "organization" || body != "[null]" {
+		Scan(&stage, &body, &answer); err != nil || answer != `{"candidates":[]}` || stage != "organization" || body != "[null]" {
 		t.Fatalf("provider POST audit missing: %q %q %v", stage, body, err)
 	}
 

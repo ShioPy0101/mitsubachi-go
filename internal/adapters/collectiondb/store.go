@@ -495,11 +495,11 @@ func (s Store) RecordProviderResponse(ctx context.Context, job collectionreview.
 		SELECT job.organization_id, membership.user_id, job.id, 'provider_response', 'collection_review',
 		    jsonb_strip_nulls(jsonb_build_object('stage', NULLIF($2::text, ''), 'gateway_request_id', NULLIF($3::text, ''),
 		        'model', NULLIF($4::text, ''), 'failure_code', $5::text, 'provider_status', $6::integer,
-		        'provider_response', $7::text)), now()
+		        'validation', $8::jsonb, 'provider_response', $7::text)), now()
 		FROM ai_audio_jobs AS job
 		LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
 		WHERE job.id=$1
-	`, job.ID, stage, failure.RequestID, failure.Model, failure.Code, failure.ProviderStatus, failure.ProviderResponse)
+	`, job.ID, stage, failure.RequestID, failure.Model, failure.Code, failure.ProviderStatus, failure.ProviderResponse, failure.Validation)
 	return err
 }
 
