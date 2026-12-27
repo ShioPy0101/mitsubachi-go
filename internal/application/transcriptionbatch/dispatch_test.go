@@ -315,7 +315,7 @@ func (g *untimedGateway) TranscribeBatch(_ context.Context, _ []byte, parts []Pa
 			timedPiece("一", parts[0].StartMS+10, parts[0].StartMS+200),
 			{Text: "どちら"},
 			timedPiece("三", parts[2].StartMS+10, parts[2].StartMS+200),
-		}, Metrics: Metrics{RequestCount: 1, GatewayRequestID: "shared"}}, nil
+		}, AnswerGzip: "packed", Metrics: Metrics{RequestCount: 1, GatewayRequestID: "shared"}}, nil
 	}
 	var pieces []Piece
 	for _, part := range parts {
@@ -354,7 +354,7 @@ func TestDispatchUsesTheFirstAnswerOfASharedRequestAsItIsAndKeepsUnplacedTextOnc
 	}
 	// The answer is saved once for the request, with the unplaced word and
 	// the batches it may belong to; each outcome names it.
-	if len(queue.requests) != 1 {
+	if len(queue.requests) != 1 || queue.requests[0].AnswerGzip != "packed" {
 		t.Fatalf("requests saved: %+v", queue.requests)
 	}
 	saved := queue.requests[0]

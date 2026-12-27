@@ -161,6 +161,8 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 		NoSpeech  *bool           `json:"no_speech"`
 		RequestID string          `json:"request_id"`
 		Exchange  json.RawMessage `json:"provider_exchange"`
+		// AnswerGzip is missing from an older Gateway.
+		AnswerGzip string `json:"provider_answer_gzip"`
 	}
 	headers := http.Header{}
 	headers.Set("X-Transcript-Format", "pieces")
@@ -225,6 +227,7 @@ func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []trans
 		}}
 	}
 	result.Transcript.Pieces = pieces
+	result.Transcript.AnswerGzip = result.AnswerGzip
 	result.Transcript.NoSpeech = !spoken
 	return result.Transcript, nil
 }

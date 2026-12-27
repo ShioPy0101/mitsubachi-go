@@ -119,6 +119,9 @@ type Transcript struct {
 	// Exchange is what the Gateway reported of the provider request, to be
 	// saved with its answer.
 	Exchange *audioanalysis.Exchange `json:"-"`
+	// AnswerGzip is the provider's answer as received, packed by the Gateway
+	// (gzip in base64). It is only passed on to be kept, never opened here.
+	AnswerGzip string `json:"-"`
 	Metrics
 }
 
@@ -170,6 +173,8 @@ type ProviderRequest struct {
 	// Exchange is recorded beside the answer: times, statuses and the check
 	// that refused it.
 	Exchange *audioanalysis.Exchange `json:"exchange,omitempty"`
+	// AnswerGzip is the answer behind Response, as received (see Transcript).
+	AnswerGzip string `json:"answer_gzip,omitempty"`
 }
 
 type RequestLease struct {

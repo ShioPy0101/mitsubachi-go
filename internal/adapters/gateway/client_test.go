@@ -297,10 +297,10 @@ func TestTheProviderExchangeIsCarriedOnSuccessAndFailureAndNeverDecidesTheOutcom
 		t.Fatal(err)
 	}
 	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return response(200, `{"pieces":[],"no_speech":true,"input_tokens":5,"provider_exchange":{"provider_status":200,"provider_state":"completed"}}`), nil
+		return response(200, `{"pieces":[],"no_speech":true,"input_tokens":5,"provider_answer_gzip":"cGFja2Vk","provider_exchange":{"provider_status":200,"provider_state":"completed"}}`), nil
 	})
 	transcript, err := client.TranscribeBatch(t.Context(), nil, nil, nil)
-	if err != nil || transcript.Exchange == nil || transcript.Exchange.ProviderState != "completed" ||
+	if err != nil || transcript.AnswerGzip != "cGFja2Vk" || transcript.Exchange == nil || transcript.Exchange.ProviderState != "completed" ||
 		transcript.Exchange.GatewayStatus != 200 || *transcript.Exchange.InputTokens != 5 {
 		t.Fatalf("%+v %v", transcript.Exchange, err)
 	}
