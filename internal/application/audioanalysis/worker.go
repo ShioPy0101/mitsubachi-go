@@ -97,6 +97,12 @@ type ProviderPost struct {
 	ProviderRequestID string          `json:"provider_request_id,omitempty"`
 	Status            *int            `json:"status"`
 	Body              json.RawMessage `json:"body"`
+	// RespondedAt and Response are only passed on to be recorded: when the
+	// answer arrived, and an HTTP 2xx answer that was used, as received.
+	// ResponseOmitted says why a used answer is not here.
+	RespondedAt     string `json:"responded_at,omitempty"`
+	Response        string `json:"response,omitempty"`
+	ResponseOmitted string `json:"response_omitted,omitempty"`
 }
 
 type Failure struct {
@@ -130,6 +136,11 @@ type Failure struct {
 	// ProviderResponse is the provider's HTTP 2xx answer as received, when it
 	// could not be used. It is kept, never asked for again.
 	ProviderResponse string `json:"provider_response,omitempty"`
+	// Validation says which check of the Gateway refused that answer.
+	Validation json.RawMessage `json:"validation,omitempty"`
+	// Exchange is what is known of the provider request (see Exchange). It is
+	// recorded with a transcription request, not with the failure.
+	Exchange *Exchange `json:"-"`
 	// Result is what the worker had obtained when the work failed after the
 	// provider answered: a result Ruby refused to save, or the answers to the
 	// requests before the one that failed. It is kept, never asked for again.

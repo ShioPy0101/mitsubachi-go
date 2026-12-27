@@ -291,6 +291,38 @@ func TestOlderGatewayWordsKeepTheirTimesButNotTheirEstimates(t *testing.T) {
 	}
 }
 
+func TestTheProviderExchangeIsCarriedOnSuccessAndFailureAndNeverDecidesTheOutcome(t *testing.T) {
+	client, err := New("http://127.0.0.1:8787", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(200, `{"pieces":[],"no_speech":true,"input_tokens":5,"provider_exchange":{"provider_status":200,"provider_state":"completed"}}`), nil
+	})
+	transcript, err := client.TranscribeBatch(t.Context(), nil, nil, nil)
+	if err != nil || transcript.Exchange == nil || transcript.Exchange.ProviderState != "completed" ||
+		transcript.Exchange.GatewayStatus != 200 || *transcript.Exchange.InputTokens != 5 {
+		t.Fatalf("%+v %v", transcript.Exchange, err)
+	}
+	// A report that cannot be read leaves the answer usable.
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(200, `{"pieces":[],"no_speech":true,"provider_exchange":{"sent_at":12}}`), nil
+	})
+	if transcript, err = client.TranscribeBatch(t.Context(), nil, nil, nil); err != nil || transcript.Exchange != nil {
+		t.Fatalf("%+v %v", transcript.Exchange, err)
+	}
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(422, `{"error":"provider_output_unusable","failure_source":"gemini","failure_code":"provider_incomplete_transcription","provider_status":200,
+			"provider_exchange":{"provider_status":200,"provider_state":"incomplete","validation":{"stage":"schema"}}}`), nil
+	})
+	var denial *audioanalysis.GatewayError
+	_, err = client.TranscribeBatch(t.Context(), nil, nil, nil)
+	if !errors.As(err, &denial) || denial.Failure.Exchange == nil || denial.Failure.Exchange.GatewayStatus != 422 ||
+		string(denial.Failure.Exchange.Validation) != `{"stage":"schema"}` || audioanalysis.Transient(err) {
+		t.Fatalf("%+v %v", denial, err)
+	}
+}
+
 func TestAnUnusableHTTP2xxAnswerIsKeptWholeAndNotRetried(t *testing.T) {
 	client, err := New("http://127.0.0.1:8787", "", "")
 	if err != nil {
