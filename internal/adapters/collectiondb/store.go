@@ -37,6 +37,9 @@ var cancelQuotaWaitSchema string
 //go:embed migrations/0007_allocation_wait.sql
 var allocationWaitSchema string
 
+//go:embed migrations/0008_skip_reason.sql
+var skipReasonSchema string
+
 type Store struct {
 	*pgxpool.Pool
 }
@@ -64,7 +67,7 @@ func (s Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS ai_collection_schema_migrations (version bigint PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema, collectionReviewCompatibilitySchema, providerQuotaStatusSchema, cancelQuotaWaitSchema, allocationWaitSchema} {
+		for index, migration := range []string{collectionSchema, browserRunSchema, gatewaySettingsSchema, collectionReviewCompatibilitySchema, providerQuotaStatusSchema, cancelQuotaWaitSchema, allocationWaitSchema, skipReasonSchema} {
 			version := index + 1
 			var applied bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ai_collection_schema_migrations WHERE version=$1)`, version).Scan(&applied); err != nil {
@@ -183,9 +186,12 @@ func (s Store) upkeep(ctx context.Context) error {
 	`+settleFailedReviews+auditFailedReviews); err != nil {
 		return err
 	}
+	// Nothing to review is not a failure: the state says it was skipped and
+	// error_code why. The application shows the reason, so it is recorded here
+	// rather than guessed from the segment count there.
 	if _, err := s.Exec(ctx, `
 		UPDATE ai_audio_collection_reviews AS review
-		SET state='skipped', updated_at=now()
+		SET state='skipped', error_code='review_no_segments', updated_at=now()
 		FROM ai_audio_jobs AS job
 		WHERE review.audio_job_id=job.id AND review.state='waiting' AND job.state='completed'
 		  AND NOT EXISTS (SELECT 1 FROM ai_audio_segments WHERE ai_audio_job_id=job.id)

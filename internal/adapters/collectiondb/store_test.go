@@ -498,9 +498,39 @@ func TestCollectionQueue(t *testing.T) {
 	}
 	assertSettled(8, "released")
 
-	var empty string
-	if err := pool.QueryRow(ctx, `SELECT state FROM ai_audio_collection_reviews WHERE audio_job_id=3`).Scan(&empty); err != nil || empty != "skipped" {
-		t.Fatalf("empty collection was not skipped: %s %v", empty, err)
+	skipped := func() (outcome string, endedAt time.Time) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT state || ':' || coalesce(error_code,''), updated_at
+			FROM ai_audio_collection_reviews WHERE audio_job_id=3`).Scan(&outcome, &endedAt); err != nil {
+			t.Fatal(err)
+		}
+		return outcome, endedAt
+	}
+	if outcome, _ := skipped(); outcome != "skipped:review_no_segments" {
+		t.Fatalf("empty collection was not skipped with its reason: %s", outcome)
+	}
+	var skipFailures int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ai_audit_events WHERE audio_job_id=3 AND event='failed'`).Scan(&skipFailures); err != nil || skipFailures != 0 {
+		t.Fatalf("a skipped review was audited as a failure: %d %v", skipFailures, err)
+	}
+	// Reviews skipped before the reason was recorded get it from the
+	// migration, and keep the time they ended.
+	execute(`
+		UPDATE ai_audio_collection_reviews SET error_code=NULL, updated_at=now() - interval '3 days' WHERE audio_job_id=3;
+		INSERT INTO ai_audio_jobs(id,state) VALUES (9,'completed');
+		INSERT INTO ai_audio_collection_reviews(audio_job_id,state) VALUES (9,'succeeded');
+		DELETE FROM ai_collection_schema_migrations WHERE version=8;
+	`)
+	_, endedAt := skipped()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if outcome, kept := skipped(); outcome != "skipped:review_no_segments" || !kept.Equal(endedAt) {
+		t.Fatalf("an earlier skip was not given its reason in place: %s %v, ended %v", outcome, kept, endedAt)
+	}
+	var untouched bool
+	if err := pool.QueryRow(ctx, `SELECT error_code IS NULL FROM ai_audio_collection_reviews WHERE audio_job_id=9`).Scan(&untouched); err != nil || !untouched {
+		t.Fatalf("the reason was given to a review that was not skipped: %v", err)
 	}
 	// A review can be applied to the original file or to sibling segments
 	// without a generated directory. Both still require the same analyses.
