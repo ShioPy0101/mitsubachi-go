@@ -46,6 +46,9 @@ type Segment struct {
 	Interval    audio.Interval
 	Recognition []audio.Interval
 	Path        string
+	// Cut is what separates a candidate from the one before it; nil for the
+	// first, and for a segment that is not a candidate.
+	Cut *audio.Cut
 }
 
 type Result struct {
@@ -62,6 +65,8 @@ type Plan struct {
 	Intervals []audio.Interval
 	// Recognition is on the source timeline.
 	Recognition []audio.Interval
+	// Cuts is, for each interval, what lies between it and the one before.
+	Cuts []*audio.Cut
 	// Compressed tells what the compression of the recognition ranges did;
 	// nil when it did not run.
 	Compressed *Compressed
@@ -114,7 +119,7 @@ func (s Splitter) Plan(ctx context.Context, source string, settings Settings, va
 	if settings.MaximumSegments > 0 && len(intervals) > settings.MaximumSegments {
 		return Plan{}, fmt.Errorf("source exceeds maximum segment count")
 	}
-	plan := Plan{Source: metadata, Intervals: intervals,
+	plan := Plan{Source: metadata, Intervals: intervals, Cuts: audio.Cuts(intervals, speech.Voiced),
 		Recognition: audio.RecognitionRanges(intervals, speech.Voiced, settings.Recognition)}
 	if err := s.compress(ctx, source, settings, &plan); err != nil {
 		return Plan{}, err
