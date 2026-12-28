@@ -104,9 +104,14 @@ func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
 
 // sameContent reports that progress made from previous still holds. The files
 // of a recording can be made between two attempts (its review waited for a
-// quota), which changes the snapshot but nothing the review read.
+// quota), which changes the snapshot but nothing the review read. The content
+// key decides wherever there is one: the snapshot leaves out some of what the
+// model is given, such as the destinations.
 func sameContent(previous, input Input) bool {
-	return previous.Snapshot == input.Snapshot || (input.ContentKey != "" && previous.ContentKey == input.ContentKey)
+	if previous.ContentKey != "" || input.ContentKey != "" {
+		return previous.ContentKey == input.ContentKey
+	}
+	return previous.Snapshot == input.Snapshot
 }
 
 // pending returns the items of a member still to be named, ready to send.

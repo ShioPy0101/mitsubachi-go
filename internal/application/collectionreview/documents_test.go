@@ -650,7 +650,7 @@ func TestAskingAboutCutsNeverTakesMoreRequests(t *testing.T) {
 }
 
 func TestProgressSurvivesTheFilesBeingMadeInBetween(t *testing.T) {
-	run := func(contentKey string) int {
+	run := func(snapshot, contentKey string) int {
 		stub := newGroupStub()
 		stub.reply = answer
 		before := continuing(2)
@@ -659,17 +659,29 @@ func TestProgressSurvivesTheFilesBeingMadeInBetween(t *testing.T) {
 		progress, _ := json.Marshal(Progress{Text: TextProgress{Items: []Edit{{ID: 1, Title: &title}, {ID: 2, Title: &title}}, Answered: []int64{1, 2}}})
 		// The materials were made while the review waited for a quota.
 		after := continuing(2, 2)
-		after.Snapshot, after.ContentKey = "after", contentKey
+		after.Snapshot, after.ContentKey = snapshot, contentKey
 		stub.inputs[1] = after
 		if _, err := (Worker{Store: stub, Files: stub, AI: stub}).Dispatch(t.Context(), []*Job{{ID: 1, Token: "a", TwoStage: true, Input: input, Progress: progress}}); err != nil || stub.finished[1] != "" {
 			t.Fatal(err, stub.finished)
 		}
 		return len(stub.shared)
 	}
-	if n := run("content"); n != 0 {
+	if n := run("after", "content"); n != 0 {
 		t.Fatalf("the text model was asked again %d times", n)
 	}
-	if n := run("changed"); n != 1 {
-		t.Fatalf("a changed transcript was asked about %d times", n)
+	// The snapshot leaves out some of what the model reads, such as the
+	// destinations: the same snapshot does not make up for a changed key.
+	for _, snapshot := range []string{"after", "before"} {
+		for _, key := range []string{"changed", ""} {
+			if n := run(snapshot, key); n != 1 {
+				t.Fatalf("snapshot %q, key %q: asked %d times", snapshot, key, n)
+			}
+		}
+	}
+}
+
+func TestProgressWithoutAContentKeyFollowsTheSnapshot(t *testing.T) {
+	if !sameContent(Input{Snapshot: "a"}, Input{Snapshot: "a"}) || sameContent(Input{Snapshot: "a"}, Input{Snapshot: "b"}) {
+		t.Fatal("a recording without candidates is compared by its snapshot, as before")
 	}
 }
