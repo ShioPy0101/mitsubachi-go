@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
@@ -177,72 +178,129 @@ type packed struct {
 	documents []Document
 }
 
-func itemsSize(items []Item) int {
-	size := 0
-	for _, item := range items {
-		encoded, _ := json.Marshal(item)
-		size += len(encoded)
-	}
-	return size
+// itemSize is what an item takes of a request's Bytes. What asks about the cut
+// before it is left out, so that asking never makes a request fill up sooner.
+func itemSize(item Item) int {
+	item.MayContinue, item.SilenceMS = false, nil
+	encoded, _ := json.Marshal(item)
+	return len(encoded)
 }
 
-// pack groups the members with work into requests, in order. A recording
-// that does not fit a request on its own is sent in parts, one per round:
-// its first part decides the folder that the later parts follow.
-func pack(members []*member, limit Capacity) []packed {
-	var packs []packed
-	var current packed
+// waiting is what one member still has to send, as far as filling requests
+// is concerned.
+type waiting struct {
+	sizes       []int
+	properNouns bool
+}
+
+// portion of a request: the first count items of the member at index.
+type portion struct{ member, count int }
+
+// fill groups what is waiting into the requests of one round, in order. A
+// recording that does not fit a request on its own gets one for its first
+// part, and the rest waits for a later round.
+func fill(queue []waiting, limit Capacity) [][]portion {
+	var requests [][]portion
+	var current []portion
 	size, count := 0, 0
 	flush := func() {
-		if len(current.members) > 0 {
-			packs = append(packs, current)
+		if len(current) > 0 {
+			requests = append(requests, current)
 		}
-		current, size, count = packed{}, 0, 0
+		current, size, count = nil, 0, 0
 	}
-	for _, m := range members {
-		items := m.pending()
-		if len(items) == 0 {
+	for index, w := range queue {
+		if len(w.sizes) == 0 {
 			continue
 		}
-		bytes := itemsSize(items)
-		if bytes > limit.Bytes || len(items) > limit.Items {
-			var part []Item
-			partSize := 0
-			for _, item := range items {
-				itemSize := itemsSize([]Item{item})
-				if len(part) > 0 && (partSize+itemSize > limit.Bytes || len(part) == limit.Items) {
-					break
-				}
-				part, partSize = append(part, item), partSize+itemSize
+		bytes := 0
+		for _, item := range w.sizes {
+			bytes += item
+		}
+		if bytes > limit.Bytes || len(w.sizes) > limit.Items {
+			end, partSize := 0, 0
+			for end < len(w.sizes) && (end == 0 || (partSize+w.sizes[end] <= limit.Bytes && end < limit.Items)) {
+				partSize += w.sizes[end]
+				end++
 			}
-			part = part[:wholeAnnouncements(items, len(part))]
-			packs = append(packs, packed{members: []*member{m}, documents: []Document{m.document(part, true)}})
+			requests = append(requests, []portion{{index, end}})
 			continue
 		}
 		// The request extracts station names for all of its recordings or none.
-		mixed := len(current.members) > 0 && current.members[0].job.ProperNouns != m.job.ProperNouns
-		if mixed || len(current.members) == limit.Documents || size+bytes > limit.Bytes || count+len(items) > limit.Items {
+		mixed := len(current) > 0 && queue[current[0].member].properNouns != w.properNouns
+		if mixed || len(current) == limit.Documents || size+bytes > limit.Bytes || count+len(w.sizes) > limit.Items {
 			flush()
 		}
-		current.members = append(current.members, m)
-		current.documents = append(current.documents, m.document(items, false))
-		size, count = size+bytes, count+len(items)
+		current = append(current, portion{index, len(w.sizes)})
+		size, count = size+bytes, count+len(w.sizes)
 	}
 	flush()
-	return packs
+	return requests
 }
 
-// wholeAnnouncements moves the end of a part back to a cut nobody doubts, so
-// that a cut to be judged is not lost between two requests. It gives up after
-// a quarter of the part, so that a recording takes no more requests for it:
-// that one cut is then not judged.
-func wholeAnnouncements(items []Item, end int) int {
-	for at := end; at > end-end/4; at-- {
-		if at == len(items) || !items[at].MayContinue {
-			return at
+// requestsFor counts the requests that sending the queue takes when it starts
+// with the given round and fills every later one up.
+func requestsFor(queue []waiting, round [][]portion, limit Capacity) int {
+	total := 0
+	for queue = slices.Clone(queue); len(round) > 0; round = fill(queue, limit) {
+		for _, request := range round {
+			for _, p := range request {
+				queue[p.member].sizes = queue[p.member].sizes[p.count:]
+			}
+		}
+		total += len(round)
+	}
+	return total
+}
+
+// pack makes the requests of one round for the members with work. A
+// recording that does not fit a request on its own is sent in parts, one per
+// round: its first part decides the folder that the later parts follow.
+//
+// A part ends at a cut nobody doubts where it can, so that a cut to be judged
+// is not lost between two requests. The end moves back only while all of the
+// work, the other recordings' included, still takes no more requests than
+// filling them up would. Otherwise that one cut is not judged.
+func pack(members []*member, limit Capacity) []packed {
+	items := make([][]Item, len(members))
+	queue := make([]waiting, len(members))
+	for i, m := range members {
+		items[i] = m.pending()
+		queue[i].properNouns = m.job.ProperNouns
+		for _, item := range items[i] {
+			queue[i].sizes = append(queue[i].sizes, itemSize(item))
 		}
 	}
-	return end
+	round := fill(queue, limit)
+	fewest := -1
+	for _, request := range round {
+		p := &request[0]
+		full := p.count
+		if full == len(items[p.member]) || !items[p.member][full].MayContinue {
+			continue
+		}
+		if fewest < 0 {
+			fewest = requestsFor(queue, round, limit)
+		}
+		at := full - 1
+		for at > 0 && items[p.member][at].MayContinue {
+			at--
+		}
+		if p.count = at; at == 0 || requestsFor(queue, round, limit) > fewest {
+			p.count = full
+		}
+	}
+	packs := make([]packed, 0, len(round))
+	for _, request := range round {
+		var made packed
+		for _, p := range request {
+			m := members[p.member]
+			made.members = append(made.members, m)
+			made.documents = append(made.documents, m.document(items[p.member][:p.count], p.count < len(items[p.member])))
+		}
+		packs = append(packs, made)
+	}
+	return packs
 }
 
 // share sends one request and saves each member's valid results. It reports

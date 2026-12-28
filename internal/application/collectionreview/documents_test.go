@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -553,17 +555,97 @@ func TestALongRecordingIsNotDividedAtACutToBeJudged(t *testing.T) {
 	if len(stub.shared) != 2 || len(stub.shared[0].documents[0].Items) != 96 {
 		t.Fatalf("%d requests, the first of %d items", len(stub.shared), len(stub.shared[0].documents[0].Items))
 	}
-	// Without a cut nobody doubts nearby, the one between the requests is not asked about.
-	stub = newGroupStub()
+}
+
+func TestKeepingAnnouncementsWholeTakesNoMoreRequests(t *testing.T) {
+	// 200 items fill two requests exactly: moving the end back would make three.
+	stub := newGroupStub()
 	stub.companion = nil
-	stub.inputs[1] = continuing(150, 10)
+	stub.inputs[1] = continuing(200, 91, 181)
 	stub.reply = answer
 	if _, err := runGroup(t.Context(), Worker{Store: stub, Files: stub, AI: stub}, stub); err != nil {
 		t.Fatal(err)
 	}
-	second := stub.shared[1].documents[0].Items
-	if len(stub.shared) != 2 || second[0].ID != 101 || second[0].MayContinue || second[0].SilenceMS != nil || !second[1].MayContinue {
-		t.Fatalf("%d requests, the second starts with %+v", len(stub.shared), second[0])
+	if len(stub.shared) != 2 {
+		t.Fatalf("%d requests", len(stub.shared))
+	}
+	// The cut between them has only one side in the request, so it is not asked about.
+	if first := stub.shared[1].documents[0].Items[0]; first.ID != 101 || first.MayContinue || first.SilenceMS != nil {
+		t.Fatalf("the second request starts with %+v", first)
+	}
+
+	// The rests of two recordings share a request, which leaves room for 5 more items.
+	members := func() []*member {
+		var result []*member
+		for id, count := range []int{150, 145} {
+			input := continuing(count, 96, 93)
+			result = append(result, &member{job: &Job{ID: int64(id + 1)}, input: input, loaded: true, left: Left{}, sent: map[int64]bool{}})
+		}
+		return result
+	}
+	if sizes := rounds(t, members(), requestCapacity); !reflect.DeepEqual(sizes, [][]int{{95}, {100}, {55, 45}}) {
+		t.Fatalf("requests %v", sizes)
+	}
+}
+
+// rounds sends everything and returns how many items of each recording every
+// request carried.
+func rounds(t *testing.T, members []*member, limit Capacity) [][]int {
+	t.Helper()
+	var requests [][]int
+	for {
+		packs := pack(members, limit)
+		if len(packs) == 0 {
+			return requests
+		}
+		for _, p := range packs {
+			var sizes []int
+			for i, document := range p.documents {
+				sizes = append(sizes, len(document.Items))
+				for _, item := range document.Items {
+					if p.members[i].sent[item.ID] {
+						t.Fatalf("item %d was sent twice", item.ID)
+					}
+					p.members[i].sent[item.ID] = true
+				}
+			}
+			requests = append(requests, sizes)
+		}
+	}
+}
+
+func TestAskingAboutCutsNeverTakesMoreRequests(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	limit := Capacity{Documents: 3, Items: 12, Bytes: 4_000}
+	moved := 0
+	for run := range 500 {
+		asking, plain := []*member{}, []*member{}
+		for id := range 1 + random.IntN(5) {
+			input := continuing(1 + random.IntN(45))
+			for i := range input.Items {
+				input.Items[i].Raw = strings.Repeat("あ", random.IntN(120))
+				if random.IntN(4) == 0 {
+					input.Items[i].MayContinue, input.Items[i].SilenceMS = false, nil
+				}
+			}
+			without := Input{Items: slices.Clone(input.Items)}
+			for i := range without.Items {
+				without.Items[i].MayContinue, without.Items[i].SilenceMS = false, nil
+			}
+			job := Job{ID: int64(id + 1), ProperNouns: random.IntN(2) == 0}
+			asking = append(asking, &member{job: &job, input: input, loaded: true, left: Left{}, sent: map[int64]bool{}})
+			plain = append(plain, &member{job: &job, input: without, loaded: true, left: Left{}, sent: map[int64]bool{}})
+		}
+		with, before := rounds(t, asking, limit), rounds(t, plain, limit)
+		if len(with) > len(before) {
+			t.Fatalf("run %d: %d requests, %d without asking", run, len(with), len(before))
+		}
+		if !reflect.DeepEqual(with, before) {
+			moved++
+		}
+	}
+	if moved == 0 {
+		t.Fatal("no end was ever moved: nothing was tested")
 	}
 }
 
