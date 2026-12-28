@@ -108,6 +108,7 @@ func organize(item Item, edit Edit, left Left) Edit {
 		left.add("title_cleaned", 1)
 	}
 	edit.Title = title
+	edit = continuation(item, edit, left)
 	if text := workingText(item); text != "" {
 		if edit.Summary == nil || strings.TrimSpace(*edit.Summary) == "" {
 			edit.Summary = &text
@@ -115,6 +116,28 @@ func organize(item Item, edit Edit, left Left) Edit {
 		if edit.Formatted == nil || strings.TrimSpace(*edit.Formatted) == "" {
 			edit.Formatted = &text
 		}
+	}
+	return edit
+}
+
+// continuation keeps the answer about the cut before an item only where it was
+// asked, and the joined names only with a yes.
+func continuation(item Item, edit Edit, left Left) Edit {
+	if edit.ContinuesPrevious != nil && !item.MayContinue {
+		left.add("continuation_not_asked", 1)
+		edit.ContinuesPrevious = nil
+	}
+	if !edit.continues() {
+		edit.JoinedTitle, edit.JoinedSummary = nil, nil
+		return edit
+	}
+	title, cleaned := cleanName(edit.JoinedTitle)
+	if cleaned {
+		left.add("title_cleaned", 1)
+	}
+	edit.JoinedTitle = title
+	if edit.JoinedSummary != nil && strings.TrimSpace(*edit.JoinedSummary) == "" {
+		edit.JoinedSummary = nil
 	}
 	return edit
 }

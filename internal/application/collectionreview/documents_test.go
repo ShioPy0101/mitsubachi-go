@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -494,5 +497,191 @@ func TestAnItemWithoutPartOfItsTranscriptSaysSoToTheModel(t *testing.T) {
 	sent, _ := json.Marshal((&member{job: &Job{}, input: Input{Items: items}, loaded: true}).pending())
 	if text := string(sent); strings.Count(text, `"transcript_missing"`) != 1 || !strings.Contains(text, `"transcript_missing":true`) {
 		t.Fatalf("sent: %s", text)
+	}
+}
+
+// continuing is a recording of n items, each cut off the one before it at a
+// silence the review is asked about, except where apart says otherwise.
+func continuing(n int, apart ...int) Input {
+	input := Input{Snapshot: "before", ContentKey: "content", Source: "a.wav", Folder: "a"}
+	for i := 1; i <= n; i++ {
+		silence := int64(800)
+		item := Item{ID: int64(i), Position: i, StartMS: int64(i * 2000), EndMS: int64(i*2000 + 1000), Raw: "本文", MayContinue: i > 1, SilenceMS: &silence}
+		if i == 1 || slices.Contains(apart, i) {
+			item.MayContinue, item.SilenceMS = false, nil
+		}
+		input.Items = append(input.Items, item)
+	}
+	return input
+}
+
+func TestTheReviewAnswersWhichCutsLieInsideAnAnnouncement(t *testing.T) {
+	stub := newGroupStub()
+	stub.companion = nil
+	stub.inputs[1] = continuing(4, 4)
+	yes, no := true, false
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		result, err := answer(stage, documents)
+		items := result.Documents[0].Items
+		items[0].ContinuesPrevious = &yes // not asked: nothing is before it
+		items[1].ContinuesPrevious, items[1].JoinedTitle, items[1].JoinedSummary = &yes, ptr("到着/案内"), ptr(" ")
+		items[2].ContinuesPrevious, items[2].JoinedTitle = &no, ptr("使わない題")
+		items[3].ContinuesPrevious, items[3].JoinedTitle = &yes, ptr("尋ねていない")
+		return result, err
+	}
+	if _, err := runGroup(t.Context(), Worker{Store: stub, Files: stub, AI: stub}, stub); err != nil || stub.finished[1] != "" {
+		t.Fatal(err, stub.finished)
+	}
+	if len(stub.shared) != 1 {
+		t.Fatalf("%d requests for one recording", len(stub.shared))
+	}
+	items := stub.plans[1].Items
+	if items[0].ContinuesPrevious != nil || !items[1].continues() || *items[1].JoinedTitle != "到着／案内" || items[1].JoinedSummary != nil || *items[1].Title != "題" {
+		t.Fatalf("plan %+v %+v", items[0], items[1])
+	}
+	if items[2].ContinuesPrevious == nil || items[2].continues() || items[2].JoinedTitle != nil || items[3].ContinuesPrevious != nil || items[3].JoinedTitle != nil {
+		t.Fatalf("plan %+v %+v", items[2], items[3])
+	}
+}
+
+func TestALongRecordingIsNotDividedAtACutToBeJudged(t *testing.T) {
+	stub := newGroupStub()
+	stub.companion = nil
+	stub.inputs[1] = continuing(150, 97)
+	stub.reply = answer
+	if _, err := runGroup(t.Context(), Worker{Store: stub, Files: stub, AI: stub}, stub); err != nil {
+		t.Fatal(err)
+	}
+	if len(stub.shared) != 2 || len(stub.shared[0].documents[0].Items) != 96 {
+		t.Fatalf("%d requests, the first of %d items", len(stub.shared), len(stub.shared[0].documents[0].Items))
+	}
+}
+
+func TestKeepingAnnouncementsWholeTakesNoMoreRequests(t *testing.T) {
+	// 200 items fill two requests exactly: moving the end back would make three.
+	stub := newGroupStub()
+	stub.companion = nil
+	stub.inputs[1] = continuing(200, 91, 181)
+	stub.reply = answer
+	if _, err := runGroup(t.Context(), Worker{Store: stub, Files: stub, AI: stub}, stub); err != nil {
+		t.Fatal(err)
+	}
+	if len(stub.shared) != 2 {
+		t.Fatalf("%d requests", len(stub.shared))
+	}
+	// The cut between them has only one side in the request, so it is not asked about.
+	if first := stub.shared[1].documents[0].Items[0]; first.ID != 101 || first.MayContinue || first.SilenceMS != nil {
+		t.Fatalf("the second request starts with %+v", first)
+	}
+
+	// The rests of two recordings share a request, which leaves room for 5 more items.
+	members := func() []*member {
+		var result []*member
+		for id, count := range []int{150, 145} {
+			input := continuing(count, 96, 93)
+			result = append(result, &member{job: &Job{ID: int64(id + 1)}, input: input, loaded: true, left: Left{}, sent: map[int64]bool{}})
+		}
+		return result
+	}
+	if sizes := rounds(t, members(), requestCapacity); !reflect.DeepEqual(sizes, [][]int{{95}, {100}, {55, 45}}) {
+		t.Fatalf("requests %v", sizes)
+	}
+}
+
+// rounds sends everything and returns how many items of each recording every
+// request carried.
+func rounds(t *testing.T, members []*member, limit Capacity) [][]int {
+	t.Helper()
+	var requests [][]int
+	for {
+		packs := pack(members, limit)
+		if len(packs) == 0 {
+			return requests
+		}
+		for _, p := range packs {
+			var sizes []int
+			for i, document := range p.documents {
+				sizes = append(sizes, len(document.Items))
+				for _, item := range document.Items {
+					if p.members[i].sent[item.ID] {
+						t.Fatalf("item %d was sent twice", item.ID)
+					}
+					p.members[i].sent[item.ID] = true
+				}
+			}
+			requests = append(requests, sizes)
+		}
+	}
+}
+
+func TestAskingAboutCutsNeverTakesMoreRequests(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	limit := Capacity{Documents: 3, Items: 12, Bytes: 4_000}
+	moved := 0
+	for run := range 500 {
+		asking, plain := []*member{}, []*member{}
+		for id := range 1 + random.IntN(5) {
+			input := continuing(1 + random.IntN(45))
+			for i := range input.Items {
+				input.Items[i].Raw = strings.Repeat("あ", random.IntN(120))
+				if random.IntN(4) == 0 {
+					input.Items[i].MayContinue, input.Items[i].SilenceMS = false, nil
+				}
+			}
+			without := Input{Items: slices.Clone(input.Items)}
+			for i := range without.Items {
+				without.Items[i].MayContinue, without.Items[i].SilenceMS = false, nil
+			}
+			job := Job{ID: int64(id + 1), ProperNouns: random.IntN(2) == 0}
+			asking = append(asking, &member{job: &job, input: input, loaded: true, left: Left{}, sent: map[int64]bool{}})
+			plain = append(plain, &member{job: &job, input: without, loaded: true, left: Left{}, sent: map[int64]bool{}})
+		}
+		with, before := rounds(t, asking, limit), rounds(t, plain, limit)
+		if len(with) > len(before) {
+			t.Fatalf("run %d: %d requests, %d without asking", run, len(with), len(before))
+		}
+		if !reflect.DeepEqual(with, before) {
+			moved++
+		}
+	}
+	if moved == 0 {
+		t.Fatal("no end was ever moved: nothing was tested")
+	}
+}
+
+func TestProgressSurvivesTheFilesBeingMadeInBetween(t *testing.T) {
+	run := func(snapshot, contentKey string) int {
+		stub := newGroupStub()
+		stub.reply = answer
+		before := continuing(2)
+		title := "題"
+		input, _ := json.Marshal(before)
+		progress, _ := json.Marshal(Progress{Text: TextProgress{Items: []Edit{{ID: 1, Title: &title}, {ID: 2, Title: &title}}, Answered: []int64{1, 2}}})
+		// The materials were made while the review waited for a quota.
+		after := continuing(2, 2)
+		after.Snapshot, after.ContentKey = snapshot, contentKey
+		stub.inputs[1] = after
+		if _, err := (Worker{Store: stub, Files: stub, AI: stub}).Dispatch(t.Context(), []*Job{{ID: 1, Token: "a", TwoStage: true, Input: input, Progress: progress}}); err != nil || stub.finished[1] != "" {
+			t.Fatal(err, stub.finished)
+		}
+		return len(stub.shared)
+	}
+	if n := run("after", "content"); n != 0 {
+		t.Fatalf("the text model was asked again %d times", n)
+	}
+	// The snapshot leaves out some of what the model reads, such as the
+	// destinations: the same snapshot does not make up for a changed key.
+	for _, snapshot := range []string{"after", "before"} {
+		for _, key := range []string{"changed", ""} {
+			if n := run(snapshot, key); n != 1 {
+				t.Fatalf("snapshot %q, key %q: asked %d times", snapshot, key, n)
+			}
+		}
+	}
+}
+
+func TestProgressWithoutAContentKeyFollowsTheSnapshot(t *testing.T) {
+	if !sameContent(Input{Snapshot: "a"}, Input{Snapshot: "a"}) || sameContent(Input{Snapshot: "a"}, Input{Snapshot: "b"}) {
+		t.Fatal("a recording without candidates is compared by its snapshot, as before")
 	}
 }

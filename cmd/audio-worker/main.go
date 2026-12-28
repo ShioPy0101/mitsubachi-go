@@ -83,7 +83,10 @@ func main() {
 			dir, err := os.MkdirTemp("", "mitsubachi-audio-")
 			return dir, func() { _ = os.RemoveAll(dir) }, err
 		},
-		BatchMS: int64(envInt("MITSUBACHI_GEMINI_TRANSCRIBE_BATCH_MS", audiojobs.DefaultBatchMS, 1_000, audiojobs.DefaultBatchMS)),
+		// Files that wait for the review of the transcript need both here.
+		// Without a Gateway or the review's database they are made with the split.
+		DeferMaterials: inferenceGateway != nil && os.Getenv("MITSUBACHI_AI_DATABASE_URL") != "",
+		BatchMS:        int64(envInt("MITSUBACHI_GEMINI_TRANSCRIBE_BATCH_MS", audiojobs.DefaultBatchMS, 1_000, audiojobs.DefaultBatchMS)),
 	}
 	if databaseURL := os.Getenv("MITSUBACHI_AI_DATABASE_URL"); databaseURL != "" {
 		pool := migrateCollectionStore(ctx, databaseURL)
@@ -137,7 +140,13 @@ func main() {
 		}()
 	}
 
+	materials := audiojobs.Materials{Queue: registry, Splitter: worker.Splitter, Stage: worker.Stage}
 	for ctx.Err() == nil {
+		// Recordings already transcribed and reviewed go first: they are nearly done.
+		made, madeErr := materials.RunOne(ctx)
+		if madeErr != nil {
+			log.Printf("audio material operation failed (claimed=%t)", made)
+		}
 		claimed, err := worker.RunOne(ctx)
 		if err != nil {
 			// FFmpeg and I/O errors can include local filenames. Log only the operation.
@@ -151,7 +160,7 @@ func main() {
 				log.Printf("audio analysis operation failed (claimed=%t)", analyzed)
 			}
 		}
-		if (claimed && err == nil) || (analyzed && analysisErr == nil) {
+		if (made && madeErr == nil) || (claimed && err == nil) || (analyzed && analysisErr == nil) {
 			continue
 		}
 		select {

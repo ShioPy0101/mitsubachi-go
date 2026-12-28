@@ -80,7 +80,7 @@ func (c *Client) Complete(ctx context.Context, job audiojobs.Job, offset *int, s
 	return c.postSegments(ctx, fmt.Sprintf("%s%d/complete", audioJobs, job.ID), job, offset, segments, true)
 }
 
-// postSegments streams the staged files without reading them into memory.
+// postSegments sends the segments of a split.
 // The split's metrics go with the completion only.
 func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job, offset *int, segments []audiosplit.Segment, complete bool) error {
 	var buffer bytes.Buffer
@@ -123,6 +123,18 @@ func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job
 	if err := form.WriteField("recognition", string(recognitionRaw)); err != nil {
 		return err
 	}
+	if job.Deferred {
+		if err := form.WriteField("deferred", "true"); err != nil {
+			return err
+		}
+		cuts, err := json.Marshal(cutsOf(segments))
+		if err != nil {
+			return err
+		}
+		if err := form.WriteField("cuts", string(cuts)); err != nil {
+			return err
+		}
+	}
 	if complete && job.Batches != nil {
 		batches, err := json.Marshal(job.Batches)
 		if err != nil {
@@ -132,6 +144,29 @@ func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job
 			return err
 		}
 	}
+	return c.postForm(ctx, url, job.Token, &buffer, form, segments)
+}
+
+// cutWire is what separates a candidate from the one before it.
+type cutWire struct {
+	MayContinue bool  `json:"may_continue"`
+	SilenceMS   int64 `json:"silence_ms"`
+}
+
+// cutsOf lists the cut before each candidate; null for the recording's first.
+func cutsOf(segments []audiosplit.Segment) []*cutWire {
+	cuts := make([]*cutWire, len(segments))
+	for i, segment := range segments {
+		if segment.Cut != nil {
+			cuts[i] = &cutWire{MayContinue: segment.Cut.MayContinue, SilenceMS: segment.Cut.Silence.Milliseconds()}
+		}
+	}
+	return cuts
+}
+
+// postForm adds the staged files to the form and sends it, without reading
+// the files into memory.
+func (c *Client) postForm(ctx context.Context, url, token string, buffer *bytes.Buffer, form *multipart.Writer, segments []audiosplit.Segment) error {
 	var readers []io.Reader
 	var length int64
 	flush := func() {
@@ -164,7 +199,7 @@ func (c *Client) postSegments(ctx context.Context, url string, job audiojobs.Job
 		return err
 	}
 	flush()
-	resp, err := c.postJob(ctx, url, job.Token, io.MultiReader(readers...), form.FormDataContentType(), length)
+	resp, err := c.postJob(ctx, url, token, io.MultiReader(readers...), form.FormDataContentType(), length)
 	if err == nil {
 		_ = resp.Body.Close()
 	}

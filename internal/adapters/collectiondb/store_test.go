@@ -761,6 +761,19 @@ func checkSubmissionReviews(ctx context.Context, t *testing.T, store Store, exec
 	if ids := leased(); !ids[91] || !ids[92] || !ids[93] {
 		t.Fatalf("the reviews did not become ready together: %v", ids)
 	}
+	// Candidates are reviewed once transcribed, before their files are made,
+	// and not while the files are being made. Until here the column did not
+	// exist, as before the Rails migration.
+	execute(`ALTER TABLE ai_audio_jobs ADD COLUMN material_phase text;
+		UPDATE ai_audio_jobs SET state='running', material_phase='transcribing' WHERE id IN (91,92);
+		UPDATE ai_audio_jobs SET state='running', material_phase='finalizing' WHERE id=93`)
+	if ids := leased(); !ids[91] || !ids[92] || ids[93] {
+		t.Fatalf("candidates were not reviewed before their files: %v", ids)
+	}
+	execute(`UPDATE ai_audio_jobs SET state='completed', material_phase='finalized' WHERE id=93`)
+	if ids := leased(); !ids[93] {
+		t.Fatalf("a finished recording was not ready: %v", ids)
+	}
 	execute(`DELETE FROM ai_audio_collection_reviews WHERE audio_job_id BETWEEN 91 AND 95`)
 }
 

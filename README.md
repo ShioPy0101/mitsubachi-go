@@ -13,6 +13,28 @@ Mitsubachi Drive の音声分割ワーカーです。Ruby が認可したジョ�
 
 `go test -race ./...` で音声区間、FFmpeg、内部 API クライアントのテストを実行します。
 
+### 素材の候補と、全体補正の後の確定
+
+無音だけで切ると、放送の途中の間で素材が切れます。素材を切り出し、全体補正まで行う一括文字起こしのジョブ（`split_options.defer_materials`）では、
+次の順に進めます。モデルへの要求は増えません。
+
+1. 分割は、隣り合う候補の間の、元音声での無音を測ります（`audio.Cuts`。余白と圧縮は含みません）。3秒（`audio.ContinuationSilence`）以下の
+   境界があれば、区間をMP3なしの候補として、境界ごとの `may_continue`・`silence_ms` と一緒に送ります（`deferred`・`cuts`）。
+   無ければ結合の余地がないので、従来どおり分割と同時にMP3を送ります。3秒は尋ねるかどうかの条件で、結合の条件ではありません。
+2. 文字起こしは、送る音声も要求の計画も従来と同じです。
+3. 全体補正は、素材のファイルができる前に行います。既存の要求の中で、`may_continue` の素材が直前の放送の続きか（`continues_previous`）を尋ねます。
+   長い録音を分けて送るときは、尋ねる境界で要求が分かれないように位置を選びます。一緒に送る録音も含めた要求の総数が、
+   上限まで詰めたときより増えるなら位置は変えず、その境界は尋ねません。
+4. Railsが答えから区間を確定すると、`audiojobs.Materials` が `audio_materials/claim` で受け取り、**元音声から**MP3を書き出します。
+   結合した素材には、間の無音もそのまま入ります。途中で止まったときは、公開済みの数（`published_segments`）の続きから作ります。
+
+全体補正が失敗したり利用枠を待ったりするときは、Railsが候補のまま区間を確定します。待っていた補正が後で再開すると、入力の `content_key` が
+同じなら、保存済みの結果の続きから進み、文章生成モデルに同じ素材を送り直しません。
+
+判断と記録はRailsが持ちます。設計は mitsubachi-ruby の `docs/ai-material-boundaries.md` にあります。
+GatewayかデータベースのURLを設定していないWorkerは候補を送らず、従来どおり分割と同時にMP3を送ります。
+この版より前へ戻すときは、先にRailsで `MITSUBACHI_AI_BOUNDARY_REVIEW=0` を設定し、候補のまま残るジョブが無くなるのを待ってください。
+
 ## クラウド文字起こしと補正
 
 Rubyの解析ジョブAPIとGatewayを先にデプロイします。本番の音声Workerには、`MITSUBACHI_AI_GATEWAY_URL` にGatewayのHTTPSオリジン、`MITSUBACHI_AI_GATEWAY_TOKEN` にGatewayのWorkers Secretと同じ64文字の小文字16進トークンを設定します。Infraの `ai configure` で音声Worker専用の環境ファイルに設定し、systemdサービスを再起動します。GatewayのURLを省略すると、分割ジョブだけを取得します。
