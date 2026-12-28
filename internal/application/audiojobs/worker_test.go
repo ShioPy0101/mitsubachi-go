@@ -49,6 +49,7 @@ type recordingQueue struct {
 	sent       []sent
 	generating int
 	staged     []string
+	deferred   bool
 }
 
 func (q *recordingQueue) Claim(context.Context) (*Job, error) { return nil, nil }
@@ -72,7 +73,7 @@ func (q *recordingQueue) Append(_ context.Context, _ Job, offset int, segments [
 	return nil
 }
 func (q *recordingQueue) Complete(_ context.Context, job Job, offset *int, segments []audiosplit.Segment) error {
-	q.metrics, q.batches = job.Metrics, job.Batches
+	q.metrics, q.batches, q.deferred = job.Metrics, job.Batches, job.Deferred
 	q.record("complete", offset, segments)
 	return nil
 }

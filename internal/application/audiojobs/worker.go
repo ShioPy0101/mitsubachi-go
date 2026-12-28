@@ -36,6 +36,11 @@ type SplitOptions struct {
 	// will be sent in, planned from the recognition ranges and sent with the
 	// completion. A Ruby that plans them itself does not ask.
 	PlanTranscription bool `json:"plan_transcription"`
+	// DeferMaterials asks for the segments as candidates, without files: Ruby
+	// checks their boundaries against the transcription first, and the files
+	// are made then (see Materials). A worker that cannot transcribe answers
+	// with files as ever, and Ruby takes either.
+	DeferMaterials bool `json:"defer_materials"`
 }
 
 type Job struct {
@@ -54,6 +59,8 @@ type Job struct {
 	// Batches are the planned transcription requests, sent with the
 	// completion when the job asks for them (nil otherwise).
 	Batches []audio.RecognitionBatch
+	// Deferred tells Ruby that the segments sent are candidates.
+	Deferred bool
 }
 
 // SplitMetrics are what the split of one source took, for operators to
@@ -128,6 +135,10 @@ type Worker struct {
 	// BatchMS is the longest audio one transcription request carries
 	// (DefaultBatchMS when zero).
 	BatchMS int64
+	// DeferMaterials lets a job leave its files until after the transcription.
+	// Only a worker that also transcribes sets it: without a transcription
+	// the files would never be made.
+	DeferMaterials bool
 }
 
 // DefaultBatchMS leaves one second of the provider's hour for MP3 framing.
@@ -224,7 +235,8 @@ func (w Worker) process(ctx context.Context, job Job) error {
 		}
 	}
 	encode := timed(w.Splitter.Encode, &metrics.EncodeMS)
-	if job.SplitOptions != nil && job.SplitOptions.NamingOnly {
+	job.Deferred = w.DeferMaterials && job.SplitOptions != nil && job.SplitOptions.DeferMaterials
+	if job.Deferred || (job.SplitOptions != nil && job.SplitOptions.NamingOnly) {
 		encode = describe
 	}
 	if job.Published == nil {
@@ -280,7 +292,8 @@ func timed(encode encoder, total *int64) encoder {
 }
 
 // describe gives the plan's segments from first up to end as ranges of the
-// source, without files, for a job that keeps the source as it is.
+// source, without files, for a job that keeps the source as it is or makes
+// the files later.
 func describe(_ context.Context, _, _ string, plan audiosplit.Plan, first, end, _ int) ([]audiosplit.Segment, error) {
 	segments := make([]audiosplit.Segment, 0, end-first)
 	for i := first; i < end; i++ {
@@ -295,15 +308,7 @@ func (w Worker) sendPart(ctx context.Context, job Job, dir string, encode encode
 	ctx, cancel := context.WithTimeout(ctx, partTimeout)
 	defer cancel()
 	segments, err := encode(ctx, job.SourcePath, dir, plan, offset, end, bitrateKbps)
-	// Staged files of a part are removed once it is sent (or failed), so the
-	// disk holds at most one part.
-	defer func() {
-		for _, segment := range segments {
-			if segment.Path != "" {
-				_ = os.Remove(segment.Path)
-			}
-		}
-	}()
+	defer discard(segments)
 	if err != nil {
 		return err
 	}
@@ -311,6 +316,16 @@ func (w Worker) sendPart(ctx context.Context, job Job, dir string, encode encode
 		return w.Queue.Complete(ctx, job, &offset, segments)
 	}
 	return w.Queue.Append(ctx, job, offset, segments)
+}
+
+// discard removes the staged files of a part once it is sent (or failed), so
+// the disk holds at most one part.
+func discard(segments []audiosplit.Segment) {
+	for _, segment := range segments {
+		if segment.Path != "" {
+			_ = os.Remove(segment.Path)
+		}
+	}
 }
 
 func (w Worker) completeAtOnce(ctx context.Context, job Job, dir string, encode encoder, plan audiosplit.Plan, bitrateKbps int) error {
