@@ -761,19 +761,14 @@ func checkSubmissionReviews(ctx context.Context, t *testing.T, store Store, exec
 	if ids := leased(); !ids[91] || !ids[92] || !ids[93] {
 		t.Fatalf("the reviews did not become ready together: %v", ids)
 	}
-	// A sibling that is transcribed but has no materials yet is waited for too,
-	// unless it stopped moving. Until here the column did not exist, as before
-	// the Rails migration.
-	execute(`
-		ALTER TABLE ai_audio_jobs ADD COLUMN material_phase text, ADD COLUMN updated_at timestamp;
-		UPDATE ai_audio_jobs SET state='running', material_phase='transcribing', updated_at=now() - interval '2 hours' WHERE id=93;
-	`)
-	if ids := leased(); ids[91] || ids[92] || ids[93] {
-		t.Fatalf("a recording without its materials was not waited for: %v", ids)
-	}
-	execute(`UPDATE ai_audio_transcription_batches SET updated_at=now() - interval '2 hours' WHERE ai_audio_job_id=93`)
+	// Candidates are reviewed once transcribed, before their files are made,
+	// and not while the files are being made. Until here the column did not
+	// exist, as before the Rails migration.
+	execute(`ALTER TABLE ai_audio_jobs ADD COLUMN material_phase text;
+		UPDATE ai_audio_jobs SET state='running', material_phase='transcribing' WHERE id IN (91,92);
+		UPDATE ai_audio_jobs SET state='running', material_phase='finalizing' WHERE id=93`)
 	if ids := leased(); !ids[91] || !ids[92] || ids[93] {
-		t.Fatalf("materials that stopped moving held the others back: %v", ids)
+		t.Fatalf("candidates were not reviewed before their files: %v", ids)
 	}
 	execute(`UPDATE ai_audio_jobs SET state='completed', material_phase='finalized' WHERE id=93`)
 	if ids := leased(); !ids[93] {

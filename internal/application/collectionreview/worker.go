@@ -41,6 +41,11 @@ type Item struct {
 	// Units are the timed transcript rows of the item, in order. The review
 	// may group them into sentences; their times stay those stored by Rails.
 	Units []string `json:"units,omitempty"`
+	// MayContinue marks an item cut off the one before it at a silence short
+	// enough to lie inside one announcement (audio.ContinuationSilence): the
+	// review says whether it does. SilenceMS is that silence in the source.
+	MayContinue bool   `json:"may_continue,omitempty"`
+	SilenceMS   *int64 `json:"silence_ms,omitempty"`
 }
 
 type Destination struct {
@@ -54,9 +59,12 @@ type Input struct {
 	FolderHint   *string       `json:"folder_hint,omitempty"`
 	Destinations []Destination `json:"destinations,omitempty"`
 	Snapshot     string        `json:"snapshot,omitempty"`
-	Source       string        `json:"source_filename"`
-	Folder       string        `json:"folder_name"`
-	Items        []Item        `json:"items"`
+	// ContentKey names what the review reads of the recording, apart from its
+	// files: progress saved before the files were made still holds after.
+	ContentKey string `json:"content_key,omitempty"`
+	Source     string `json:"source_filename"`
+	Folder     string `json:"folder_name"`
+	Items      []Item `json:"items"`
 	// Tags are the organization's tags. Nil: its policy does not tag
 	// automatically. Empty: it does, and there is no tag yet.
 	Tags *[]Tag `json:"tags,omitempty"`
@@ -88,7 +96,18 @@ type Edit struct {
 	Changes       []Change `json:"changes"`
 	// Breaks are the units (numbered from 1) where a sentence starts.
 	Breaks []int `json:"breaks,omitempty"`
+	// ContinuesPrevious is the review's answer for an item that MayContinue:
+	// true when one announcement was cut in two before it. Nil is no answer,
+	// and leaves the two apart like false. It is not about sentences (Breaks).
+	ContinuesPrevious *bool `json:"continues_previous,omitempty"`
+	// JoinedTitle and JoinedSummary are for the whole from the start of that
+	// announcement up to this item. Title and Summary stay the item's own.
+	JoinedTitle   *string `json:"joined_title,omitempty"`
+	JoinedSummary *string `json:"joined_summary,omitempty"`
 }
+
+// continues reports that the item was judged to go on from the one before it.
+func (e Edit) continues() bool { return e.ContinuesPrevious != nil && *e.ContinuesPrevious }
 
 type Result struct {
 	ProviderPosts   []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
@@ -510,7 +529,8 @@ func Validate(input Input, result Result) error {
 	}
 	for index, edit := range result.Items {
 		transcript, exists := expected[edit.ID]
-		if !exists || edit.ID != input.Items[index].ID || !validName(edit.Title) {
+		if !exists || edit.ID != input.Items[index].ID || !validName(edit.Title) || !validName(edit.JoinedTitle) ||
+			(edit.continues() && index == 0) {
 			return errors.New("invalid collection edit")
 		}
 		if edit.Text == nil {

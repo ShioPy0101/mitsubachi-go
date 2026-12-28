@@ -81,7 +81,7 @@ func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
 		m.input, m.loaded = input, true
 		if len(job.Progress) > 0 {
 			var previous Input
-			if json.Unmarshal(job.Input, &previous) == nil && previous.Snapshot == input.Snapshot {
+			if json.Unmarshal(job.Input, &previous) == nil && sameContent(previous, input) {
 				_ = json.Unmarshal(job.Progress, &m.progress)
 			}
 		}
@@ -99,6 +99,13 @@ func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
 		}
 	}
 	return members, nil
+}
+
+// sameContent reports that progress made from previous still holds. The files
+// of a recording can be made between two attempts (its review waited for a
+// quota), which changes the snapshot but nothing the review read.
+func sameContent(previous, input Input) bool {
+	return previous.Snapshot == input.Snapshot || (input.ContentKey != "" && previous.ContentKey == input.ContentKey)
 }
 
 // pending returns the items of a member still to be named, ready to send.
@@ -142,6 +149,12 @@ func (m *member) settle() {
 
 // document is a member's part of a request.
 func (m *member) document(items []Item, partial bool) Document {
+	for i := range items {
+		// The model can only judge a cut whose two sides it is sent.
+		if i == 0 || items[i-1].Position != items[i].Position-1 {
+			items[i].MayContinue, items[i].SilenceMS = false, nil
+		}
+	}
 	document := Document{ID: m.job.ID, Source: m.input.Source, Folder: m.input.Folder,
 		Destinations: m.input.Destinations, Items: items}
 	if len(m.progress.Text.Items) > 0 {
@@ -202,6 +215,7 @@ func pack(members []*member, limit Capacity) []packed {
 				}
 				part, partSize = append(part, item), partSize+itemSize
 			}
+			part = part[:wholeAnnouncements(items, len(part))]
 			packs = append(packs, packed{members: []*member{m}, documents: []Document{m.document(part, true)}})
 			continue
 		}
@@ -216,6 +230,19 @@ func pack(members []*member, limit Capacity) []packed {
 	}
 	flush()
 	return packs
+}
+
+// wholeAnnouncements moves the end of a part back to a cut nobody doubts, so
+// that a cut to be judged is not lost between two requests. It gives up after
+// a quarter of the part, so that a recording takes no more requests for it:
+// that one cut is then not judged.
+func wholeAnnouncements(items []Item, end int) int {
+	for at := end; at > end-end/4; at-- {
+		if at == len(items) || !items[at].MayContinue {
+			return at
+		}
+	}
+	return end
 }
 
 // share sends one request and saves each member's valid results. It reports

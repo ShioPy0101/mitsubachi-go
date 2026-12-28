@@ -3,6 +3,7 @@ package collectionreview
 import (
 	"encoding/json"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -371,5 +372,30 @@ func TestComposedChangesAlwaysDescribeTheFinalText(t *testing.T) {
 		if len(changes) > 0 && !matchesTextEdits(base, final, changes) {
 			t.Fatalf("round %d: Validate refuses %q -> %q %+v", round, base, final, changes)
 		}
+	}
+}
+
+func TestJoinedNamesFollowTheStationsOfEveryItemTheyCover(t *testing.T) {
+	yes := true
+	stub := newGroupStub()
+	m := &member{job: &Job{ID: 1, ProperNouns: true}, input: continuing(4), left: Left{}}
+	m.progress.Text.Items = []Edit{{ID: 1}, {ID: 2, ContinuesPrevious: &yes, JoinedTitle: ptr("鶴ガ到着"), JoinedSummary: ptr("鶴ガへの到着案内")},
+		{ID: 3}, {ID: 4, ContinuesPrevious: &yes, JoinedTitle: ptr("お忘れ物")}}
+	m.progress.Text.Mentions = []StationMention{{ID: 1, ItemID: 1, Text: "鶴ガ", Role: "stop"}}
+	stub.decide = func(question StationQuestion) (StationAnswer, error) {
+		// The second item names no station itself; the last two name none at all.
+		if len(question.Items) != 1 || len(question.Joined) != 1 || question.Joined[0].ItemID != 2 || !slices.Equal(question.Joined[0].ItemIDs, []int64{1, 2}) {
+			t.Errorf("question %+v", question)
+		}
+		two := int64(2)
+		return StationAnswer{Model: "gemini-decision-2", StationProgress: StationProgress{Patches: []Patch{
+			{ItemID: &two, Field: "joined_title", Before: "鶴ガ", Occurrence: 1, After: "敦賀"},
+			{ItemID: &two, Field: "joined_summary", Before: "鶴ガ", Occurrence: 1, After: "敦賀"}}}}, nil
+	}
+	if err := (Worker{Store: stub, AI: stub}).decideStations(t.Context(), m); err != nil {
+		t.Fatal(err)
+	}
+	if edit := m.result().Items[1]; *edit.JoinedTitle != "敦賀到着" || *edit.JoinedSummary != "敦賀への到着案内" {
+		t.Fatalf("%+v", edit)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -494,5 +495,99 @@ func TestAnItemWithoutPartOfItsTranscriptSaysSoToTheModel(t *testing.T) {
 	sent, _ := json.Marshal((&member{job: &Job{}, input: Input{Items: items}, loaded: true}).pending())
 	if text := string(sent); strings.Count(text, `"transcript_missing"`) != 1 || !strings.Contains(text, `"transcript_missing":true`) {
 		t.Fatalf("sent: %s", text)
+	}
+}
+
+// continuing is a recording of n items, each cut off the one before it at a
+// silence the review is asked about, except where apart says otherwise.
+func continuing(n int, apart ...int) Input {
+	input := Input{Snapshot: "before", ContentKey: "content", Source: "a.wav", Folder: "a"}
+	for i := 1; i <= n; i++ {
+		silence := int64(800)
+		item := Item{ID: int64(i), Position: i, StartMS: int64(i * 2000), EndMS: int64(i*2000 + 1000), Raw: "本文", MayContinue: i > 1, SilenceMS: &silence}
+		if i == 1 || slices.Contains(apart, i) {
+			item.MayContinue, item.SilenceMS = false, nil
+		}
+		input.Items = append(input.Items, item)
+	}
+	return input
+}
+
+func TestTheReviewAnswersWhichCutsLieInsideAnAnnouncement(t *testing.T) {
+	stub := newGroupStub()
+	stub.companion = nil
+	stub.inputs[1] = continuing(4, 4)
+	yes, no := true, false
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		result, err := answer(stage, documents)
+		items := result.Documents[0].Items
+		items[0].ContinuesPrevious = &yes // not asked: nothing is before it
+		items[1].ContinuesPrevious, items[1].JoinedTitle, items[1].JoinedSummary = &yes, ptr("到着/案内"), ptr(" ")
+		items[2].ContinuesPrevious, items[2].JoinedTitle = &no, ptr("使わない題")
+		items[3].ContinuesPrevious, items[3].JoinedTitle = &yes, ptr("尋ねていない")
+		return result, err
+	}
+	if _, err := runGroup(t.Context(), Worker{Store: stub, Files: stub, AI: stub}, stub); err != nil || stub.finished[1] != "" {
+		t.Fatal(err, stub.finished)
+	}
+	if len(stub.shared) != 1 {
+		t.Fatalf("%d requests for one recording", len(stub.shared))
+	}
+	items := stub.plans[1].Items
+	if items[0].ContinuesPrevious != nil || !items[1].continues() || *items[1].JoinedTitle != "到着／案内" || items[1].JoinedSummary != nil || *items[1].Title != "題" {
+		t.Fatalf("plan %+v %+v", items[0], items[1])
+	}
+	if items[2].ContinuesPrevious == nil || items[2].continues() || items[2].JoinedTitle != nil || items[3].ContinuesPrevious != nil || items[3].JoinedTitle != nil {
+		t.Fatalf("plan %+v %+v", items[2], items[3])
+	}
+}
+
+func TestALongRecordingIsNotDividedAtACutToBeJudged(t *testing.T) {
+	stub := newGroupStub()
+	stub.companion = nil
+	stub.inputs[1] = continuing(150, 97)
+	stub.reply = answer
+	if _, err := runGroup(t.Context(), Worker{Store: stub, Files: stub, AI: stub}, stub); err != nil {
+		t.Fatal(err)
+	}
+	if len(stub.shared) != 2 || len(stub.shared[0].documents[0].Items) != 96 {
+		t.Fatalf("%d requests, the first of %d items", len(stub.shared), len(stub.shared[0].documents[0].Items))
+	}
+	// Without a cut nobody doubts nearby, the one between the requests is not asked about.
+	stub = newGroupStub()
+	stub.companion = nil
+	stub.inputs[1] = continuing(150, 10)
+	stub.reply = answer
+	if _, err := runGroup(t.Context(), Worker{Store: stub, Files: stub, AI: stub}, stub); err != nil {
+		t.Fatal(err)
+	}
+	second := stub.shared[1].documents[0].Items
+	if len(stub.shared) != 2 || second[0].ID != 101 || second[0].MayContinue || second[0].SilenceMS != nil || !second[1].MayContinue {
+		t.Fatalf("%d requests, the second starts with %+v", len(stub.shared), second[0])
+	}
+}
+
+func TestProgressSurvivesTheFilesBeingMadeInBetween(t *testing.T) {
+	run := func(contentKey string) int {
+		stub := newGroupStub()
+		stub.reply = answer
+		before := continuing(2)
+		title := "題"
+		input, _ := json.Marshal(before)
+		progress, _ := json.Marshal(Progress{Text: TextProgress{Items: []Edit{{ID: 1, Title: &title}, {ID: 2, Title: &title}}, Answered: []int64{1, 2}}})
+		// The materials were made while the review waited for a quota.
+		after := continuing(2, 2)
+		after.Snapshot, after.ContentKey = "after", contentKey
+		stub.inputs[1] = after
+		if _, err := (Worker{Store: stub, Files: stub, AI: stub}).Dispatch(t.Context(), []*Job{{ID: 1, Token: "a", TwoStage: true, Input: input, Progress: progress}}); err != nil || stub.finished[1] != "" {
+			t.Fatal(err, stub.finished)
+		}
+		return len(stub.shared)
+	}
+	if n := run("content"); n != 0 {
+		t.Fatalf("the text model was asked again %d times", n)
+	}
+	if n := run("changed"); n != 1 {
+		t.Fatalf("a changed transcript was asked about %d times", n)
 	}
 }

@@ -46,6 +46,16 @@ type StationQuestion struct {
 	Items           []StationItem    `json:"items"`
 	Mentions        []StationMention `json:"mentions"`
 	Tagging         *Tagging         `json:"tagging,omitempty"`
+	Joined          []JoinedNames    `json:"joined,omitempty"`
+}
+
+// JoinedNames are the names for the whole of the items ItemIDs, given with
+// the last of them. They can hold a station spoken in any of those items.
+type JoinedNames struct {
+	ItemID  int64   `json:"item_id"`
+	ItemIDs []int64 `json:"item_ids"`
+	Title   *string `json:"title"`
+	Summary *string `json:"summary"`
 }
 
 type StationItem struct {
@@ -214,7 +224,26 @@ func (m *member) stationQuestion() StationQuestion {
 			Entities: append([]string{}, edit.Entities...), Keywords: append([]string{}, edit.Keywords...)})
 	}
 	question.Tagging = m.tagging(mentioned)
+	question.Joined = m.joinedNames(edits, mentioned)
 	return question
+}
+
+// joinedNames lists the joined names that can hold a station name.
+func (m *member) joinedNames(edits map[int64]Edit, mentioned map[int64]bool) []JoinedNames {
+	var joined []JoinedNames
+	var members []int64
+	names := false
+	for _, item := range m.input.Items {
+		edit := edits[item.ID]
+		if !edit.continues() {
+			members, names = nil, false
+		}
+		members, names = append(members, item.ID), names || mentioned[item.ID]
+		if names && (edit.JoinedTitle != nil || edit.JoinedSummary != nil) {
+			joined = append(joined, JoinedNames{ItemID: item.ID, ItemIDs: slices.Clone(members), Title: edit.JoinedTitle, Summary: edit.JoinedSummary})
+		}
+	}
+	return joined
 }
 
 // decideStations finishes the second stage of a review whose text is
@@ -534,6 +563,8 @@ func (s *StationProgress) patched(input Input, result Result, left Left) Result 
 	for i, edit := range result.Items {
 		edit.Title = name(edit.Title, edit.ID, "title")
 		edit.Summary = revise(edit.Summary, edit.ID, "summary", -1)
+		edit.JoinedTitle = name(edit.JoinedTitle, edit.ID, "joined_title")
+		edit.JoinedSummary = revise(edit.JoinedSummary, edit.ID, "joined_summary", -1)
 		edit.Formatted = revise(edit.Formatted, edit.ID, "formatted", -1)
 		edit.Entities, edit.Keywords = terms(edit.Entities, edit.ID, "entities"), terms(edit.Keywords, edit.ID, "keywords")
 		if patches := byTarget[target{edit.ID, "text", -1}]; len(patches) > 0 {
