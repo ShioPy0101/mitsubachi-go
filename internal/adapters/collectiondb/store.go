@@ -153,14 +153,27 @@ const readyReview = `
 // being split are not waited for: Ruby plans the transcription once they are
 // all ready, or left them behind. A batch that has not moved for the
 // submission's own waiting time is not waited for either.
-const submissionTranscribing = `EXISTS (
+//
+// So is a recording whose transcription ended but whose materials are not
+// made yet: its review becomes ready right after. to_jsonb reads the phase, so
+// a database that Rails has not migrated yet has none.
+const submissionTranscribing = `(EXISTS (
 			    SELECT 1 FROM ai_audio_submissions AS submission
 			    JOIN ai_audio_jobs AS sibling ON sibling.ai_audio_submission_id=submission.id AND sibling.id<>job.id
 			    JOIN ai_audio_transcription_batches AS batch ON batch.ai_audio_job_id=sibling.id
 			    WHERE submission.id=job.ai_audio_submission_id AND submission.processing_mode='batch'
 			      AND batch.state IN ('queued','running')
 			      AND batch.updated_at > now() - submission.preparation_timeout_ms * interval '1 millisecond'
-			  )`
+			  ) OR EXISTS (
+			    SELECT 1 FROM ai_audio_submissions AS submission
+			    JOIN ai_audio_jobs AS sibling ON sibling.ai_audio_submission_id=submission.id AND sibling.id<>job.id
+			    WHERE submission.id=job.ai_audio_submission_id AND submission.processing_mode='batch'
+			      AND sibling.state IN ('queued','running') AND to_jsonb(sibling)->>'material_phase' IN ('transcribing','finalizing')
+			      AND NOT EXISTS (SELECT 1 FROM ai_audio_transcription_batches AS batch
+			        WHERE batch.ai_audio_job_id=sibling.id AND batch.state='quota_waiting')
+			      AND greatest((to_jsonb(sibling)->>'updated_at')::timestamp, (SELECT max(batch.updated_at)::timestamp
+			        FROM ai_audio_transcription_batches AS batch WHERE batch.ai_audio_job_id=sibling.id)) > now()::timestamp - submission.preparation_timeout_ms * interval '1 millisecond'
+			  ))`
 
 // submissionQueued is true while a batch submission's own transcription is
 // queued: it waits for the other recordings to be planned with them, or for
