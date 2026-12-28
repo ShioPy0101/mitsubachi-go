@@ -22,10 +22,7 @@ type oneMaterial struct {
 }
 
 func (q oneMaterial) ClaimMaterials(context.Context) (*audiojobs.MaterialJob, error) {
-	return &audiojobs.MaterialJob{ID: 1, SourcePath: q.source, BitrateKbps: 96, Settled: &audiojobs.Settled{Intervals: []audio.Interval{q.merged}}}, nil
-}
-func (oneMaterial) SettleBoundaries(context.Context, audiojobs.MaterialJob, audiojobs.BoundaryAnswer) (audiojobs.Settled, error) {
-	panic("nothing to settle")
+	return &audiojobs.MaterialJob{ID: 1, SourcePath: q.source, BitrateKbps: 96, Intervals: []audio.Interval{q.merged}}, nil
 }
 func (q oneMaterial) PublishMaterials(_ context.Context, _ audiojobs.MaterialJob, _ int, segments []audiosplit.Segment, _ bool, _ int64) error {
 	q.listen(segments[0].Path)

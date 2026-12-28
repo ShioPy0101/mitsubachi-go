@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiosplit"
@@ -36,10 +37,11 @@ type SplitOptions struct {
 	// will be sent in, planned from the recognition ranges and sent with the
 	// completion. A Ruby that plans them itself does not ask.
 	PlanTranscription bool `json:"plan_transcription"`
-	// DeferMaterials asks for the segments as candidates, without files: Ruby
-	// checks their boundaries against the transcription first, and the files
-	// are made then (see Materials). A worker that cannot transcribe answers
-	// with files as ever, and Ruby takes either.
+	// DeferMaterials allows the segments to be sent as candidates, without
+	// files: the review of the transcript then says which of them one
+	// announcement was cut into, and the files are made after it (see
+	// Materials). A worker that cannot transcribe, and one that finds no cut
+	// to ask about, answer with files as ever; Ruby takes either.
 	DeferMaterials bool `json:"defer_materials"`
 }
 
@@ -235,7 +237,8 @@ func (w Worker) process(ctx context.Context, job Job) error {
 		}
 	}
 	encode := timed(w.Splitter.Encode, &metrics.EncodeMS)
-	job.Deferred = w.DeferMaterials && job.SplitOptions != nil && job.SplitOptions.DeferMaterials
+	job.Deferred = w.DeferMaterials && job.SplitOptions != nil && job.SplitOptions.DeferMaterials && slices.ContainsFunc(plan.Cuts,
+		func(cut *audio.Cut) bool { return cut != nil && cut.MayContinue })
 	if job.Deferred || (job.SplitOptions != nil && job.SplitOptions.NamingOnly) {
 		encode = describe
 	}
@@ -298,7 +301,7 @@ func describe(_ context.Context, _, _ string, plan audiosplit.Plan, first, end, 
 	segments := make([]audiosplit.Segment, 0, end-first)
 	for i := first; i < end; i++ {
 		segments = append(segments, audiosplit.Segment{Interval: plan.Intervals[i],
-			Recognition: audio.Within(plan.Recognition, plan.Intervals[i])})
+			Recognition: audio.Within(plan.Recognition, plan.Intervals[i]), Cut: plan.Cuts[i]})
 	}
 	return segments, nil
 }

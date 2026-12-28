@@ -19,23 +19,6 @@ import (
 
 const audioMaterials = "http://ruby/internal/ai/v1/audio_materials/"
 
-// settledWire is the final boundaries as Ruby sends them.
-type settledWire struct {
-	Intervals *[][2]int64 `json:"intervals"`
-	Published int         `json:"published_segments"`
-}
-
-func (wire settledWire) settled() *audiojobs.Settled {
-	if wire.Intervals == nil {
-		return nil
-	}
-	settled := audiojobs.Settled{Published: wire.Published, Intervals: make([]audio.Interval, len(*wire.Intervals))}
-	for i, interval := range *wire.Intervals {
-		settled.Intervals[i] = audio.Interval{Start: time.Duration(interval[0]) * time.Millisecond, End: time.Duration(interval[1]) * time.Millisecond}
-	}
-	return &settled
-}
-
 func (c *Client) ClaimMaterials(ctx context.Context) (*audiojobs.MaterialJob, error) {
 	resp, err := c.postJob(ctx, audioMaterials+"claim", "", nil, "", 0)
 	var refused jobHTTPError
@@ -49,12 +32,12 @@ func (c *Client) ClaimMaterials(ctx context.Context) (*audiojobs.MaterialJob, er
 	defer resp.Body.Close()
 	var reply struct {
 		Data *struct {
-			ID          int64                `json:"id"`
-			SourcePath  string               `json:"source_path"`
-			Token       string               `json:"lease_token"`
-			BitrateKbps int                  `json:"bitrate_kbps"`
-			Boundaries  []audiojobs.Boundary `json:"boundaries"`
-			settledWire
+			ID          int64      `json:"id"`
+			SourcePath  string     `json:"source_path"`
+			Token       string     `json:"lease_token"`
+			BitrateKbps int        `json:"bitrate_kbps"`
+			Intervals   [][2]int64 `json:"intervals"`
+			Published   int        `json:"published_segments"`
 		}
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply); err != nil {
@@ -64,31 +47,12 @@ func (c *Client) ClaimMaterials(ctx context.Context) (*audiojobs.MaterialJob, er
 	if data == nil {
 		return nil, nil
 	}
-	return &audiojobs.MaterialJob{ID: data.ID, SourcePath: data.SourcePath, Token: data.Token, BitrateKbps: data.BitrateKbps,
-		Boundaries: data.Boundaries, Settled: data.settled()}, nil
-}
-
-func (c *Client) SettleBoundaries(ctx context.Context, job audiojobs.MaterialJob, answer audiojobs.BoundaryAnswer) (audiojobs.Settled, error) {
-	body, err := json.Marshal(answer)
-	if err != nil {
-		return audiojobs.Settled{}, err
+	job := audiojobs.MaterialJob{ID: data.ID, SourcePath: data.SourcePath, Token: data.Token, BitrateKbps: data.BitrateKbps,
+		Published: data.Published, Intervals: make([]audio.Interval, len(data.Intervals))}
+	for i, interval := range data.Intervals {
+		job.Intervals[i] = audio.Interval{Start: time.Duration(interval[0]) * time.Millisecond, End: time.Duration(interval[1]) * time.Millisecond}
 	}
-	resp, err := c.postJob(ctx, fmt.Sprintf("%s%d/boundaries", audioMaterials, job.ID), job.Token, bytes.NewReader(body), "application/json", int64(len(body)))
-	if err != nil {
-		return audiojobs.Settled{}, err
-	}
-	defer resp.Body.Close()
-	var reply struct {
-		Data settledWire `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply); err != nil {
-		return audiojobs.Settled{}, fmt.Errorf("read settled boundaries: %w", err)
-	}
-	settled := reply.Data.settled()
-	if settled == nil {
-		return audiojobs.Settled{}, errors.New("Ruby settled no boundaries")
-	}
-	return *settled, nil
+	return &job, nil
 }
 
 func (c *Client) PublishMaterials(ctx context.Context, job audiojobs.MaterialJob, offset int, segments []audiosplit.Segment, last bool, encodeMS int64) error {

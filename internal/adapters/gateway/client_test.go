@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
-	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
 )
 
@@ -416,34 +415,5 @@ func TestTranscribeBatchAsksForUnfinishedAnswersAndKeepsTheProvidersState(t *tes
 	transcript, err := client.TranscribeBatch(t.Context(), nil, nil, nil)
 	if err != nil || transcript.ProviderState != "incomplete" || len(transcript.Pieces) != 1 {
 		t.Fatalf("%+v %v", transcript, err)
-	}
-}
-
-func TestDecideBoundariesPassesTheAnswerOnAndReportsAnOldGateway(t *testing.T) {
-	client, err := New("http://127.0.0.1:8787", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	status, reply := 200, `{"request_id":"00000000-0000-4000-8000-000000000001","model":"gemini-decision-2",
-		"decisions":[{"id":3,"choice":"merge","outcome":"merge","probability":0.9}],"provider_posts":[{"destination":"d","status":200,"body":{}}]}`
-	var path, body string
-	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		sent, _ := io.ReadAll(r.Body)
-		path, body = r.URL.Path, string(sent)
-		return response(status, reply), nil
-	})
-	question := []audiojobs.Boundary{{ID: 3, Left: "次は", Right: "鶴橋です。", SilenceMS: 900}}
-	answer, err := client.DecideBoundaries(t.Context(), question)
-	if err != nil || path != "/v1/boundary-decisions" || answer.Model != "gemini-decision-2" || answer.RequestID == "" || len(answer.ProviderPosts) != 1 ||
-		!strings.Contains(string(answer.Decisions), `"outcome":"merge"`) {
-		t.Fatalf("%s %+v %v", path, answer, err)
-	}
-	if want := `{"boundaries":[{"id":3,"left":"次は","right":"鶴橋です。","before":null,"after":null,"silence_ms":900,"uncertain_times":false}]}`; body != want {
-		t.Fatalf("body %s", body)
-	}
-	status, reply = 404, `{"error":"not_found"}`
-	var rejection *audioanalysis.GatewayError
-	if _, err := client.DecideBoundaries(t.Context(), question); !errors.As(err, &rejection) || rejection.Failure.GatewayStatus != 404 {
-		t.Fatalf("an older Gateway: %v", err)
 	}
 }

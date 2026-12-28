@@ -83,9 +83,9 @@ func main() {
 			dir, err := os.MkdirTemp("", "mitsubachi-audio-")
 			return dir, func() { _ = os.RemoveAll(dir) }, err
 		},
-		// The files of a cloud transcription are made after it. Without a
-		// Gateway nothing is transcribed here, and they are made with the split.
-		DeferMaterials: inferenceGateway != nil,
+		// Files that wait for the review of the transcript need both here.
+		// Without a Gateway or the review's database they are made with the split.
+		DeferMaterials: inferenceGateway != nil && os.Getenv("MITSUBACHI_AI_DATABASE_URL") != "",
 		BatchMS:        int64(envInt("MITSUBACHI_GEMINI_TRANSCRIBE_BATCH_MS", audiojobs.DefaultBatchMS, 1_000, audiojobs.DefaultBatchMS)),
 	}
 	if databaseURL := os.Getenv("MITSUBACHI_AI_DATABASE_URL"); databaseURL != "" {
@@ -140,17 +140,12 @@ func main() {
 		}()
 	}
 
-	materials := audiojobs.Materials{Queue: registry, Decider: inferenceGateway, Splitter: worker.Splitter, Stage: worker.Stage}
+	materials := audiojobs.Materials{Queue: registry, Splitter: worker.Splitter, Stage: worker.Stage}
 	for ctx.Err() == nil {
-		// Recordings already transcribed go first: they are nearly done, and
-		// their review waits for the files.
-		var made bool
-		var madeErr error
-		if inferenceGateway != nil {
-			made, madeErr = materials.RunOne(ctx)
-			if madeErr != nil {
-				log.Printf("audio material operation failed (claimed=%t)", made)
-			}
+		// Recordings already transcribed and reviewed go first: they are nearly done.
+		made, madeErr := materials.RunOne(ctx)
+		if madeErr != nil {
+			log.Printf("audio material operation failed (claimed=%t)", made)
 		}
 		claimed, err := worker.RunOne(ctx)
 		if err != nil {
