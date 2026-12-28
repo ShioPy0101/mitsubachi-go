@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
+	"github.com/ShioPy0101/mitsubachi-go/internal/application/audiojobs"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/collectionreview"
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/transcriptionbatch"
 )
@@ -24,6 +25,7 @@ var productionTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 const collectionPath = "/v1/collection-reviews"
 const stationPath = "/v1/station-decisions"
+const boundaryPath = "/v1/boundary-decisions"
 const batchPath = "/v1/batch-transcriptions"
 const quotaCheckPath = "/v1/quota/checks"
 const quotaPath = "/v1/quota"
@@ -149,6 +151,29 @@ func (c *Client) DecideStations(ctx context.Context, question collectionreview.S
 	}
 	answer.Model = audioanalysis.CleanModel(answer.Model)
 	return answer, err
+}
+
+// DecideBoundaries asks which doubtful material boundaries of one recording
+// cut an utterance in two.
+func (c *Client) DecideBoundaries(ctx context.Context, boundaries []audiojobs.Boundary) (audiojobs.BoundaryAnswer, error) {
+	var wire struct {
+		Decisions     json.RawMessage              `json:"decisions"`
+		Model         string                       `json:"model"`
+		RequestID     string                       `json:"request_id"`
+		ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts"`
+	}
+	body, err := json.Marshal(map[string]any{"boundaries": boundaries})
+	if err != nil {
+		return audiojobs.BoundaryAnswer{}, err
+	}
+	if err := c.request(ctx, boundaryPath, "application/json", body, &wire); err != nil {
+		return audiojobs.BoundaryAnswer{}, err
+	}
+	if !requestIDPattern.MatchString(wire.RequestID) {
+		wire.RequestID = ""
+	}
+	return audiojobs.BoundaryAnswer{Decisions: wire.Decisions, Model: audioanalysis.CleanModel(wire.Model),
+		RequestID: wire.RequestID, ProviderPosts: wire.ProviderPosts}, nil
 }
 
 func (c *Client) TranscribeBatch(ctx context.Context, data []byte, parts []transcriptionbatch.Part, activity []transcriptionbatch.Activity) (transcriptionbatch.Transcript, error) {
@@ -327,7 +352,7 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 	// not refused for its size. The batch bound covers the Gateway's 12 MB
 	// provider answer re-encoded as words.
 	limit := int64(128 << 10)
-	canHavePosts := path == collectionPath || path == stationPath || path == "/v1/summaries"
+	canHavePosts := path == collectionPath || path == stationPath || path == boundaryPath || path == "/v1/summaries"
 	if canHavePosts || path == batchPath {
 		limit = 32 << 20
 	}
