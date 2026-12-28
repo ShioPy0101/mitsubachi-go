@@ -13,6 +13,23 @@ Mitsubachi Drive の音声分割ワーカーです。Ruby が認可したジョ�
 
 `go test -race ./...` で音声区間、FFmpeg、内部 API クライアントのテストを実行します。
 
+### 素材の候補と、文字起こしの後の確定
+
+無音だけで切ると、文の途中の長い間で素材が切れます。素材を切り出す一括文字起こしのジョブ（`split_options.defer_materials`）では、分割は
+区間を候補として送るだけで、MP3を作りません（`deferred`）。文字起こしの要求の計画は従来と同じで、送る音声は増えません。
+
+文字起こしがすべて終わると、`audiojobs.Materials` が次を1つのリースで行います。
+
+1. `audio_materials/claim` で、Railsが規則で決められなかった境界（`boundaries`）か、確定した区間（`intervals`）を受け取ります。
+2. 境界があれば、Gatewayの `POST /v1/boundary-decisions` に録音1件につき1回だけ尋ね、答えか失敗の理由を `boundaries` に送ります。
+   失敗しても（利用枠、旧Gatewayの404を含む）再試行や待機はせず、Railsが候補のまま区間を確定します。
+3. 確定した区間を**元音声から**書き出し、`segments`・`complete` で送ります。結合した素材には、間の無音もそのまま入ります。
+   途中で止まったときは、公開済みの数（`published_segments`）の続きから作ります。
+
+判断と記録はRailsが持ちます。設計は mitsubachi-ruby の `docs/ai-material-boundaries.md` にあります。
+Gatewayを設定していないWorkerは文字起こしをしないので、候補を送らず、従来どおり分割と同時にMP3を送ります。
+この版より前へ戻すときは、先にRailsで `MITSUBACHI_AI_BOUNDARY_REVIEW=0` を設定し、候補のまま残るジョブが無くなるのを待ってください。
+
 ## クラウド文字起こしと補正
 
 Rubyの解析ジョブAPIとGatewayを先にデプロイします。本番の音声Workerには、`MITSUBACHI_AI_GATEWAY_URL` にGatewayのHTTPSオリジン、`MITSUBACHI_AI_GATEWAY_TOKEN` にGatewayのWorkers Secretと同じ64文字の小文字16進トークンを設定します。Infraの `ai configure` で音声Worker専用の環境ファイルに設定し、systemdサービスを再起動します。GatewayのURLを省略すると、分割ジョブだけを取得します。
