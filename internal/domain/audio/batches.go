@@ -10,16 +10,48 @@ type RecognitionPart struct {
 	SourceEndMS   int64 `json:"source_end_ms"`
 }
 
-// PauseMS is the silence put between two ranges of a batch where the source
-// pauses between them for at least as long. Ranges sent back to back would
-// sound as one utterance: the provider then hears words across the join and
-// times the start of a range's first word at the end of the range before.
-// The pause is not the source's audio, so a time in it is in no range.
+// PauseMS is how long the source has to pause between two ranges of a batch
+// for silence to be put between them. Ranges sent back to back would sound as
+// one utterance: the provider then hears words across the join and times the
+// start of a range's first word at the end of the range before.
 const PauseMS = 250
 
+// MaximumPauseMS is the longest silence that a PauseLimit allows.
+const MaximumPauseMS = 1000
+
+// PauseLimit is the longest silence put between two ranges of a batch, in
+// milliseconds: a setting that Ruby keeps with each job. Zero is the omitted
+// value, from an older Ruby or a job started before the setting, and means
+// PauseMS wherever there is a pause, as those batches were planned.
+type PauseLimit int64
+
+func (limit PauseLimit) Value() int64 {
+	if limit == 0 {
+		return PauseMS
+	}
+	return int64(limit)
+}
+
+func (limit PauseLimit) Valid() bool {
+	return limit.Value() >= PauseMS && limit.Value() <= MaximumPauseMS
+}
+
+// Pause is the silence put between two ranges of a batch that are gapMS apart
+// in the source: as long as the source pauses, so that the provider hears where
+// one utterance ends and the next begins, but no longer than the limit. Less
+// than PauseMS is left out. The gap is what is not sent, so the quiet the
+// ranges keep at their ends comes on top. The silence is not the source's
+// audio, so a time in it is in no range.
+func (limit PauseLimit) Pause(gapMS int64) int64 {
+	if gapMS < PauseMS {
+		return 0
+	}
+	return min(gapMS, limit.Value())
+}
+
 // RecognitionBatch is the audio of one recording sent in one request: its
-// ranges in order, back to back where the source pauses for less than
-// PauseMS between them and PauseMS apart elsewhere.
+// ranges in order, with the silence of PauseLimit.Pause between
+// them.
 type RecognitionBatch struct {
 	DurationMS int64             `json:"duration_ms"`
 	Parts      []RecognitionPart `json:"parts"`
@@ -30,7 +62,7 @@ type RecognitionBatch struct {
 // whole into one batch; only a range longer than a whole batch is cut. The
 // plan depends on the ranges and the request's limit only, never on where
 // the recording's materials begin and end.
-func PlanRecognitionBatches(ranges [][2]int64, maximumMS int64) []RecognitionBatch {
+func PlanRecognitionBatches(ranges [][2]int64, maximumMS int64, pauses PauseLimit) []RecognitionBatch {
 	var batches []RecognitionBatch
 	var current RecognitionBatch
 	flush := func() {
@@ -43,8 +75,8 @@ func PlanRecognitionBatches(ranges [][2]int64, maximumMS int64) []RecognitionBat
 	for _, r := range ranges {
 		start, end := r[0], r[1]
 		var pause int64
-		if len(current.Parts) > 0 && start-previous >= PauseMS {
-			pause = PauseMS
+		if len(current.Parts) > 0 {
+			pause = pauses.Pause(start - previous)
 		}
 		if end-start > maximumMS-current.DurationMS-pause && len(current.Parts) > 0 {
 			flush()

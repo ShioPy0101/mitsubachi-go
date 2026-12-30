@@ -116,12 +116,12 @@ func TestRecordingsThroughThePipelineAtEverySpeed(t *testing.T) {
 		at        int64
 	}{"一": {1, 1125}, "二": {1, 5025}, "三": {1, 7725}, "四": {2, 2125}}
 	plan := func(id int64, source string, ranges ...[2]int64) transcriptionbatch.Job {
-		batches := audio.PlanRecognitionBatches(ranges, 3_599_000)
+		batches := audio.PlanRecognitionBatches(ranges, 3_599_000, audio.MaximumPauseMS)
 		if len(batches) != 1 {
 			t.Fatalf("plan: %+v", batches)
 		}
 		return transcriptionbatch.Job{ID: id, JobID: id, OrganizationID: 1, MembershipID: 1, Attempt: 1, SourcePath: source,
-			DurationMS: batches[0].DurationMS, Parts: batches[0].Parts}
+			DurationMS: batches[0].DurationMS, Parts: batches[0].Parts, MaximumPauseMS: audio.MaximumPauseMS}
 	}
 	media := MediaTools{FFmpeg: encoder, FFprobe: probe}
 	gateway := listeningGateway{ffmpeg: encoder, tones: map[float64]string{600: "一", 900: "二", 1200: "三", 1500: "四"}}
@@ -130,7 +130,8 @@ func TestRecordingsThroughThePipelineAtEverySpeed(t *testing.T) {
 			jobs := []transcriptionbatch.Job{
 				// 4.7..5.4 would straddle a material boundary at 5.0; it is one
 				// range all the same. 7.4..7.7 and 7.7..8.1 are back to back.
-				plan(1, first, [2]int64{800, 1500}, [2]int64{4700, 5400}, [2]int64{7400, 7700}, [2]int64{7700, 8100}),
+				// The pauses between the others are a second (cut) and 600 ms.
+				plan(1, first, [2]int64{800, 1500}, [2]int64{4700, 6800}, [2]int64{7400, 7700}, [2]int64{7700, 8100}),
 				plan(2, second, [2]int64{1800, 2500}),
 			}
 			for i := range jobs {

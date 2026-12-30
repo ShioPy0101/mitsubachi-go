@@ -88,8 +88,9 @@ func TestClaimReadsWhereAnEarlierSplitStopped(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})}}
 	}
-	job, err := reply(`{"data":{"id":7,"lease_token":"t","split_options":{"maximum_segments":1000},"published_segments":60,"published_until_ms":178000}}`).Claim(t.Context())
-	if err != nil || job.Published == nil || *job.Published != (audiojobs.Published{Segments: 60, UntilMS: 178_000}) || job.SplitOptions.MaximumSegments != 1000 {
+	job, err := reply(`{"data":{"id":7,"lease_token":"t","split_options":{"maximum_segments":1000,"maximum_pause_ms":600},"published_segments":60,"published_until_ms":178000}}`).Claim(t.Context())
+	if err != nil || job.Published == nil || *job.Published != (audiojobs.Published{Segments: 60, UntilMS: 178_000}) || job.SplitOptions.MaximumSegments != 1000 ||
+		job.SplitOptions.MaximumPauseMS != 600 {
 		t.Fatalf("job %+v, error %v", job, err)
 	}
 	job, err = reply(`{"data":{"id":7,"lease_token":"t"}}`).Claim(t.Context())

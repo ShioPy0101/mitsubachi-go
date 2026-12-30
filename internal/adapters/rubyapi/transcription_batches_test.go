@@ -58,10 +58,10 @@ func TestSubmissionCallsExchangeThePlanAndToleratesARubyWithoutThem(t *testing.T
 	var body map[string]any
 	answers := map[string]string{
 		"/internal/ai/v1/transcription_submissions/claim": `{"data":{"id":5,"organization_id":3,"request_max_audio_ms":60000,"request_max_recordings":4,
-			"recordings":[{"job_id":10,"audio_speed":1.5,"batches":[{"id":1,"duration_ms":2000,
+			"recordings":[{"job_id":10,"audio_speed":1.5,"maximum_pause_ms":600,"batches":[{"id":1,"duration_ms":2000,
 			"parts":[{"start_ms":0,"end_ms":2000,"source_start_ms":0,"source_end_ms":2000}]}]}]}}`,
 		"/internal/ai/v1/transcription_submissions/5/plan":   `{"data":null}`,
-		"/internal/ai/v1/transcription_batches/lease_groups": `{"data":[{"id":1,"job_id":10,"submission_id":5,"dispatch_group":2,"lease_token":"a"}]}`,
+		"/internal/ai/v1/transcription_batches/lease_groups": `{"data":[{"id":1,"job_id":10,"submission_id":5,"dispatch_group":2,"maximum_pause_ms":600,"lease_token":"a"}]}`,
 	}
 	client := &Client{http: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		answer, ok := answers[req.URL.Path]
@@ -77,6 +77,7 @@ func TestSubmissionCallsExchangeThePlanAndToleratesARubyWithoutThem(t *testing.T
 
 	submission, err := client.ClaimSubmission(t.Context())
 	if err != nil || submission == nil || submission.RequestMaxRecordings != 4 || submission.Recordings[0].AudioSpeed.Value() != 1.5 ||
+		submission.Recordings[0].MaximumPauseMS != 600 ||
 		submission.Recordings[0].Batches[0].Parts[0].SourceEndMS != 2000 {
 		t.Fatalf("unexpected submission %+v %v", submission, err)
 	}

@@ -22,9 +22,10 @@ type Submission struct {
 }
 
 type SubmissionRecording struct {
-	JobID      int64               `json:"job_id"`
-	AudioSpeed audio.PlaybackSpeed `json:"audio_speed"`
-	Batches    []SubmissionBatch   `json:"batches"`
+	JobID          int64               `json:"job_id"`
+	AudioSpeed     audio.PlaybackSpeed `json:"audio_speed"`
+	MaximumPauseMS audio.PauseLimit    `json:"maximum_pause_ms"`
+	Batches        []SubmissionBatch   `json:"batches"`
 }
 
 type SubmissionBatch struct {
@@ -76,7 +77,7 @@ func (w Worker) plan(ctx context.Context, submission Submission) SubmissionPlan 
 			plan.BatchIDs = append(plan.BatchIDs, batch.ID)
 			ranges = append(ranges, audio.SourceRanges(batch.Parts)...)
 		}
-		bySpeed[speed.Value()] = append(bySpeed[speed.Value()], audio.Recording{ID: recording.JobID, Ranges: joinTouching(ranges)})
+		bySpeed[speed.Value()] = append(bySpeed[speed.Value()], audio.Recording{ID: recording.JobID, Ranges: joinTouching(ranges), Pauses: recording.MaximumPauseMS})
 	}
 	maximum := min(submission.RequestMaxAudioMS, maximumPlanMS)
 	for _, speed := range speeds {

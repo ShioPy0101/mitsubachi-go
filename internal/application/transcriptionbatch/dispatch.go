@@ -9,8 +9,9 @@ import (
 	"github.com/ShioPy0101/mitsubachi-go/internal/application/audioanalysis"
 )
 
-// GroupPaddingMS separates batches in one request. It matches the silence
-// Ruby places between segments, so the timeline rules stay the same.
+// GroupPaddingMS separates batches (recordings) in one request. Ruby counts
+// the same when it checks a plan. The pauses inside a recording are
+// audio.PauseLimit's.
 const GroupPaddingMS = 250
 
 // runDispatch sends every batch of a dispatch in one provider request when it

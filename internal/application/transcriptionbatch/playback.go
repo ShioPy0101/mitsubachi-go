@@ -72,7 +72,7 @@ func (job Job) replan(maximumMS int64) []audio.RecognitionBatch {
 	if maximumMS < 1000 || maximumMS >= job.DurationMS {
 		return nil
 	}
-	return audio.PlanRecognitionBatches(audio.SourceRanges(job.Parts), maximumMS)
+	return audio.PlanRecognitionBatches(audio.SourceRanges(job.Parts), maximumMS, job.MaximumPauseMS)
 }
 
 // A real MP3 has frame padding beyond its decoded samples. Use the same
