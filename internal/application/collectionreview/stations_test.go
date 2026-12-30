@@ -291,18 +291,13 @@ func TestANameThatIsNotInItsTextIsNotAsked(t *testing.T) {
 	}
 }
 
-func TestThePlaceOfANameIsKeptOnlyWhereTheTextHasIt(t *testing.T) {
-	m := &member{left: Left{}}
-	item := Item{ID: 1, Raw: "担当の鶴ガです。次は鶴ガ、鶴ガです"}
-	m.noteMentions([]Edit{{ID: 1}}, []Item{item}, []StationMention{{ItemID: 1, Text: "鶴ガ", Occurrence: number(2), SameAs: ptr("敦賀")}, {ItemID: 1, Text: "鶴ガ", Occurrence: number(4), SameAs: ptr("")},
-		{ItemID: 1, Text: "鶴ガ", Occurrence: number(0)}, {ItemID: 1, Text: "敦賀", Original: ptr("鶴ガ"), Occurrence: number(1)}})
-	got := m.progress.Text.Mentions
-	if len(got) != 4 || got[0].Occurrence == nil || *got[0].Occurrence != 2 || got[1].Occurrence != nil || got[2].Occurrence != nil || got[3].Occurrence != nil ||
-		m.left["station_mention_place_unknown"] != 2 {
-		t.Fatalf("%+v %+v", got, m.left)
-	}
-	if *got[0].SameAs != "敦賀" || got[1].SameAs != nil {
-		t.Fatalf("%+v", got)
+func TestPairsOfEveryPartReachTheDecisionAsTheyAre(t *testing.T) {
+	m := &member{job: &Job{ID: 7}, left: Left{}}
+	m.noteCoreferences([]Coreference{{"豊丘駅", "豊岡駅"}, {"鶴ガ", "鶴ガ"}, {"", "敦賀"}})
+	m.noteCoreferences([]Coreference{{"豊丘駅", "豊岡駅"}, {"鶴ガ", "敦賀"}})
+	question := m.stationQuestion()
+	if !slices.Equal(question.Coreferences, []Coreference{{"豊丘駅", "豊岡駅"}, {"鶴ガ", "敦賀"}}) || len(question.Mentions) != 0 || m.left["coreference_not_usable"] != 2 {
+		t.Fatalf("%+v %+v", question, m.left)
 	}
 }
 

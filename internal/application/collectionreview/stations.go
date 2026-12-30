@@ -29,12 +29,14 @@ type StationMention struct {
 	// Route numbers the names thought to lie on one route, across all the
 	// parts a long recording is sent in.
 	Route *int `json:"route"`
-	// Occurrence says which of the places of Text in the corrected transcript
-	// is meant, from 1. The same word can be a person's name elsewhere.
-	Occurrence *int `json:"occurrence,omitempty"`
-	// SameAs is another name of the recording that may be the same station
-	// heard otherwise. The Gateway only takes candidates from it.
-	SameAs *string `json:"same_as,omitempty"`
+}
+
+// Coreference are two spellings of a recording that the text model suspects to
+// be one station, heard differently in two announcements. The decision model
+// is told of it; nothing is joined or corrected because of it.
+type Coreference struct {
+	A string `json:"a"`
+	B string `json:"b"`
 }
 
 // Route tells a later part of a long recording the routes found so far.
@@ -51,6 +53,7 @@ type StationQuestion struct {
 	DocumentSummary *string          `json:"document_summary"`
 	Items           []StationItem    `json:"items"`
 	Mentions        []StationMention `json:"mentions"`
+	Coreferences    []Coreference    `json:"coreference_candidates,omitempty"`
 	Tagging         *Tagging         `json:"tagging,omitempty"`
 	Joined          []JoinedNames    `json:"joined,omitempty"`
 }
@@ -150,7 +153,7 @@ func (m *member) noteMentions(accepted []Edit, sent []Item, mentions []StationMe
 			m.left.add("station_mention_not_usable", 1)
 			continue
 		}
-		for _, value := range []**string{&mention.Original, &mention.Reading, &mention.SameAs} {
+		for _, value := range []**string{&mention.Original, &mention.Reading} {
 			if *value != nil && (**value == "" || utf8.RuneCountInString(**value) > maximumMentionRunes) {
 				*value = nil
 			}
@@ -160,12 +163,7 @@ func (m *member) noteMentions(accepted []Edit, sent []Item, mentions []StationMe
 				m.left.add("station_mention_not_in_text", 1)
 				continue
 			}
-			// The place was counted for a spelling that is not there.
-			mention.Text, mention.Original, mention.Occurrence = *mention.Original, nil, nil
-		}
-		if mention.Occurrence != nil && (*mention.Occurrence < 1 || *mention.Occurrence > strings.Count(text, mention.Text)) {
-			mention.Occurrence = nil
-			m.left.add("station_mention_place_unknown", 1)
+			mention.Text, mention.Original = *mention.Original, nil
 		}
 		if mention.Role == "" {
 			mention.Role = "unknown"
@@ -175,6 +173,19 @@ func (m *member) noteMentions(accepted []Edit, sent []Item, mentions []StationMe
 		}
 		mention.ID = int64(len(m.progress.Text.Mentions) + 1)
 		m.progress.Text.Mentions = append(m.progress.Text.Mentions, mention)
+	}
+}
+
+// noteCoreferences keeps the pairs of every part. They name stations by their
+// spelling, so those of several parts need nothing to tell them apart.
+func (m *member) noteCoreferences(pairs []Coreference) {
+	for _, pair := range pairs {
+		if pair.A == "" || pair.B == "" || pair.A == pair.B || max(utf8.RuneCountInString(pair.A), utf8.RuneCountInString(pair.B)) > maximumMentionRunes ||
+			len(m.progress.Text.Coreferences) >= maximumMentions {
+			m.left.add("coreference_not_usable", 1)
+		} else if !slices.Contains(m.progress.Text.Coreferences, pair) {
+			m.progress.Text.Coreferences = append(m.progress.Text.Coreferences, pair)
+		}
 	}
 }
 
@@ -233,7 +244,7 @@ func (m *member) stationQuestion() StationQuestion {
 	text := m.progress.Text
 	// A recording without station names has neither: the Gateway wants empty lists, not null.
 	question := StationQuestion{ID: m.job.ID, Folder: text.Folder, DocumentSummary: text.DocumentSummary,
-		Items: []StationItem{}, Mentions: append([]StationMention{}, text.Mentions...)}
+		Items: []StationItem{}, Mentions: append([]StationMention{}, text.Mentions...), Coreferences: text.Coreferences}
 	mentioned := map[int64]bool{}
 	for _, mention := range text.Mentions {
 		mentioned[mention.ItemID] = true

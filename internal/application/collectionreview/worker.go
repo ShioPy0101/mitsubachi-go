@@ -205,6 +205,8 @@ type DocumentResult struct {
 	Items           []Edit  `json:"items"`
 	// Mentions are the station names for the station search, as spoken.
 	Mentions []StationMention `json:"station_mentions"`
+	// Coreferences are pairs of them that may be one station.
+	Coreferences []Coreference `json:"coreference_candidates,omitempty"`
 }
 
 // Usage is what the provider reported for one request.

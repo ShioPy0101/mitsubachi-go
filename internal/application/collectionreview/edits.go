@@ -24,6 +24,7 @@ type TextProgress struct {
 	DestinationID   *int64           `json:"destination_id,omitempty"`
 	Items           []Edit           `json:"items"`
 	Mentions        []StationMention `json:"station_mentions,omitempty"`
+	Coreferences    []Coreference    `json:"coreference_candidates,omitempty"`
 	// Complete is set once nothing is left to send to the text model.
 	Complete bool `json:"complete,omitempty"`
 	// Answered are the items sent in a request the provider answered with

@@ -382,12 +382,11 @@ func TestDecideStationsSendsTheWholeResultAndKeepsSearchFailuresRetryable(t *tes
 		t.Fatalf("body %s", body)
 	}
 
-	place, other := 2, "敦賀"
-	question.Mentions[0].Occurrence, question.Mentions[0].SameAs = &place, &other
-	if _, err = client.DecideStations(t.Context(), question); err != nil || !strings.Contains(body, `"route":null,"occurrence":2,"same_as":"敦賀"}]`) {
+	question.Coreferences = []collectionreview.Coreference{{A: "鶴ガ", B: "敦賀"}}
+	if _, err = client.DecideStations(t.Context(), question); err != nil || body != strings.TrimSuffix(want, "}")+`,"coreference_candidates":[{"a":"鶴ガ","b":"敦賀"}]}` {
 		t.Fatalf("body %s %v", body, err)
 	}
-	question.Mentions[0].Occurrence, question.Mentions[0].SameAs = nil, nil
+	question.Coreferences = nil
 
 	question.Tagging = &collectionreview.Tagging{Tags: []collectionreview.Tag{{ID: 5, Name: "車内放送", Aliases: []string{}}}, Items: []collectionreview.TagItem{}}
 	reply = `{"skipped":null,"decisions":[],"patches":[],"tags":[]}`

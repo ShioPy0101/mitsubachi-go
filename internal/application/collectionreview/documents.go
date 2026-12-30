@@ -494,6 +494,7 @@ func (m *member) accept(sent Document, returned DocumentResult, model string) in
 	text.Items = append(text.Items, accepted...)
 	if m.job.ProperNouns {
 		m.noteMentions(accepted, sent.Items, returned.Mentions)
+		m.noteCoreferences(returned.Coreferences)
 	}
 	return len(accepted)
 }
