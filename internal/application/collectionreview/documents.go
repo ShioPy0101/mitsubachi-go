@@ -459,7 +459,7 @@ func (m *member) accept(sent Document, returned DocumentResult, model string) in
 			continue
 		}
 		correction := correct(item, edit.Changes, m.left)
-		edit = keepSentences(edit, baseText(item), m.left)
+		edit = keepSentences(edit, baseText(item), correctedText(item, correction), m.left)
 		named := item
 		if correction.Text != nil {
 			named.Corrected, named.Raw = correction.Text, ""

@@ -99,43 +99,63 @@ func correctedText(item Item, edit Edit) string {
 }
 
 // keepSentences keeps the sentences of an item only when, together, they are
-// its transcript (base) but for the changes the answer declares. A model that
-// left out, repeated or reordered something wrote another text: its sentences
+// its transcript (base) with changes the answer declares. A model that left
+// out, added, repeated or reordered something wrote another text: its sentences
 // cannot be found in the words, not even where they seem to fit (a repeated
-// phrase fits in several places), and it is not the formatted text either. The
-// item then goes without them, and keeps all else.
-func keepSentences(edit Edit, base string, left Left) Edit {
-	if len(edit.Sentences) > 0 {
-		if undeclared(edit.Changes, strings.Join(edit.Sentences, "")) == undeclared(edit.Changes, base) {
-			return edit
-		}
-		left.add("sentences_differ_from_text", 1)
-		// Made of the sentences by the Gateway.
+// phrase fits in several places). The item then goes without them, and keeps
+// all else.
+//
+// The formatted text, which the Gateway made of the sentences, is kept only when
+// it is the corrected text: where the sentences divide the transcript does not
+// depend on a change that was not applied, but what is shown does.
+func keepSentences(edit Edit, base, corrected string, left Left) Edit {
+	if len(edit.Sentences) == 0 {
+		// Whether the item starts a sentence is told of its first one.
+		edit.StartsSentence = nil
+		return edit
+	}
+	text := strings.Join(edit.Sentences, "")
+	if spokenText(text) != spokenText(corrected) {
 		edit.Formatted = nil
 	}
-	// Whether the item starts a sentence was told of those sentences.
-	edit.Sentences, edit.StartsSentence = nil, nil
+	if !writes(base, edit.Changes, text) {
+		left.add("sentences_differ_from_text", 1)
+		edit.Sentences, edit.StartsSentence = nil, nil
+	}
 	return edit
 }
 
-// undeclared is a text without what the changes and the punctuation make
-// different. A change counts as the same whether it was made or not: models
-// declare one that applyChanges cannot place (its text is there twice) and
-// make it in the sentences, or declare one and leave the sentence as it was.
-// The longer of its two texts is written as the shorter, which also holds when
-// one contains the other.
-func undeclared(changes []Change, text string) string {
-	text = spokenText(text)
-	for _, change := range changes {
-		longer, shorter := spokenText(change.Before), spokenText(change.After)
-		if len(longer) < len(shorter) {
-			longer, shorter = shorter, longer
+// writes reports whether text is base with each declared change made, or not
+// made, at each place its text is in base. Models declare a change that
+// applyChanges cannot place (its text is there twice) and make it in the
+// sentences, or declare one and leave the sentence as it was. Nothing else may
+// differ but the punctuation, and a change whose text is not in base explains
+// nothing.
+func writes(base string, changes []Change, text string) bool {
+	base, text = spokenText(base), spokenText(text)
+	// written[i] are the lengths of text that base[:i] can be written as.
+	written := make([]map[int]bool, len(base)+1)
+	written[0] = map[int]bool{0: true}
+	reach := func(i, length int) {
+		if written[i] == nil {
+			written[i] = map[int]bool{}
 		}
-		if longer != "" {
-			text = strings.ReplaceAll(text, longer, shorter)
+		written[i][length] = true
+	}
+	for i := range len(base) {
+		for length := range written[i] {
+			if strings.HasPrefix(text[length:], base[i:i+1]) {
+				reach(i+1, length+1)
+			}
+			for _, change := range changes {
+				before, after := spokenText(change.Before), spokenText(change.After)
+				if before != "" && strings.HasPrefix(base[i:], before) && strings.HasPrefix(text[length:], after) {
+					reach(i+len(before), length+len(after))
+				}
+			}
 		}
 	}
-	return text
+	return written[len(base)][len(text)]
 }
 
 // spokenText is a text without its punctuation and spaces, which a model adds

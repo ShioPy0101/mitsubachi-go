@@ -736,10 +736,12 @@ func TestADeclaredChangeThatCouldNotBePlacedDoesNotCostTheSentences(t *testing.T
 	item := Item{ID: 1, Position: 1, EndMS: 1000, Raw: "お降りなさい、車内にご注意願います。お知らせ願います。お降りなさい、車内にご注意願います。"}
 	sentences := []string{"お降りの際、車内にご注意願います。", "お知らせ願います。", "お降りの際、車内にご注意願います。"}
 	m := &member{job: &Job{ID: 1}, input: Input{Items: []Item{item}}, left: Left{}}
-	m.accept(Document{ID: 1, Items: m.input.Items}, DocumentResult{ID: 1, Items: []Edit{{ID: 1, Sentences: sentences,
+	formatted := strings.Join(sentences, "\n")
+	m.accept(Document{ID: 1, Items: m.input.Items}, DocumentResult{ID: 1, Items: []Edit{{ID: 1, Sentences: sentences, Formatted: &formatted,
 		Changes: []Change{{Before: "お降りなさい", After: "お降りの際", Reason: "誤認識"}}}}}, "model")
 	edit := m.progress.Text.Items[0]
-	if edit.Text != nil || !slices.Equal(edit.Sentences, sentences) || m.left["change_not_applicable"] != 1 || m.left["sentences_differ_from_text"] != 0 {
+	// The change was not applied, so it is not in the formatted text either.
+	if edit.Text != nil || *edit.Formatted != item.Raw || !slices.Equal(edit.Sentences, sentences) || m.left["change_not_applicable"] != 1 || m.left["sentences_differ_from_text"] != 0 {
 		t.Fatalf("%+v left %v", edit, m.left)
 	}
 }
@@ -774,12 +776,40 @@ func TestSentencesThatAreNotTheTextAreLeftOutAlone(t *testing.T) {
 		if c.kept != (len(edit.Sentences) > 0) || c.kept != (edit.StartsSentence != nil) {
 			t.Errorf("%s: sentences %v %v", name, edit.Sentences, edit.StartsSentence)
 		}
+		// What is shown has the corrections that were applied, and no others.
 		want := text
-		if c.kept {
+		if c.kept && name != "without the correction" {
 			want = formatted
 		}
 		if *edit.Formatted != want {
 			t.Errorf("%s: formatted %q", name, *edit.Formatted)
+		}
+	}
+}
+
+func TestDeclaredChangesExplainOnlyWhatTheyCanMakeOfTheText(t *testing.T) {
+	const next, exit = "次は鶴橋です。", "出口は右です。"
+	for name, c := range map[string]struct {
+		base, sentences string
+		changes         []Change
+		want            bool
+	}{
+		"added, from a text that is not there":    {next, next + exit, []Change{{Before: next + exit, After: next}}, false},
+		"added, to a text that is not there":      {next, next + exit, []Change{{Before: "終点です。", After: exit}}, false},
+		"left out, by a change that adds it":      {next + exit, next, []Change{{Before: next, After: next + exit}}, false},
+		"left out, from a text that is not there": {next + exit, next, []Change{{Before: next + exit + "終点です。", After: next}}, false},
+		"left out, beside a change":               {next + exit, "次は敦賀です。", []Change{{Before: "鶴橋", After: "敦賀"}}, false},
+		"reordered":                               {next + exit, exit + next, []Change{{Before: "鶴橋", After: "敦賀"}}, false},
+		"made":                                    {next + exit, "次は敦賀です。" + exit, []Change{{Before: "鶴橋", After: "敦賀"}}, true},
+		"not made":                                {next + exit, next + exit, []Change{{Before: "鶴橋", After: "敦賀"}}, true},
+		"made in one of two places":               {"鶴橋、鶴橋です。", "敦賀、鶴橋です。", []Change{{Before: "鶴橋", After: "敦賀"}}, true},
+		"longer by a change":                      {"電車まいります。", "電車がまいります。", []Change{{Before: "電車", After: "電車が"}}, true},
+		"two changes where the first could begin": {"鶴橋です。", "鶴見です。", []Change{{Before: "鶴", After: "敦"}, {Before: "鶴橋", After: "鶴見"}}, true},
+		"a change of a change":                    {"鶴橋です。", "福井です。", []Change{{Before: "鶴橋", After: "敦賀"}, {Before: "敦賀", After: "福井"}}, false},
+		"only punctuation":                        {"次は鶴橋です出口は右です", next + exit, []Change{{Before: "です", After: "です。"}}, true},
+	} {
+		if got := writes(c.base, c.changes, c.sentences); got != c.want {
+			t.Errorf("%s: %v", name, got)
 		}
 	}
 }
