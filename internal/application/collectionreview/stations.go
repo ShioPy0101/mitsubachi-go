@@ -31,6 +31,14 @@ type StationMention struct {
 	Route *int `json:"route"`
 }
 
+// Coreference are two spellings of a recording that the text model suspects to
+// be one station, heard differently in two announcements. The decision model
+// is told of it; nothing is joined or corrected because of it.
+type Coreference struct {
+	A string `json:"a"`
+	B string `json:"b"`
+}
+
 // Route tells a later part of a long recording the routes found so far.
 type Route struct {
 	Route    int      `json:"route"`
@@ -45,6 +53,7 @@ type StationQuestion struct {
 	DocumentSummary *string          `json:"document_summary"`
 	Items           []StationItem    `json:"items"`
 	Mentions        []StationMention `json:"mentions"`
+	Coreferences    []Coreference    `json:"coreference_candidates,omitempty"`
 	Tagging         *Tagging         `json:"tagging,omitempty"`
 	Joined          []JoinedNames    `json:"joined,omitempty"`
 }
@@ -167,21 +176,48 @@ func (m *member) noteMentions(accepted []Edit, sent []Item, mentions []StationMe
 	}
 }
 
+// noteCoreferences keeps the pairs of every part. They name stations by their
+// spelling, so those of several parts need nothing to tell them apart.
+func (m *member) noteCoreferences(pairs []Coreference) {
+	for _, pair := range pairs {
+		if pair.A == "" || pair.B == "" || pair.A == pair.B || max(utf8.RuneCountInString(pair.A), utf8.RuneCountInString(pair.B)) > maximumMentionRunes ||
+			len(m.progress.Text.Coreferences) >= maximumMentions {
+			m.left.add("coreference_not_usable", 1)
+		} else if !slices.Contains(m.progress.Text.Coreferences, pair) {
+			m.progress.Text.Coreferences = append(m.progress.Text.Coreferences, pair)
+		}
+	}
+}
+
 // Most stations of a route told to a later part, the last ones first to stay:
-// the recording continues from there.
+// the recording continues from there. The destination stays however long ago it
+// was named, because it is reached last.
 const maximumRouteStations = 30
 
 // routes lists the routes found in the parts already answered.
 func (m *member) routes() []Route {
-	stations := map[int][]string{}
+	stations, destinations := map[int][]string{}, map[int][]string{}
 	for _, mention := range m.progress.Text.Mentions {
-		if mention.Route != nil && !slices.Contains(stations[*mention.Route], mention.Text) {
+		if mention.Route == nil {
+			continue
+		}
+		if !slices.Contains(stations[*mention.Route], mention.Text) {
 			stations[*mention.Route] = append(stations[*mention.Route], mention.Text)
+		}
+		if mention.Role == "destination" && !slices.Contains(destinations[*mention.Route], mention.Text) {
+			destinations[*mention.Route] = append(destinations[*mention.Route], mention.Text)
 		}
 	}
 	routes := make([]Route, 0, len(stations))
 	for route, names := range stations {
-		routes = append(routes, Route{Route: route, Stations: names[max(0, len(names)-maximumRouteStations):]})
+		last := names[max(0, len(names)-maximumRouteStations):]
+		var first []string
+		for _, destination := range destinations[route] {
+			if len(first) < maximumRouteStations && !slices.Contains(last, destination) {
+				first = append(first, destination)
+			}
+		}
+		routes = append(routes, Route{Route: route, Stations: slices.Concat(first, last[min(len(first), len(last)):])})
 	}
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Route < routes[j].Route })
 	return routes[max(0, len(routes)-200):]
@@ -208,7 +244,7 @@ func (m *member) stationQuestion() StationQuestion {
 	text := m.progress.Text
 	// A recording without station names has neither: the Gateway wants empty lists, not null.
 	question := StationQuestion{ID: m.job.ID, Folder: text.Folder, DocumentSummary: text.DocumentSummary,
-		Items: []StationItem{}, Mentions: append([]StationMention{}, text.Mentions...)}
+		Items: []StationItem{}, Mentions: append([]StationMention{}, text.Mentions...), Coreferences: text.Coreferences}
 	mentioned := map[int64]bool{}
 	for _, mention := range text.Mentions {
 		mentioned[mention.ItemID] = true

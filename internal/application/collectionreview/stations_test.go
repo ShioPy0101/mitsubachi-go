@@ -291,6 +291,31 @@ func TestANameThatIsNotInItsTextIsNotAsked(t *testing.T) {
 	}
 }
 
+func TestPairsOfEveryPartReachTheDecisionAsTheyAre(t *testing.T) {
+	m := &member{job: &Job{ID: 7}, left: Left{}}
+	m.noteCoreferences([]Coreference{{"豊丘駅", "豊岡駅"}, {"鶴ガ", "鶴ガ"}, {"", "敦賀"}})
+	m.noteCoreferences([]Coreference{{"豊丘駅", "豊岡駅"}, {"鶴ガ", "敦賀"}})
+	question := m.stationQuestion()
+	if !slices.Equal(question.Coreferences, []Coreference{{"豊丘駅", "豊岡駅"}, {"鶴ガ", "敦賀"}}) || len(question.Mentions) != 0 || m.left["coreference_not_usable"] != 2 {
+		t.Fatalf("%+v %+v", question, m.left)
+	}
+}
+
+func TestTheDestinationIsToldToEveryLaterPart(t *testing.T) {
+	m := &member{left: Left{}}
+	note := func(id int64, name, role string) {
+		m.noteMentions([]Edit{{ID: id}}, []Item{{ID: id, Raw: name}}, []StationMention{{ItemID: id, Text: name, Role: role, Route: number(1)}})
+	}
+	note(1, "豊丘駅", "destination")
+	for i := range 40 {
+		note(int64(2+i), "停"+string(rune('一'+i)), "next_stop")
+	}
+	stations := m.routes()[0].Stations
+	if len(stations) != maximumRouteStations || stations[0] != "豊丘駅" || stations[len(stations)-1] != "停"+string(rune('一'+39)) {
+		t.Fatalf("%v", stations)
+	}
+}
+
 func TestPatchesNameOneOccurrenceAndNeverChainOnEachOther(t *testing.T) {
 	left := Left{}
 	patches := []Patch{{Before: "中山", Occurrence: 2, After: "永山"}, {Before: "永山", Occurrence: 1, After: "長山"}, {Before: "無い", Occurrence: 1, After: "x"}}
