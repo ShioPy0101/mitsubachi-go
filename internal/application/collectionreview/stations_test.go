@@ -291,6 +291,36 @@ func TestANameThatIsNotInItsTextIsNotAsked(t *testing.T) {
 	}
 }
 
+func TestThePlaceOfANameIsKeptOnlyWhereTheTextHasIt(t *testing.T) {
+	m := &member{left: Left{}}
+	item := Item{ID: 1, Raw: "担当の鶴ガです。次は鶴ガ、鶴ガです"}
+	m.noteMentions([]Edit{{ID: 1}}, []Item{item}, []StationMention{{ItemID: 1, Text: "鶴ガ", Occurrence: number(2), SameAs: ptr("敦賀")}, {ItemID: 1, Text: "鶴ガ", Occurrence: number(4), SameAs: ptr("")},
+		{ItemID: 1, Text: "鶴ガ", Occurrence: number(0)}, {ItemID: 1, Text: "敦賀", Original: ptr("鶴ガ"), Occurrence: number(1)}})
+	got := m.progress.Text.Mentions
+	if len(got) != 4 || got[0].Occurrence == nil || *got[0].Occurrence != 2 || got[1].Occurrence != nil || got[2].Occurrence != nil || got[3].Occurrence != nil ||
+		m.left["station_mention_place_unknown"] != 2 {
+		t.Fatalf("%+v %+v", got, m.left)
+	}
+	if *got[0].SameAs != "敦賀" || got[1].SameAs != nil {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestTheDestinationIsToldToEveryLaterPart(t *testing.T) {
+	m := &member{left: Left{}}
+	note := func(id int64, name, role string) {
+		m.noteMentions([]Edit{{ID: id}}, []Item{{ID: id, Raw: name}}, []StationMention{{ItemID: id, Text: name, Role: role, Route: number(1)}})
+	}
+	note(1, "豊丘駅", "destination")
+	for i := range 40 {
+		note(int64(2+i), "停"+string(rune('一'+i)), "next_stop")
+	}
+	stations := m.routes()[0].Stations
+	if len(stations) != maximumRouteStations || stations[0] != "豊丘駅" || stations[len(stations)-1] != "停"+string(rune('一'+39)) {
+		t.Fatalf("%v", stations)
+	}
+}
+
 func TestPatchesNameOneOccurrenceAndNeverChainOnEachOther(t *testing.T) {
 	left := Left{}
 	patches := []Patch{{Before: "中山", Occurrence: 2, After: "永山"}, {Before: "永山", Occurrence: 1, After: "長山"}, {Before: "無い", Occurrence: 1, After: "x"}}

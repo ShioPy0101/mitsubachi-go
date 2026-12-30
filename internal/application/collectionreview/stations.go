@@ -29,6 +29,12 @@ type StationMention struct {
 	// Route numbers the names thought to lie on one route, across all the
 	// parts a long recording is sent in.
 	Route *int `json:"route"`
+	// Occurrence says which of the places of Text in the corrected transcript
+	// is meant, from 1. The same word can be a person's name elsewhere.
+	Occurrence *int `json:"occurrence,omitempty"`
+	// SameAs is another name of the recording that may be the same station
+	// heard otherwise. The Gateway only takes candidates from it.
+	SameAs *string `json:"same_as,omitempty"`
 }
 
 // Route tells a later part of a long recording the routes found so far.
@@ -144,7 +150,7 @@ func (m *member) noteMentions(accepted []Edit, sent []Item, mentions []StationMe
 			m.left.add("station_mention_not_usable", 1)
 			continue
 		}
-		for _, value := range []**string{&mention.Original, &mention.Reading} {
+		for _, value := range []**string{&mention.Original, &mention.Reading, &mention.SameAs} {
 			if *value != nil && (**value == "" || utf8.RuneCountInString(**value) > maximumMentionRunes) {
 				*value = nil
 			}
@@ -154,7 +160,12 @@ func (m *member) noteMentions(accepted []Edit, sent []Item, mentions []StationMe
 				m.left.add("station_mention_not_in_text", 1)
 				continue
 			}
-			mention.Text, mention.Original = *mention.Original, nil
+			// The place was counted for a spelling that is not there.
+			mention.Text, mention.Original, mention.Occurrence = *mention.Original, nil, nil
+		}
+		if mention.Occurrence != nil && (*mention.Occurrence < 1 || *mention.Occurrence > strings.Count(text, mention.Text)) {
+			mention.Occurrence = nil
+			m.left.add("station_mention_place_unknown", 1)
 		}
 		if mention.Role == "" {
 			mention.Role = "unknown"
@@ -168,20 +179,34 @@ func (m *member) noteMentions(accepted []Edit, sent []Item, mentions []StationMe
 }
 
 // Most stations of a route told to a later part, the last ones first to stay:
-// the recording continues from there.
+// the recording continues from there. The destination stays however long ago it
+// was named, because it is reached last.
 const maximumRouteStations = 30
 
 // routes lists the routes found in the parts already answered.
 func (m *member) routes() []Route {
-	stations := map[int][]string{}
+	stations, destinations := map[int][]string{}, map[int][]string{}
 	for _, mention := range m.progress.Text.Mentions {
-		if mention.Route != nil && !slices.Contains(stations[*mention.Route], mention.Text) {
+		if mention.Route == nil {
+			continue
+		}
+		if !slices.Contains(stations[*mention.Route], mention.Text) {
 			stations[*mention.Route] = append(stations[*mention.Route], mention.Text)
+		}
+		if mention.Role == "destination" && !slices.Contains(destinations[*mention.Route], mention.Text) {
+			destinations[*mention.Route] = append(destinations[*mention.Route], mention.Text)
 		}
 	}
 	routes := make([]Route, 0, len(stations))
 	for route, names := range stations {
-		routes = append(routes, Route{Route: route, Stations: names[max(0, len(names)-maximumRouteStations):]})
+		last := names[max(0, len(names)-maximumRouteStations):]
+		var first []string
+		for _, destination := range destinations[route] {
+			if len(first) < maximumRouteStations && !slices.Contains(last, destination) {
+				first = append(first, destination)
+			}
+		}
+		routes = append(routes, Route{Route: route, Stations: slices.Concat(first, last[min(len(first), len(last)):])})
 	}
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Route < routes[j].Route })
 	return routes[max(0, len(routes)-200):]
