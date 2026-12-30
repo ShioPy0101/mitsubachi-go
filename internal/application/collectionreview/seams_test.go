@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-// seam is the shape of production job 408: the provider spaced the words of
-// one utterance evenly across the silence put between two ranges, so that its
-// end lies in the next material, 68 seconds on in the source.
+// seam is the shape of production job 408: the times that the provider gave the
+// words of one utterance go on across the silence put between two ranges, so
+// that its end lies in the next material, 68 seconds on in the source.
 func seam(to, from *string) (*member, Document, DocumentResult) {
 	items := func() []Item {
 		return []Item{
