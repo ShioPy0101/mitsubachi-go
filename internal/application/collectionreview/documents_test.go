@@ -685,3 +685,48 @@ func TestProgressWithoutAContentKeyFollowsTheSnapshot(t *testing.T) {
 		t.Fatal("a recording without candidates is compared by its snapshot, as before")
 	}
 }
+
+func TestTheSentencesReachThePlanAsTheModelWroteThem(t *testing.T) {
+	// An older Rails still sends units: they do not go on to the model.
+	var item Item
+	if err := json.Unmarshal([]byte(`{"id":1,"position":1,"start_ms":0,"end_ms":1000,"raw":"次は鶴ガです出口は右です","units":["次は","鶴ガ"]}`), &item); err != nil {
+		t.Fatal(err)
+	}
+	if sent, _ := json.Marshal(item); strings.Contains(string(sent), "units") {
+		t.Fatalf("sent %s", sent)
+	}
+	second := Item{ID: 2, Position: 2, StartMS: 1500, EndMS: 2000, Raw: "続きです"}
+	var returned DocumentResult
+	if err := json.Unmarshal([]byte(`{"document_id":1,"items":[
+		{"id":1,"formatted":"次は鶴ガです\n出口は右です","sentences":["次は鶴ガです","出口は右です"],"starts_sentence":true,
+		 "changes":[{"before":"どこにもない","after":"語","reason":"誤り"}]},
+		{"id":2,"formatted":"続きです","sentences":["続きです"],"starts_sentence":false,"changes":[]}]}`), &returned); err != nil {
+		t.Fatal(err)
+	}
+	m := &member{job: &Job{ID: 1}, input: Input{Items: []Item{item, second}}, left: Left{}}
+	m.accept(Document{ID: 1, Items: m.input.Items}, returned, "model")
+	// A checkpoint in between keeps them.
+	saved, _ := json.Marshal(m.progress)
+	m.progress = Progress{}
+	if err := json.Unmarshal(saved, &m.progress); err != nil {
+		t.Fatal(err)
+	}
+	first := int64(1)
+	m.progress.Stations = &StationProgress{Patches: []Patch{{ItemID: &first, Field: "text", Before: "鶴ガ", Occurrence: 1, After: "敦賀"},
+		{ItemID: &first, Field: "formatted", Before: "鶴ガ", Occurrence: 1, After: "敦賀"}}}
+	plan := m.result()
+	if err := Validate(m.input, plan); err != nil {
+		t.Fatal(err)
+	}
+	// The change that does not fit is left out alone. Station names are
+	// corrected in the text and the formatted text; the sentences only tell
+	// where the text is divided and stay as written.
+	edit := plan.Items[0]
+	if edit.Text == nil || *edit.Text != "次は敦賀です出口は右です" || *edit.Formatted != "次は敦賀です\n出口は右です" ||
+		!slices.Equal(edit.Sentences, []string{"次は鶴ガです", "出口は右です"}) || edit.StartsSentence == nil || !*edit.StartsSentence {
+		t.Fatalf("first: %+v", edit)
+	}
+	if edit := plan.Items[1]; !slices.Equal(edit.Sentences, []string{"続きです"}) || edit.StartsSentence == nil || *edit.StartsSentence {
+		t.Fatalf("second: %+v", edit)
+	}
+}
