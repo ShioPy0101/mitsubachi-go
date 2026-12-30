@@ -84,6 +84,7 @@ func (w Worker) together(ctx context.Context, jobs []*Job) ([]*member, error) {
 			var previous Input
 			if json.Unmarshal(job.Input, &previous) == nil && sameContent(previous, input) {
 				_ = json.Unmarshal(job.Progress, &m.progress)
+				m.moveSavedWords()
 			}
 		}
 	}
@@ -158,8 +159,9 @@ func (m *member) document(items []Item, partial bool) Document {
 	for i := range items {
 		// The model can only judge a cut whose two sides it is sent.
 		if i == 0 || items[i-1].Position != items[i].Position-1 {
-			items[i].MayContinue, items[i].SilenceMS = false, nil
+			items[i].MayContinue, items[i].SilenceMS, items[i].BoundaryUncertain = false, nil, false
 		}
+		items[i].Words = nil
 	}
 	document := Document{ID: m.job.ID, Source: m.input.Source, Folder: m.input.Folder,
 		Destinations: m.input.Destinations, Items: items}
@@ -186,7 +188,7 @@ type packed struct {
 // itemSize is what an item takes of a request's Bytes. What asks about the cut
 // before it is left out, so that asking never makes a request fill up sooner.
 func itemSize(item Item) int {
-	item.MayContinue, item.SilenceMS = false, nil
+	item.MayContinue, item.SilenceMS, item.BoundaryUncertain, item.Words = false, nil, false, nil
 	encoded, _ := json.Marshal(item)
 	return len(encoded)
 }
@@ -451,6 +453,7 @@ func documentsByID(documents []DocumentResult) map[int64]DocumentResult {
 // is not a candidate is left out on its own; the rest of the item is kept.
 func (m *member) accept(sent Document, returned DocumentResult, model string) int {
 	edits := editsByID(returned.Items)
+	m.moveWords(sent.Items, edits)
 	var accepted []Edit
 	for _, item := range sent.Items {
 		edit, ok := edits[item.ID]

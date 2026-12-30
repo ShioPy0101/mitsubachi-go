@@ -43,6 +43,12 @@ type Item struct {
 	// review says whether it does. SilenceMS is that silence in the source.
 	MayContinue bool   `json:"may_continue,omitempty"`
 	SilenceMS   *int64 `json:"silence_ms,omitempty"`
+	// BoundaryUncertain marks an item whose times do not tell which words
+	// around its start are its own, and which the item before it has. Words are
+	// the transcript of the two word by word: an answer must divide them where
+	// a word does. They do not go to the model.
+	BoundaryUncertain bool     `json:"boundary_uncertain,omitempty"`
+	Words             []string `json:"words,omitempty"`
 }
 
 type Destination struct {
@@ -99,6 +105,15 @@ type Edit struct {
 	// StartsSentence is false when the item goes on with the sentence of the
 	// item before it. Nil: not told.
 	StartsSentence *bool `json:"starts_sentence,omitempty"`
+	// ToPrevious is the start of a BoundaryUncertain item's transcript that is
+	// the item before's, FromPrevious the end of that item's that is this
+	// one's, as the model wrote them. At most one is given.
+	ToPrevious   *string `json:"to_previous,omitempty"`
+	FromPrevious *string `json:"from_previous,omitempty"`
+	// MovedWords is what was made of them, in words: above 0 to the item
+	// before, below 0 from it. All else of the edit is about the transcripts
+	// after it.
+	MovedWords int `json:"moved_words,omitempty"`
 	// ContinuesPrevious is the review's answer for an item that MayContinue:
 	// true when one announcement was cut in two before it. Nil is no answer,
 	// and leaves the two apart like false. It is not about sentences
