@@ -730,3 +730,56 @@ func TestTheSentencesReachThePlanAsTheModelWroteThem(t *testing.T) {
 		t.Fatalf("second: %+v", edit)
 	}
 }
+
+func TestADeclaredChangeThatCouldNotBePlacedDoesNotCostTheSentences(t *testing.T) {
+	// As the model answers: the same mishearing twice, one change for both.
+	item := Item{ID: 1, Position: 1, EndMS: 1000, Raw: "お降りなさい、車内にご注意願います。お知らせ願います。お降りなさい、車内にご注意願います。"}
+	sentences := []string{"お降りの際、車内にご注意願います。", "お知らせ願います。", "お降りの際、車内にご注意願います。"}
+	m := &member{job: &Job{ID: 1}, input: Input{Items: []Item{item}}, left: Left{}}
+	m.accept(Document{ID: 1, Items: m.input.Items}, DocumentResult{ID: 1, Items: []Edit{{ID: 1, Sentences: sentences,
+		Changes: []Change{{Before: "お降りなさい", After: "お降りの際", Reason: "誤認識"}}}}}, "model")
+	edit := m.progress.Text.Items[0]
+	if edit.Text != nil || !slices.Equal(edit.Sentences, sentences) || m.left["change_not_applicable"] != 1 || m.left["sentences_differ_from_text"] != 0 {
+		t.Fatalf("%+v left %v", edit, m.left)
+	}
+}
+
+func TestSentencesThatAreNotTheTextAreLeftOutAlone(t *testing.T) {
+	starts := false
+	item := Item{ID: 1, Position: 1, EndMS: 1000, Raw: "次は新徳です。出口は右です。次は終点です。"}
+	changes := []Change{{Before: "新徳", After: "新得", Reason: "地名"}}
+	text := "次は新得です。出口は右です。次は終点です。"
+	for name, c := range map[string]struct {
+		sentences []string
+		kept      bool
+	}{
+		"whole":                   {[]string{"次は新得です。", "出口は右です。", "次は終点です。"}, true},
+		"divided elsewhere":       {[]string{"次は", "新得です、出口は右です", "次は終点です"}, true},
+		"one left out":            {[]string{"次は新得です。", "次は終点です。"}, false},
+		"one repeated":            {[]string{"次は新得です。", "出口は右です。", "出口は右です。", "次は終点です。"}, false},
+		"reordered":               {[]string{"次は新得です。", "次は終点です。", "出口は右です。"}, false},
+		"reworded":                {[]string{"次は新得です。", "出口は右側です。", "次は終点です。"}, false},
+		"without the correction":  {[]string{"次は新徳です。", "出口は右です。", "次は終点です。"}, true},
+		"only whether it follows": {nil, false},
+	} {
+		formatted := strings.Join(c.sentences, "\n")
+		m := &member{job: &Job{ID: 1}, input: Input{Items: []Item{item}}, left: Left{}}
+		m.accept(Document{ID: 1, Items: m.input.Items}, DocumentResult{ID: 1, Items: []Edit{{ID: 1, Title: ptr("題"), Summary: ptr("要約"),
+			Formatted: &formatted, Changes: changes, Sentences: c.sentences, StartsSentence: &starts}}}, "model")
+		edit := m.progress.Text.Items[0]
+		// Names, summary and correction do not depend on the sentences.
+		if *edit.Title != "題" || *edit.Summary != "要約" || edit.Text == nil || *edit.Text != text {
+			t.Errorf("%s: %+v", name, edit)
+		}
+		if c.kept != (len(edit.Sentences) > 0) || c.kept != (edit.StartsSentence != nil) {
+			t.Errorf("%s: sentences %v %v", name, edit.Sentences, edit.StartsSentence)
+		}
+		want := text
+		if c.kept {
+			want = formatted
+		}
+		if *edit.Formatted != want {
+			t.Errorf("%s: formatted %q", name, *edit.Formatted)
+		}
+	}
+}

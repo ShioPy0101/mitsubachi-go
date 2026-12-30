@@ -98,6 +98,57 @@ func correctedText(item Item, edit Edit) string {
 	return baseText(item)
 }
 
+// keepSentences keeps the sentences of an item only when, together, they are
+// its transcript (base) but for the changes the answer declares. A model that
+// left out, repeated or reordered something wrote another text: its sentences
+// cannot be found in the words, not even where they seem to fit (a repeated
+// phrase fits in several places), and it is not the formatted text either. The
+// item then goes without them, and keeps all else.
+func keepSentences(edit Edit, base string, left Left) Edit {
+	if len(edit.Sentences) > 0 {
+		if undeclared(edit.Changes, strings.Join(edit.Sentences, "")) == undeclared(edit.Changes, base) {
+			return edit
+		}
+		left.add("sentences_differ_from_text", 1)
+		// Made of the sentences by the Gateway.
+		edit.Formatted = nil
+	}
+	// Whether the item starts a sentence was told of those sentences.
+	edit.Sentences, edit.StartsSentence = nil, nil
+	return edit
+}
+
+// undeclared is a text without what the changes and the punctuation make
+// different. A change counts as the same whether it was made or not: models
+// declare one that applyChanges cannot place (its text is there twice) and
+// make it in the sentences, or declare one and leave the sentence as it was.
+// The longer of its two texts is written as the shorter, which also holds when
+// one contains the other.
+func undeclared(changes []Change, text string) string {
+	text = spokenText(text)
+	for _, change := range changes {
+		longer, shorter := spokenText(change.Before), spokenText(change.After)
+		if len(longer) < len(shorter) {
+			longer, shorter = shorter, longer
+		}
+		if longer != "" {
+			text = strings.ReplaceAll(text, longer, shorter)
+		}
+	}
+	return text
+}
+
+// spokenText is a text without its punctuation and spaces, which a model adds
+// and leaves out as it divides the text.
+func spokenText(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPunct(r) || unicode.IsSpace(r) || unicode.Is(unicode.Z, r) {
+			return -1
+		}
+		return r
+	}, text)
+}
+
 // organize keeps everything the provider returned for an item's names and
 // text. A name is cleaned to what a file name can hold; an empty summary or
 // formatted text keeps the transcript.
