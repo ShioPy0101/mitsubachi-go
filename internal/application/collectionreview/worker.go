@@ -38,9 +38,6 @@ type Item struct {
 	Formatted         *string  `json:"formatted"`
 	ProposedFilename  *string  `json:"proposed_filename"`
 	Entities          []string `json:"entities"`
-	// Units are the timed transcript rows of the item, in order. The review
-	// may group them into sentences; their times stay those stored by Rails.
-	Units []string `json:"units,omitempty"`
 	// MayContinue marks an item cut off the one before it at a silence short
 	// enough to lie inside one announcement (audio.ContinuationSilence): the
 	// review says whether it does. SilenceMS is that silence in the source.
@@ -94,11 +91,18 @@ type Edit struct {
 	// text model answered.
 	TextModelText *string  `json:"text_model_text,omitempty"`
 	Changes       []Change `json:"changes"`
-	// Breaks are the units (numbered from 1) where a sentence starts.
-	Breaks []int `json:"breaks,omitempty"`
+	// Sentences are the corrected text as the text model divided it. They are
+	// only passed on: Rails, which has the words, finds where in them each
+	// sentence starts. Station names are not corrected in them (Formatted, made
+	// of them by the Gateway, is what is shown).
+	Sentences []string `json:"sentences,omitempty"`
+	// StartsSentence is false when the item goes on with the sentence of the
+	// item before it. Nil: not told.
+	StartsSentence *bool `json:"starts_sentence,omitempty"`
 	// ContinuesPrevious is the review's answer for an item that MayContinue:
 	// true when one announcement was cut in two before it. Nil is no answer,
-	// and leaves the two apart like false. It is not about sentences (Breaks).
+	// and leaves the two apart like false. It is not about sentences
+	// (StartsSentence).
 	ContinuesPrevious *bool `json:"continues_previous,omitempty"`
 	// JoinedTitle and JoinedSummary are for the whole from the start of that
 	// announcement up to this item. Title and Summary stay the item's own.

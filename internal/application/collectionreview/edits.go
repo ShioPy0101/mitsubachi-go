@@ -98,6 +98,88 @@ func correctedText(item Item, edit Edit) string {
 	return baseText(item)
 }
 
+// keepSentences keeps the sentences of an item only when, together, they are
+// its transcript (base) with changes the answer declares. A model that left
+// out, added, repeated or reordered something wrote another text: its sentences
+// cannot be found in the words, not even where they seem to fit (a repeated
+// phrase fits in several places). The item then goes without them, and keeps
+// all else.
+//
+// The formatted text, which the Gateway made of the sentences, is kept only when
+// it is the corrected text: where the sentences divide the transcript does not
+// depend on a change that was not applied, but what is shown does.
+func keepSentences(edit Edit, base, corrected string, left Left) Edit {
+	if len(edit.Sentences) == 0 {
+		// Whether the item starts a sentence is told of its first one.
+		edit.StartsSentence = nil
+		return edit
+	}
+	text := strings.Join(edit.Sentences, "")
+	if spokenText(text) == spokenText(corrected) {
+		// As most answers are: base with the changes that were applied.
+		return edit
+	}
+	edit.Formatted = nil
+	if !writes(base, edit.Changes, text) {
+		left.add("sentences_differ_from_text", 1)
+		edit.Sentences, edit.StartsSentence = nil, nil
+	}
+	return edit
+}
+
+// writes reports whether text is base with each declared change made, or not
+// made, at each place its text is in base. Models declare a change that
+// applyChanges cannot place (its text is there twice) and make it in the
+// sentences, or declare one and leave the sentence as it was. Nothing else may
+// differ but the punctuation, and a change whose text is not in base explains
+// nothing.
+func writes(base string, changes []Change, text string) bool {
+	base, text = spokenText(base), spokenText(text)
+	type words struct{ before, after string }
+	var declared []words
+	for _, change := range changes {
+		if before := spokenText(change.Before); before != "" && strings.Contains(base, before) {
+			declared = append(declared, words{before, spokenText(change.After)})
+		}
+	}
+	// written[i] are the lengths of text that base[:i] can be written as.
+	written := make([]map[int]bool, len(base)+1)
+	written[0] = map[int]bool{0: true}
+	reach := func(i, length int) {
+		if written[i] == nil {
+			written[i] = map[int]bool{}
+		}
+		written[i][length] = true
+	}
+	for i := range len(base) {
+		for length := range written[i] {
+			if strings.HasPrefix(text[length:], base[i:i+1]) {
+				reach(i+1, length+1)
+			}
+			for _, change := range declared {
+				if strings.HasPrefix(base[i:], change.before) && strings.HasPrefix(text[length:], change.after) {
+					reach(i+len(change.before), length+len(change.after))
+				}
+			}
+		}
+		// Not needed again. A runaway repetition with a change that alters its
+		// length can be written in very many ways.
+		written[i] = nil
+	}
+	return written[len(base)][len(text)]
+}
+
+// spokenText is a text without its punctuation and spaces, which a model adds
+// and leaves out as it divides the text.
+func spokenText(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPunct(r) || unicode.IsSpace(r) || unicode.Is(unicode.Z, r) {
+			return -1
+		}
+		return r
+	}, text)
+}
+
 // organize keeps everything the provider returned for an item's names and
 // text. A name is cleaned to what a file name can hold; an empty summary or
 // formatted text keeps the transcript.

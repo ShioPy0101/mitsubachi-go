@@ -685,3 +685,133 @@ func TestProgressWithoutAContentKeyFollowsTheSnapshot(t *testing.T) {
 		t.Fatal("a recording without candidates is compared by its snapshot, as before")
 	}
 }
+
+func TestTheSentencesReachThePlanAsTheModelWroteThem(t *testing.T) {
+	// An older Rails still sends units: they do not go on to the model.
+	var item Item
+	if err := json.Unmarshal([]byte(`{"id":1,"position":1,"start_ms":0,"end_ms":1000,"raw":"次は鶴ガです出口は右です","units":["次は","鶴ガ"]}`), &item); err != nil {
+		t.Fatal(err)
+	}
+	if sent, _ := json.Marshal(item); strings.Contains(string(sent), "units") {
+		t.Fatalf("sent %s", sent)
+	}
+	second := Item{ID: 2, Position: 2, StartMS: 1500, EndMS: 2000, Raw: "続きです"}
+	var returned DocumentResult
+	if err := json.Unmarshal([]byte(`{"document_id":1,"items":[
+		{"id":1,"formatted":"次は鶴ガです\n出口は右です","sentences":["次は鶴ガです","出口は右です"],"starts_sentence":true,
+		 "changes":[{"before":"どこにもない","after":"語","reason":"誤り"}]},
+		{"id":2,"formatted":"続きです","sentences":["続きです"],"starts_sentence":false,"changes":[]}]}`), &returned); err != nil {
+		t.Fatal(err)
+	}
+	m := &member{job: &Job{ID: 1}, input: Input{Items: []Item{item, second}}, left: Left{}}
+	m.accept(Document{ID: 1, Items: m.input.Items}, returned, "model")
+	// A checkpoint in between keeps them.
+	saved, _ := json.Marshal(m.progress)
+	m.progress = Progress{}
+	if err := json.Unmarshal(saved, &m.progress); err != nil {
+		t.Fatal(err)
+	}
+	first := int64(1)
+	m.progress.Stations = &StationProgress{Patches: []Patch{{ItemID: &first, Field: "text", Before: "鶴ガ", Occurrence: 1, After: "敦賀"},
+		{ItemID: &first, Field: "formatted", Before: "鶴ガ", Occurrence: 1, After: "敦賀"}}}
+	plan := m.result()
+	if err := Validate(m.input, plan); err != nil {
+		t.Fatal(err)
+	}
+	// The change that does not fit is left out alone. Station names are
+	// corrected in the text and the formatted text; the sentences only tell
+	// where the text is divided and stay as written.
+	edit := plan.Items[0]
+	if edit.Text == nil || *edit.Text != "次は敦賀です出口は右です" || *edit.Formatted != "次は敦賀です\n出口は右です" ||
+		!slices.Equal(edit.Sentences, []string{"次は鶴ガです", "出口は右です"}) || edit.StartsSentence == nil || !*edit.StartsSentence {
+		t.Fatalf("first: %+v", edit)
+	}
+	if edit := plan.Items[1]; !slices.Equal(edit.Sentences, []string{"続きです"}) || edit.StartsSentence == nil || *edit.StartsSentence {
+		t.Fatalf("second: %+v", edit)
+	}
+}
+
+func TestADeclaredChangeThatCouldNotBePlacedDoesNotCostTheSentences(t *testing.T) {
+	// As the model answers: the same mishearing twice, one change for both.
+	item := Item{ID: 1, Position: 1, EndMS: 1000, Raw: "お降りなさい、車内にご注意願います。お知らせ願います。お降りなさい、車内にご注意願います。"}
+	sentences := []string{"お降りの際、車内にご注意願います。", "お知らせ願います。", "お降りの際、車内にご注意願います。"}
+	m := &member{job: &Job{ID: 1}, input: Input{Items: []Item{item}}, left: Left{}}
+	formatted := strings.Join(sentences, "\n")
+	m.accept(Document{ID: 1, Items: m.input.Items}, DocumentResult{ID: 1, Items: []Edit{{ID: 1, Sentences: sentences, Formatted: &formatted,
+		Changes: []Change{{Before: "お降りなさい", After: "お降りの際", Reason: "誤認識"}}}}}, "model")
+	edit := m.progress.Text.Items[0]
+	// The change was not applied, so it is not in the formatted text either.
+	if edit.Text != nil || *edit.Formatted != item.Raw || !slices.Equal(edit.Sentences, sentences) || m.left["change_not_applicable"] != 1 || m.left["sentences_differ_from_text"] != 0 {
+		t.Fatalf("%+v left %v", edit, m.left)
+	}
+}
+
+func TestSentencesThatAreNotTheTextAreLeftOutAlone(t *testing.T) {
+	starts := false
+	item := Item{ID: 1, Position: 1, EndMS: 1000, Raw: "次は新徳です。出口は右です。次は終点です。"}
+	changes := []Change{{Before: "新徳", After: "新得", Reason: "地名"}}
+	text := "次は新得です。出口は右です。次は終点です。"
+	for name, c := range map[string]struct {
+		sentences []string
+		kept      bool
+	}{
+		"whole":                   {[]string{"次は新得です。", "出口は右です。", "次は終点です。"}, true},
+		"divided elsewhere":       {[]string{"次は", "新得です、出口は右です", "次は終点です"}, true},
+		"one left out":            {[]string{"次は新得です。", "次は終点です。"}, false},
+		"one repeated":            {[]string{"次は新得です。", "出口は右です。", "出口は右です。", "次は終点です。"}, false},
+		"reordered":               {[]string{"次は新得です。", "次は終点です。", "出口は右です。"}, false},
+		"reworded":                {[]string{"次は新得です。", "出口は右側です。", "次は終点です。"}, false},
+		"without the correction":  {[]string{"次は新徳です。", "出口は右です。", "次は終点です。"}, true},
+		"only whether it follows": {nil, false},
+	} {
+		formatted := strings.Join(c.sentences, "\n")
+		m := &member{job: &Job{ID: 1}, input: Input{Items: []Item{item}}, left: Left{}}
+		m.accept(Document{ID: 1, Items: m.input.Items}, DocumentResult{ID: 1, Items: []Edit{{ID: 1, Title: ptr("題"), Summary: ptr("要約"),
+			Formatted: &formatted, Changes: changes, Sentences: c.sentences, StartsSentence: &starts}}}, "model")
+		edit := m.progress.Text.Items[0]
+		// Names, summary and correction do not depend on the sentences.
+		if *edit.Title != "題" || *edit.Summary != "要約" || edit.Text == nil || *edit.Text != text {
+			t.Errorf("%s: %+v", name, edit)
+		}
+		if c.kept != (len(edit.Sentences) > 0) || c.kept != (edit.StartsSentence != nil) {
+			t.Errorf("%s: sentences %v %v", name, edit.Sentences, edit.StartsSentence)
+		}
+		// What is shown has the corrections that were applied, and no others.
+		want := text
+		if c.kept && name != "without the correction" {
+			want = formatted
+		}
+		if *edit.Formatted != want {
+			t.Errorf("%s: formatted %q", name, *edit.Formatted)
+		}
+	}
+}
+
+func TestDeclaredChangesExplainOnlyWhatTheyCanMakeOfTheText(t *testing.T) {
+	const next, exit = "次は鶴橋です。", "出口は右です。"
+	for name, c := range map[string]struct {
+		base, sentences string
+		changes         []Change
+		want            bool
+	}{
+		"added, from a text that is not there":    {next, next + exit, []Change{{Before: next + exit, After: next}}, false},
+		"added, to a text that is not there":      {next, next + exit, []Change{{Before: "終点です。", After: exit}}, false},
+		"left out, by a change that adds it":      {next + exit, next, []Change{{Before: next, After: next + exit}}, false},
+		"left out, from a text that is not there": {next + exit, next, []Change{{Before: next + exit + "終点です。", After: next}}, false},
+		"left out, beside a change":               {next + exit, "次は敦賀です。", []Change{{Before: "鶴橋", After: "敦賀"}}, false},
+		"reordered":                               {next + exit, exit + next, []Change{{Before: "鶴橋", After: "敦賀"}}, false},
+		"made":                                    {next + exit, "次は敦賀です。" + exit, []Change{{Before: "鶴橋", After: "敦賀"}}, true},
+		"not made":                                {next + exit, next + exit, []Change{{Before: "鶴橋", After: "敦賀"}}, true},
+		"made in one of two places":               {"鶴橋、鶴橋です。", "敦賀、鶴橋です。", []Change{{Before: "鶴橋", After: "敦賀"}}, true},
+		"longer by a change":                      {"電車まいります。", "電車がまいります。", []Change{{Before: "電車", After: "電車が"}}, true},
+		"two changes where the first could begin": {"鶴橋です。", "鶴見です。", []Change{{Before: "鶴", After: "敦"}, {Before: "鶴橋", After: "鶴見"}}, true},
+		"a change of a change":                    {"鶴橋です。", "福井です。", []Change{{Before: "鶴橋", After: "敦賀"}, {Before: "敦賀", After: "福井"}}, false},
+		"in a repetition":                         {strings.Repeat("はい", 200), strings.Repeat("はい", 150), []Change{{Before: "はいはい", After: "はい"}}, true},
+		"too short for a repetition":              {strings.Repeat("はい", 200), strings.Repeat("はい", 99), []Change{{Before: "はいはい", After: "はい"}}, false},
+		"only punctuation":                        {"次は鶴橋です出口は右です", next + exit, []Change{{Before: "です", After: "です。"}}, true},
+	} {
+		if got := writes(c.base, c.changes, c.sentences); got != c.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}
