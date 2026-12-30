@@ -115,9 +115,11 @@ func keepSentences(edit Edit, base, corrected string, left Left) Edit {
 		return edit
 	}
 	text := strings.Join(edit.Sentences, "")
-	if spokenText(text) != spokenText(corrected) {
-		edit.Formatted = nil
+	if spokenText(text) == spokenText(corrected) {
+		// As most answers are: base with the changes that were applied.
+		return edit
 	}
+	edit.Formatted = nil
 	if !writes(base, edit.Changes, text) {
 		left.add("sentences_differ_from_text", 1)
 		edit.Sentences, edit.StartsSentence = nil, nil
@@ -133,6 +135,13 @@ func keepSentences(edit Edit, base, corrected string, left Left) Edit {
 // nothing.
 func writes(base string, changes []Change, text string) bool {
 	base, text = spokenText(base), spokenText(text)
+	type words struct{ before, after string }
+	var declared []words
+	for _, change := range changes {
+		if before := spokenText(change.Before); before != "" && strings.Contains(base, before) {
+			declared = append(declared, words{before, spokenText(change.After)})
+		}
+	}
 	// written[i] are the lengths of text that base[:i] can be written as.
 	written := make([]map[int]bool, len(base)+1)
 	written[0] = map[int]bool{0: true}
@@ -147,13 +156,15 @@ func writes(base string, changes []Change, text string) bool {
 			if strings.HasPrefix(text[length:], base[i:i+1]) {
 				reach(i+1, length+1)
 			}
-			for _, change := range changes {
-				before, after := spokenText(change.Before), spokenText(change.After)
-				if before != "" && strings.HasPrefix(base[i:], before) && strings.HasPrefix(text[length:], after) {
-					reach(i+len(before), length+len(after))
+			for _, change := range declared {
+				if strings.HasPrefix(base[i:], change.before) && strings.HasPrefix(text[length:], change.after) {
+					reach(i+len(change.before), length+len(change.after))
 				}
 			}
 		}
+		// Not needed again. A runaway repetition with a change that alters its
+		// length can be written in very many ways.
+		written[i] = nil
 	}
 	return written[len(base)][len(text)]
 }

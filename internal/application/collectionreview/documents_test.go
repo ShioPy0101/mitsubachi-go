@@ -806,6 +806,8 @@ func TestDeclaredChangesExplainOnlyWhatTheyCanMakeOfTheText(t *testing.T) {
 		"longer by a change":                      {"電車まいります。", "電車がまいります。", []Change{{Before: "電車", After: "電車が"}}, true},
 		"two changes where the first could begin": {"鶴橋です。", "鶴見です。", []Change{{Before: "鶴", After: "敦"}, {Before: "鶴橋", After: "鶴見"}}, true},
 		"a change of a change":                    {"鶴橋です。", "福井です。", []Change{{Before: "鶴橋", After: "敦賀"}, {Before: "敦賀", After: "福井"}}, false},
+		"in a repetition":                         {strings.Repeat("はい", 200), strings.Repeat("はい", 150), []Change{{Before: "はいはい", After: "はい"}}, true},
+		"too short for a repetition":              {strings.Repeat("はい", 200), strings.Repeat("はい", 99), []Change{{Before: "はいはい", After: "はい"}}, false},
 		"only punctuation":                        {"次は鶴橋です出口は右です", next + exit, []Change{{Before: "です", After: "です。"}}, true},
 	} {
 		if got := writes(c.base, c.changes, c.sentences); got != c.want {
