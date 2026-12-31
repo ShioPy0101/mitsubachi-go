@@ -108,6 +108,8 @@ func (c *Client) ReviewCollection(ctx context.Context, input collectionreview.In
 	var result collectionreview.Result
 	// Tags and folders are selected with the station names, which this request does not decide.
 	input.Snapshot, input.Tags, input.Placement = "", nil, nil
+	// Naming examples are for the integrated review alone.
+	input.NamingExamples, input.NamesRecording = nil, false
 	body, err := json.Marshal(input)
 	if err != nil {
 		return result, err

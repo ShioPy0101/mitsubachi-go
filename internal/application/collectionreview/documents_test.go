@@ -815,3 +815,52 @@ func TestDeclaredChangesExplainOnlyWhatTheyCanMakeOfTheText(t *testing.T) {
 		}
 	}
 }
+
+func TestTheNamingExamplesOfARecordingReachOnlyTheTextModel(t *testing.T) {
+	stub := newGroupStub()
+	examples := []string{"駅名_放送種別", "東京駅_発車放送"}
+	first := stub.inputs[1]
+	first.NamingExamples, first.NamesRecording = examples, true
+	stub.inputs[1] = first
+	stub.reply = func(stage string, documents []Document) (DocumentsResult, error) {
+		result, err := answer(stage, documents)
+		for i := range result.Documents {
+			item := result.Documents[i].Items[0].ID
+			result.Documents[i].Mentions = []StationMention{{ItemID: item, Text: "新得", Role: "stop"}}
+		}
+		return result, err
+	}
+	stub.decide = func(StationQuestion) (StationAnswer, error) { return StationAnswer{}, nil }
+	jobs := []*Job{{ID: 1, Token: "a", TwoStage: true, ProperNouns: true}, {ID: 2, Token: "b", TwoStage: true, ProperNouns: true}}
+	if wait, err := worker(stub).Dispatch(context.Background(), jobs); wait != nil || err != nil {
+		t.Fatal(wait, err)
+	}
+	// One request as before, and the other recording is not given them.
+	if len(stub.shared) != 1 || len(stub.shared[0].documents) != 2 {
+		t.Fatalf("requests: %+v", stub.shared)
+	}
+	for _, document := range stub.shared[0].documents {
+		wanted := document.ID == 1
+		if (len(document.NamingExamples) > 0) != wanted || document.NamesRecording != wanted {
+			t.Fatalf("document %d: %v %v", document.ID, document.NamingExamples, document.NamesRecording)
+		}
+	}
+	if len(stub.questions) == 0 {
+		t.Fatal("the decision model was not asked")
+	}
+	for _, question := range stub.questions {
+		body, err := json.Marshal(question)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, example := range examples {
+			if strings.Contains(string(body), example) {
+				t.Fatalf("the decision model was given %q", example)
+			}
+		}
+	}
+	// A name that does not follow the form is a name like any other.
+	if plan := stub.plans[1]; len(plan.Items) != 1 || plan.Items[0].Title == nil || *plan.Items[0].Title != "題" || stub.finished[1] != "" {
+		t.Fatalf("plan %+v, finished %q", plan, stub.finished[1])
+	}
+}
