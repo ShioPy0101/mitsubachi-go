@@ -6,12 +6,13 @@ import (
 	"io"
 	"os/exec"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ShioPy0101/mitsubachi-go/internal/domain/audio"
 )
 
-// ExportFormat preserves channels and sample rate. FLAC also covers sample
+// ExportFormat chooses a format that holds the channels and sample rate as they are. FLAC also covers sample
 // rates outside the MP3 encoder's supported set.
 func ExportFormat(meta audio.Metadata) string {
 	if meta.Channels <= 2 {
@@ -34,13 +35,14 @@ func ExportFormat(meta audio.Metadata) string {
 // Each decoder seeks directly to its interval; no generated files are needed.
 // gainDB (0 = unchanged) is one gain for the whole recording, applied alike to
 // every interval: the playback screen's automatic volume, measured on the
-// whole file, not on each interval.
-func (t MediaTools) Export(ctx context.Context, source string, meta audio.Metadata, ranges []audio.Interval, gainDB float64, out io.Writer) error {
+// whole file, not on each interval. The channels are made before the gain, so
+// that a gain measured on the channels exported does not clip on the way.
+func (t MediaTools) Export(ctx context.Context, source string, meta audio.Metadata, ranges []audio.Interval, gainDB float64, mix ExportChannels, out io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rate, channels := strconv.Itoa(meta.SampleRate), strconv.Itoa(meta.Channels)
 	pcmFormat := "s32le"
-	format := ExportFormat(meta)
+	format := ExportFormat(mix.Metadata(meta))
 	if format == "wav" {
 		switch meta.Codec {
 		case "pcm_f32le", "pcm_f32be":
@@ -54,8 +56,15 @@ func (t MediaTools) Export(ctx context.Context, source string, meta audio.Metada
 		args = append(args, "-channel_layout", meta.ChannelLayout)
 	}
 	args = append(args, "-i", "pipe:0", "-map", "0:a:0", "-threads", "1")
+	var filters []string
+	if filter := mix.filter(meta); filter != "" {
+		filters = append(filters, filter)
+	}
 	if gainDB != 0 {
-		args = append(args, "-af", "volume="+strconv.FormatFloat(gainDB, 'f', 3, 64)+"dB")
+		filters = append(filters, "volume="+strconv.FormatFloat(gainDB, 'f', 3, 64)+"dB")
+	}
+	if len(filters) > 0 {
+		args = append(args, "-af", strings.Join(filters, ","))
 	}
 	if format == "mp3" {
 		args = append(args, "-c:a", "libmp3lame", "-q:a", "2", "-write_xing", "0", "-f", "mp3")

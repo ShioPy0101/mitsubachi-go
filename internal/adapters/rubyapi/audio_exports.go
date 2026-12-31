@@ -17,6 +17,10 @@ type AudioExport struct {
 	JobID            int64      `json:"job_id"`
 	// GainDB is the automatic playback volume of the whole recording (0-30 dB, 0 = unchanged).
 	GainDB float64 `json:"gain_db"`
+	// ChannelOutput and ChannelUse are ffmpeg.ExportChannels. An older Ruby
+	// sends neither, which leaves the channels as they are.
+	ChannelOutput string `json:"channel_output"`
+	ChannelUse    string `json:"channel_use"`
 }
 
 func (c *Client) ClaimAudioExport(ctx context.Context, token string) (AudioExport, error) {

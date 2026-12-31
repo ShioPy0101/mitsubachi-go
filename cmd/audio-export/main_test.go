@@ -23,6 +23,18 @@ func TestValidateExportManifest(t *testing.T) {
 			t.Fatalf("accepted gain %v", gain)
 		}
 	}
+	for _, channels := range [][2]string{{"source", "left"}, {"quad", "both"}, {"mono", "center"}} {
+		bad := manifest
+		bad.ChannelOutput, bad.ChannelUse = channels[0], channels[1]
+		if _, _, err := validate(bad, meta); err == nil {
+			t.Fatalf("accepted channels %v", channels)
+		}
+	}
+	mono := manifest
+	mono.ChannelOutput, mono.ChannelUse = "mono", "left"
+	if _, _, err := validate(mono, meta); err != nil {
+		t.Fatalf("rejected the left channel as mono: %v", err)
+	}
 	many := manifest
 	many.SourceDurationMS, many.SelectedCount, many.Ranges = 10000, maxRanges, nil
 	for i := int64(0); i < maxRanges; i++ {
