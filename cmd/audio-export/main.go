@@ -80,7 +80,8 @@ func (s exporter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid audio ranges", http.StatusUnprocessableEntity)
 		return
 	}
-	format := ffmpeg.ExportFormat(meta)
+	mix := exportChannels(manifest)
+	format := ffmpeg.ExportFormat(mix.Metadata(meta))
 	contentType := "audio/mpeg"
 	if format == "flac" {
 		contentType = "audio/flac"
@@ -98,8 +99,8 @@ func (s exporter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	output := &countedResponse{ResponseWriter: w}
-	err = s.media.Export(ctx, manifest.SourcePath, meta, ranges, manifest.GainDB, output)
-	slog.Info("audio export", "job_id", manifest.JobID, "selected_count", manifest.SelectedCount, "range_count", len(ranges), "gain_db", manifest.GainDB, "duration_ms", total.Milliseconds(), "elapsed_ms", time.Since(start).Milliseconds(), "output_bytes", output.bytes, "error", err)
+	err = s.media.Export(ctx, manifest.SourcePath, meta, ranges, manifest.GainDB, mix, output)
+	slog.Info("audio export", "job_id", manifest.JobID, "selected_count", manifest.SelectedCount, "range_count", len(ranges), "gain_db", manifest.GainDB, "channel_output", mix.Output, "channel_use", mix.Use, "duration_ms", total.Milliseconds(), "elapsed_ms", time.Since(start).Milliseconds(), "output_bytes", output.bytes, "error", err)
 	if err != nil {
 		if output.bytes == 0 {
 			http.Error(w, "Audio generation failed", http.StatusBadGateway)
@@ -109,10 +110,14 @@ func (s exporter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func exportChannels(m rubyapi.AudioExport) ffmpeg.ExportChannels {
+	return ffmpeg.ExportChannels{Output: m.ChannelOutput, Use: m.ChannelUse}
+}
+
 func validate(m rubyapi.AudioExport, meta audio.Metadata) ([]audio.Interval, time.Duration, error) {
 	// Up to every material interval of a 5-hour recording (Ruby's limit).
 	if !filepath.IsAbs(m.SourcePath) || len(m.Ranges) == 0 || len(m.Ranges) > maxRanges || m.SelectedCount < 1 || m.SelectedCount > maxRanges || m.SourceDurationMS <= 0 || m.SourceDurationMS > 43200000 ||
-		math.IsNaN(m.GainDB) || m.GainDB < -30 || m.GainDB > 30 {
+		math.IsNaN(m.GainDB) || m.GainDB < -30 || m.GainDB > 30 || !exportChannels(m).Valid() {
 		return nil, 0, fmt.Errorf("invalid manifest")
 	}
 	// Source duration is rounded to milliseconds by the recognition worker.
