@@ -67,6 +67,12 @@ type Input struct {
 	Tags *[]Tag `json:"tags,omitempty"`
 	// Placement is nil unless the files are to be placed by their content.
 	Placement *Placement `json:"placement,omitempty"`
+	// NamingExamples are names, or forms of names, that the organization wants
+	// for its files. Only the text model, which names them, is given these.
+	NamingExamples []string `json:"naming_examples,omitempty"`
+	// NamesRecording tells that the folder's name becomes the name of the
+	// recording's own file.
+	NamesRecording bool `json:"names_recording,omitempty"`
 }
 
 type Change struct {
@@ -201,7 +207,11 @@ type Document struct {
 	// KnownRoutes lets a later part of a long recording continue the routes
 	// of the parts before it.
 	KnownRoutes []Route `json:"known_routes,omitempty"`
-	Items       []Item  `json:"items"`
+	// NamingExamples and NamesRecording are the recording's own, like its
+	// folder: see Input.
+	NamingExamples []string `json:"naming_examples,omitempty"`
+	NamesRecording bool     `json:"names_recording,omitempty"`
+	Items          []Item   `json:"items"`
 }
 
 // DocumentResult is one document's part of an integrated response.

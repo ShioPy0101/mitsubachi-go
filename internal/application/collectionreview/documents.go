@@ -162,7 +162,8 @@ func (m *member) document(items []Item, partial bool) Document {
 		}
 	}
 	document := Document{ID: m.job.ID, Source: m.input.Source, Folder: m.input.Folder,
-		Destinations: m.input.Destinations, Items: items}
+		Destinations: m.input.Destinations, NamingExamples: m.input.NamingExamples,
+		NamesRecording: m.input.NamesRecording, Items: items}
 	if len(m.progress.Text.Items) > 0 {
 		// Names already saved fixed the folder: the rest must follow it.
 		document.FolderHint = m.progress.Text.Folder
