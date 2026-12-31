@@ -42,6 +42,12 @@ jobs:
               }
               END { exit failed }
             '
+      # Without FFmpeg the tests that run it are skipped, and still pass.
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
       - run: go vet ./...
       - run: go test -race ./...
       - run: go test -race ./internal/adapters/collectiondb -args -collection-test-db postgres://postgres:fixture@localhost:5432/collection_test?sslmode=disable
