@@ -28,7 +28,7 @@ func stationStub() *groupStub {
 				edit := Edit{ID: item.ID, Title: ptr("行先案内"), Summary: ptr("要約"), Formatted: ptr(item.Raw)}
 				if strings.Contains(item.Raw, "鶴ガ") {
 					edit = Edit{ID: item.ID, Title: ptr("鶴ガ到着"), Summary: ptr("鶴ガに着く"), Formatted: ptr("次は鶴ガです。"),
-						Entities: []string{"敦賀", "鶴ガ"}, Keywords: []string{"鶴ガ"}, Changes: []Change{{Before: "つぎ", After: "次", Reason: "表記"}}}
+						Changes: []Change{{Before: "つぎ", After: "次", Reason: "表記"}}}
 					returned.Mentions = append(returned.Mentions, StationMention{ItemID: item.ID, Text: "鶴ガ", Reading: ptr("つるが"), Role: "next_stop", Route: number(1)})
 				} else {
 					returned.Mentions = append(returned.Mentions, StationMention{ItemID: item.ID, Text: "福井", Role: "destination", Route: number(1)})
@@ -42,16 +42,14 @@ func stationStub() *groupStub {
 	stub.decide = func(StationQuestion) (StationAnswer, error) {
 		answer := StationAnswer{RequestID: "stations", Model: "gemini-decision-2", Usage: &Usage{InputTokens: 9}}
 		answer.Decisions = []StationDecision{{MentionIDs: []int64{1}, Text: "鶴ガ", Outcome: "replaced", StationID: id(7880), StationName: ptr("敦賀")}}
-		patch := func(item *int64, field string, index *int) {
-			answer.Patches = append(answer.Patches, Patch{ItemID: item, Field: field, Index: index, Before: "鶴ガ", Occurrence: 1, After: "敦賀"})
+		patch := func(item *int64, field string) {
+			answer.Patches = append(answer.Patches, Patch{ItemID: item, Field: field, Before: "鶴ガ", Occurrence: 1, After: "敦賀"})
 		}
 		for _, field := range []string{"text", "title", "summary", "formatted"} {
-			patch(id(11), field, nil)
+			patch(id(11), field)
 		}
-		patch(id(11), "entities", number(1))
-		patch(id(11), "keywords", number(0))
-		patch(nil, "folder_title", nil)
-		patch(nil, "document_summary", nil)
+		patch(nil, "folder_title")
+		patch(nil, "document_summary")
 		return answer, nil
 	}
 	return stub
@@ -77,7 +75,7 @@ func TestDecidedStationNamesReachEveryPartOfThePlan(t *testing.T) {
 	plan := stub.plans[1]
 	item := plan.Items[0]
 	if *item.Text != "次は敦賀です" || *item.Title != "敦賀到着" || *item.Summary != "敦賀に着く" || *item.Formatted != "次は敦賀です。" ||
-		*plan.Folder != "敦賀駅放送" || *plan.DocumentSummary != "敦賀到着の放送" || strings.Join(item.Entities, ",") != "敦賀" || strings.Join(item.Keywords, ",") != "敦賀" {
+		*plan.Folder != "敦賀駅放送" || *plan.DocumentSummary != "敦賀到着の放送" {
 		t.Fatalf("station name missing somewhere: %+v %+v", plan, item)
 	}
 	// The text model's own correction is kept beside the final text, also for
@@ -422,5 +420,29 @@ func TestJoinedNamesFollowTheStationsOfEveryItemTheyCover(t *testing.T) {
 	}
 	if edit := m.result().Items[1]; *edit.JoinedTitle != "敦賀到着" || *edit.JoinedSummary != "敦賀への到着案内" {
 		t.Fatalf("%+v", edit)
+	}
+}
+
+// A review saved before keywords, entities and categories were dropped goes on
+// from what it has: neither model is asked again, and the rest of the plan is
+// the same.
+func TestSavedProgressWithDroppedFieldsIsNotReviewedAgain(t *testing.T) {
+	stub := stationStub()
+	stub.decide = func(StationQuestion) (StationAnswer, error) {
+		t.Error("the saved decision must be used")
+		return StationAnswer{}, nil
+	}
+	input := json.RawMessage(`{"snapshot":"1","source_filename":"a.wav","folder_name":"a","items":[{"id":11,"entities":[]},{"id":12,"entities":[]}]}`)
+	progress := json.RawMessage(`{"text":{"folder_title":null,"complete":true,"answered":[11,12],"items":[
+		{"id":11,"title":"鶴ガ到着","summary":"鶴ガに着く","formatted":"鶴ガです","category":"案内","entities":["鶴ガ"],"keywords":["鶴ガ"],"text":null,"changes":[]},
+		{"id":12,"title":"行先","summary":"要約","formatted":"福井行きです","category":"案内","entities":[],"keywords":[],"text":null,"changes":[]}]},
+		"stations":{"patches":[
+		{"item_id":11,"field":"entities","index":0,"before":"鶴ガ","occurrence":1,"after":"敦賀","mention_id":1,"station_id":7880},
+		{"item_id":11,"field":"title","before":"鶴ガ","occurrence":1,"after":"敦賀","mention_id":1,"station_id":7880}]}}`)
+	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true, ProperNouns: true, Input: input, Progress: progress}); err != nil {
+		t.Fatal(err)
+	}
+	if len(stub.shared) != 0 || *stub.plans[1].Items[0].Title != "敦賀到着" || *stub.plans[1].Items[0].Summary != "鶴ガに着く" {
+		t.Fatalf("asked %d times, plan %+v", len(stub.shared), stub.plans[1])
 	}
 }

@@ -85,9 +85,6 @@ type Summary struct {
 	RequestID              string         `json:"gateway_request_id,omitempty"`
 	Summary                string         `json:"summary"`
 	Model                  string         `json:"model"`
-	Category               string         `json:"category"`
-	Keywords               []string       `json:"keywords"`
-	Entities               []string       `json:"entities"`
 }
 
 type ProviderPost struct {

@@ -130,7 +130,7 @@ func (m *member) pending() []Item {
 			continue
 		}
 		work := item
-		work.Formatted, work.ProposedFilename, work.Entities = nil, nil, nil
+		work.Formatted, work.ProposedFilename = nil, nil
 		items = append(items, work)
 	}
 	return items

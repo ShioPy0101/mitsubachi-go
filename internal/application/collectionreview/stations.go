@@ -16,7 +16,7 @@ import (
 )
 
 // StationMention is a station name the text model listed for the station
-// search. It is kept apart from the entities shown to people.
+// search.
 type StationMention struct {
 	ID     int64 `json:"id,omitempty"`
 	ItemID int64 `json:"item_id"`
@@ -69,13 +69,11 @@ type JoinedNames struct {
 }
 
 type StationItem struct {
-	ID        int64    `json:"id"`
-	Text      string   `json:"text"`
-	Title     *string  `json:"title"`
-	Summary   *string  `json:"summary"`
-	Formatted *string  `json:"formatted"`
-	Entities  []string `json:"entities"`
-	Keywords  []string `json:"keywords"`
+	ID        int64   `json:"id"`
+	Text      string  `json:"text"`
+	Title     *string `json:"title"`
+	Summary   *string `json:"summary"`
+	Formatted *string `json:"formatted"`
 }
 
 // Patch replaces one occurrence of a name in the text model's result. ItemID
@@ -83,7 +81,6 @@ type StationItem struct {
 type Patch struct {
 	ItemID *int64 `json:"item_id"`
 	Field  string `json:"field"`
-	Index  *int   `json:"index,omitempty"`
 	Before string `json:"before"`
 	// Occurrence counts Before in the value, from 1, without overlaps. It
 	// refers to the value as the text model left it, whatever other patches do.
@@ -259,8 +256,7 @@ func (m *member) stationQuestion() StationQuestion {
 		}
 		edit := edits[item.ID]
 		question.Items = append(question.Items, StationItem{ID: item.ID, Text: correctedText(item, edit), Title: edit.Title,
-			Summary: edit.Summary, Formatted: edit.Formatted,
-			Entities: append([]string{}, edit.Entities...), Keywords: append([]string{}, edit.Keywords...)})
+			Summary: edit.Summary, Formatted: edit.Formatted})
 	}
 	question.Tagging = m.tagging(mentioned)
 	question.Placement = m.placement(mentioned)
@@ -545,7 +541,7 @@ func spanChanges(base string, spans []span, reason func(span) string) []Change {
 const stationReason = "駅名データベースの候補から、発音・経路・文脈をもとに選択"
 
 // patched applies the decided patches to the text model's result. The
-// result's texts, names and terms were all written from the same transcript,
+// result's texts and names were all written from the same transcript,
 // so each is patched on its own; nothing is generated again.
 func (s *StationProgress) patched(input Input, result Result, left Left) Result {
 	if s == nil || len(s.Patches) == 0 {
@@ -554,21 +550,17 @@ func (s *StationProgress) patched(input Input, result Result, left Left) Result 
 	type target struct {
 		item  int64
 		field string
-		index int
 	}
 	byTarget := map[target][]Patch{}
 	for _, patch := range s.Patches {
-		key := target{field: patch.Field, index: -1}
+		key := target{field: patch.Field}
 		if patch.ItemID != nil {
 			key.item = *patch.ItemID
 		}
-		if patch.Index != nil {
-			key.index = *patch.Index
-		}
 		byTarget[key] = append(byTarget[key], patch)
 	}
-	revise := func(value *string, item int64, field string, index int) *string {
-		patches := byTarget[target{item, field, index}]
+	revise := func(value *string, item int64, field string) *string {
+		patches := byTarget[target{item, field}]
 		if value == nil || len(patches) == 0 {
 			return value
 		}
@@ -576,25 +568,15 @@ func (s *StationProgress) patched(input Input, result Result, left Left) Result 
 		return &revised
 	}
 	name := func(value *string, item int64, field string) *string {
-		revised := revise(value, item, field, -1)
+		revised := revise(value, item, field)
 		if revised == value {
 			return value
 		}
 		cleaned, _ := cleanName(revised)
 		return cleaned
 	}
-	terms := func(values []string, item int64, field string) []string {
-		var revised []string
-		for i, value := range values {
-			// Two spellings of one station become one term.
-			if term := *revise(&value, item, field, i); !slices.Contains(revised, term) {
-				revised = append(revised, term)
-			}
-		}
-		return revised
-	}
 	result.Folder = name(result.Folder, 0, "folder_title")
-	result.DocumentSummary = revise(result.DocumentSummary, 0, "document_summary", -1)
+	result.DocumentSummary = revise(result.DocumentSummary, 0, "document_summary")
 	items := make(map[int64]Item, len(input.Items))
 	for _, item := range input.Items {
 		items[item.ID] = item
@@ -602,12 +584,11 @@ func (s *StationProgress) patched(input Input, result Result, left Left) Result 
 	edits := make([]Edit, len(result.Items))
 	for i, edit := range result.Items {
 		edit.Title = name(edit.Title, edit.ID, "title")
-		edit.Summary = revise(edit.Summary, edit.ID, "summary", -1)
+		edit.Summary = revise(edit.Summary, edit.ID, "summary")
 		edit.JoinedTitle = name(edit.JoinedTitle, edit.ID, "joined_title")
-		edit.JoinedSummary = revise(edit.JoinedSummary, edit.ID, "joined_summary", -1)
-		edit.Formatted = revise(edit.Formatted, edit.ID, "formatted", -1)
-		edit.Entities, edit.Keywords = terms(edit.Entities, edit.ID, "entities"), terms(edit.Keywords, edit.ID, "keywords")
-		if patches := byTarget[target{edit.ID, "text", -1}]; len(patches) > 0 {
+		edit.JoinedSummary = revise(edit.JoinedSummary, edit.ID, "joined_summary")
+		edit.Formatted = revise(edit.Formatted, edit.ID, "formatted")
+		if patches := byTarget[target{edit.ID, "text"}]; len(patches) > 0 {
 			base := baseText(items[edit.ID])
 			first := changeSpans(base, edit.Changes)
 			second := patchSpans(replaceSpans(base, first), patches, left)
