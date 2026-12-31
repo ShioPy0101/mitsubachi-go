@@ -3,10 +3,11 @@ package audio
 import "sort"
 
 // Recording is what one recording of a submission still has to send: the
-// ranges of its source, in order.
+// ranges of its source, in order, and the pauses put between them.
 type Recording struct {
 	ID     int64
 	Ranges [][2]int64
+	Pauses PauseLimit
 }
 
 // PackedBatch is the part of one recording that goes in one request.
@@ -43,7 +44,7 @@ func packWhole(recordings []Recording, maximumMS int64, maximumRecordings int, g
 	}
 	var entries []entry
 	for i, recording := range recordings {
-		for position, batch := range PlanRecognitionBatches(recording.Ranges, maximumMS) {
+		for position, batch := range PlanRecognitionBatches(recording.Ranges, maximumMS, recording.Pauses) {
 			entries = append(entries, entry{PackedBatch{recording.ID, batch}, i, position})
 		}
 	}
@@ -120,7 +121,7 @@ func packFilled(recordings []Recording, maximumMS int64, maximumRecordings int, 
 			if len(request) > 0 {
 				room -= used + gapMS
 			}
-			taken, batch := fillBatch(rest, room, len(request) == 0)
+			taken, batch := fillBatch(rest, room, len(request) == 0, recording.Pauses)
 			if taken == nil {
 				next()
 				continue
@@ -143,13 +144,13 @@ type filled struct{ rest [][2]int64 }
 
 // fillBatch takes the ranges that fit in room, whole. Only a range that is
 // longer than an empty request is cut. It returns nil when nothing fits.
-func fillBatch(ranges [][2]int64, room int64, empty bool) (*filled, RecognitionBatch) {
+func fillBatch(ranges [][2]int64, room int64, empty bool, pauses PauseLimit) (*filled, RecognitionBatch) {
 	var batch RecognitionBatch
 	var previous int64
 	for i, r := range ranges {
 		var pause int64
-		if i > 0 && r[0]-previous >= PauseMS {
-			pause = PauseMS
+		if i > 0 {
+			pause = pauses.Pause(r[0] - previous)
 		}
 		length := r[1] - r[0]
 		if batch.DurationMS+pause+length > room {

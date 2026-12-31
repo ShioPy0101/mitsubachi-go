@@ -279,25 +279,41 @@ func TestValidateJobRequiresGosOwnPlan(t *testing.T) {
 	if err := validateJob(good); err != nil {
 		t.Fatal(err)
 	}
-	// The pause put where the source pauses.
-	paused := batch(1, [2]int64{0, 1000}, [2]int64{5000, 5500})
-	paused.Parts[1].StartMS += audio.PauseMS
-	paused.Parts[1].EndMS += audio.PauseMS
-	paused.DurationMS += audio.PauseMS
-	if err := validateJob(paused); err != nil {
-		t.Fatal(err)
+	pause := func(j *Job, limit audio.PauseLimit, sourceGap, ms int64) {
+		j.MaximumPauseMS = limit
+		j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 1000+sourceGap, 1500+sourceGap
+		j.Parts[1].StartMS += ms
+		j.Parts[1].EndMS += ms
+		j.DurationMS += ms
+	}
+	for _, c := range []struct {
+		limit   audio.PauseLimit
+		gap, ms int64
+	}{
+		// The pause of the job's limit.
+		{1000, 250, 250}, {1000, 600, 600}, {1000, 4000, 1000}, {600, 4000, 600},
+		// A job without one, and a plan by a worker that does not know it.
+		{0, 4000, audio.PauseMS}, {1000, 600, audio.PauseMS}, {1000, 4000, audio.PauseMS},
+	} {
+		paused := batch(1, [2]int64{0, 1000}, [2]int64{5000, 5500})
+		pause(&paused, c.limit, c.gap, c.ms)
+		if err := validateJob(paused); err != nil {
+			t.Fatalf("%+v: %v", c, err)
+		}
 	}
 	for name, change := range map[string]func(*Job){
-		"other padding inside a recording": func(j *Job) { j.Parts[1].StartMS += 100; j.Parts[1].EndMS += 100; j.DurationMS += 100 },
-		"a pause where the source has none": func(j *Job) {
-			j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 1100, 1600
-			j.Parts[1].StartMS += audio.PauseMS
-			j.Parts[1].EndMS += audio.PauseMS
-			j.DurationMS += audio.PauseMS
-		},
-		"ranges out of order": func(j *Job) { j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 500, 1000 },
-		"no source":           func(j *Job) { j.SourcePath = "" },
-		"wrong length":        func(j *Job) { j.DurationMS++ },
+		"other padding inside a recording":  func(j *Job) { pause(j, 1000, 4000, 100) },
+		"a pause above the maximum":         func(j *Job) { pause(j, 1000, 4000, 1001) },
+		"a pause longer than the source's":  func(j *Job) { pause(j, 1000, 600, 1000) },
+		"a pause shorter than the source's": func(j *Job) { pause(j, 1000, 600, 500) },
+		"a pause where the source has none": func(j *Job) { pause(j, 1000, 100, audio.PauseMS) },
+		"a pause above the job's limit":     func(j *Job) { pause(j, 600, 4000, 1000) },
+		"a pause without a limit":           func(j *Job) { pause(j, 0, 4000, 1000) },
+		"a limit out of range":              func(j *Job) { j.MaximumPauseMS = 1001 },
+		"the source's own gap, too short":   func(j *Job) { pause(j, 1000, 249, 249) },
+		"ranges out of order":               func(j *Job) { j.Parts[1].SourceStartMS, j.Parts[1].SourceEndMS = 500, 1000 },
+		"no source":                         func(j *Job) { j.SourcePath = "" },
+		"wrong length":                      func(j *Job) { j.DurationMS++ },
 	} {
 		job := batch(1, [2]int64{0, 1000}, [2]int64{5000, 5500})
 		change(&job)
@@ -322,6 +338,17 @@ func TestATooLargeBatchIsPlannedAgainFromItsRanges(t *testing.T) {
 		{DurationMS: 1000, Parts: []audio.RecognitionPart{{StartMS: 0, EndMS: 1000, SourceStartMS: 4000, SourceEndMS: 5000}}},
 	}
 	if !reflect.DeepEqual(replacement, want) {
+		t.Fatalf("replacement: %+v", replacement)
+	}
+	// The pauses stay those of the job.
+	job.MaximumPauseMS = 600
+	if replacement = job.replan(3000); len(replacement) != 0 {
+		t.Fatalf("not smaller than the batch: %+v", replacement)
+	}
+	job = batch(1, [2]int64{0, 500}, [2]int64{4000, 4500}, [2]int64{9000, 9500})
+	job.MaximumPauseMS = 600
+	job.DurationMS = 2700
+	if replacement = job.replan(1600); len(replacement) != 2 || replacement[0].DurationMS != 1600 {
 		t.Fatalf("replacement: %+v", replacement)
 	}
 }

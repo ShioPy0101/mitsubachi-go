@@ -7,7 +7,7 @@ import (
 )
 
 func recording(id int64, lengths ...int64) Recording {
-	r := Recording{ID: id}
+	r := Recording{ID: id, Pauses: MaximumPauseMS}
 	var at int64
 	for _, length := range lengths {
 		r.Ranges = append(r.Ranges, [2]int64{at, at + length})
@@ -49,8 +49,9 @@ func TestPackRecordingsFitsWholeRecordingsWhateverTheirOrder(t *testing.T) {
 }
 
 func TestPackRecordingsCutsAtAPauseOnlyWhenItSavesARequest(t *testing.T) {
-	// Three recordings of 6 s fit no two together; end to end they need two.
-	six := []int64{1500, 1500, 1500, 750}
+	// Three recordings of 6 s, pauses included, fit no two together; end to end
+	// they need two.
+	six := []int64{750, 750, 750, 750}
 	got := PackRecordings([]Recording{recording(1, six...), recording(2, six...), recording(3, six...)}, 10_000, 20, 250)
 	if want := [][]int64{{1, 2}, {2, 3}}; !reflect.DeepEqual(ids(got), want) {
 		t.Fatalf("requests %v, want %v", ids(got), want)
@@ -74,10 +75,10 @@ func TestPackRecordingsKeepsEveryRangeWithinTheLimits(t *testing.T) {
 		recordings := make([]Recording, 1+random.Intn(8))
 		separate := 0
 		for i := range recordings {
-			recordings[i].ID = int64(i + 1)
+			recordings[i].ID, recordings[i].Pauses = int64(i+1), []PauseLimit{0, PauseMS, 600, MaximumPauseMS}[random.Intn(4)]
 			var at int64
 			for range 1 + random.Intn(12) {
-				at += int64(random.Intn(600))
+				at += int64(random.Intn(1500))
 				if n := len(recordings[i].Ranges); n > 0 && at == recordings[i].Ranges[n-1][1] {
 					at++
 				}
@@ -85,7 +86,7 @@ func TestPackRecordingsKeepsEveryRangeWithinTheLimits(t *testing.T) {
 				recordings[i].Ranges = append(recordings[i].Ranges, [2]int64{at, at + length})
 				at += length
 			}
-			separate += len(PlanRecognitionBatches(recordings[i].Ranges, maximum))
+			separate += len(PlanRecognitionBatches(recordings[i].Ranges, maximum, recordings[i].Pauses))
 		}
 		requests := PackRecordings(recordings, maximum, limit, 250)
 		if len(requests) > separate {
@@ -107,7 +108,7 @@ func TestPackRecordingsKeepsEveryRangeWithinTheLimits(t *testing.T) {
 				var end, source int64
 				for _, part := range batch.Parts {
 					gap := part.StartMS - end
-					if gap != 0 && (gap != PauseMS || end == 0 || part.SourceStartMS-source < PauseMS) ||
+					if (end == 0 && gap != 0) || (end > 0 && gap != recordings[batch.Recording-1].Pauses.Pause(part.SourceStartMS-source)) ||
 						part.EndMS-part.StartMS != part.SourceEndMS-part.SourceStartMS || part.EndMS <= part.StartMS {
 						t.Fatalf("round %d: invalid part %+v", round, part)
 					}

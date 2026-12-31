@@ -37,6 +37,8 @@ type SplitOptions struct {
 	// will be sent in, planned from the recognition ranges and sent with the
 	// completion. A Ruby that plans them itself does not ask.
 	PlanTranscription bool `json:"plan_transcription"`
+	// MaximumPauseMS is the longest silence put between two ranges in them.
+	MaximumPauseMS audio.PauseLimit `json:"maximum_pause_ms"`
 	// DeferMaterials allows the segments to be sent as candidates, without
 	// files: the review of the transcript then says which of them one
 	// announcement was cut into, and the files are made after it (see
@@ -229,7 +231,7 @@ func (w Worker) process(ctx context.Context, job Job) error {
 	}
 	job.Metrics = metrics
 	if job.SplitOptions != nil && job.SplitOptions.PlanTranscription {
-		job.Batches = planBatches(plan.Recognition, w.BatchMS)
+		job.Batches = planBatches(plan.Recognition, w.BatchMS, job.SplitOptions.MaximumPauseMS)
 	}
 	if len(plan.Intervals) > 0 {
 		if err := w.Queue.Generating(ctx, job); err != nil {
@@ -264,7 +266,7 @@ func (w Worker) process(ctx context.Context, job Job) error {
 
 // planBatches plans the transcription requests of the recording; an empty,
 // non-nil list says there is nothing to send.
-func planBatches(recognition []audio.Interval, batchMS int64) []audio.RecognitionBatch {
+func planBatches(recognition []audio.Interval, batchMS int64, pauses audio.PauseLimit) []audio.RecognitionBatch {
 	if batchMS <= 0 {
 		batchMS = DefaultBatchMS
 	}
@@ -274,7 +276,7 @@ func planBatches(recognition []audio.Interval, batchMS int64) []audio.Recognitio
 			ranges = append(ranges, [2]int64{start, end})
 		}
 	}
-	batches := audio.PlanRecognitionBatches(ranges, batchMS)
+	batches := audio.PlanRecognitionBatches(ranges, batchMS, pauses)
 	if batches == nil {
 		batches = []audio.RecognitionBatch{}
 	}

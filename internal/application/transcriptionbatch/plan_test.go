@@ -71,7 +71,7 @@ func submissionOf(id, organization int64, lengths ...int64) Submission {
 	submission := Submission{ID: id, OrganizationID: organization, RequestMaxAudioMS: 3_599_000, RequestMaxRecordings: 20}
 	for i, length := range lengths {
 		submission.Recordings = append(submission.Recordings, SubmissionRecording{JobID: id*100 + int64(i), AudioSpeed: 1,
-			Batches: []SubmissionBatch{{ID: id*1000 + int64(i), RecognitionBatch: audio.PlanRecognitionBatches([][2]int64{{0, length}}, maximumPlanMS)[0]}}})
+			Batches: []SubmissionBatch{{ID: id*1000 + int64(i), RecognitionBatch: audio.PlanRecognitionBatches([][2]int64{{0, length}}, maximumPlanMS, 0)[0]}}})
 	}
 	return submission
 }
@@ -102,6 +102,25 @@ func TestPlanUsesThePolicyLimitsAndNeverMixesSpeeds(t *testing.T) {
 	submission.Recordings[1].AudioSpeed = 1.5
 	if got, want := groupedJobs(Worker{}.plan(t.Context(), submission)), [][]int64{{100, 102}, {103}, {101}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("groups %v, want %v", got, want)
+	}
+}
+
+// Recordings started before and after the setting changed can share a request:
+// each keeps the pauses it was started with.
+func TestPlanKeepsThePauseLimitOfEachRecording(t *testing.T) {
+	submission := submissionOf(1, 1, 5000, 5000, 5000)
+	for i, limit := range []audio.PauseLimit{0, 600, 1000} {
+		submission.Recordings[i].MaximumPauseMS = limit
+		submission.Recordings[i].Batches[0].RecognitionBatch = audio.PlanRecognitionBatches([][2]int64{{0, 1000}, {4000, 5000}}, maximumPlanMS, limit)[0]
+	}
+	plan := Worker{}.plan(t.Context(), submission)
+	if len(plan.Groups) != 1 || len(plan.Groups[0]) != 3 {
+		t.Fatalf("plan %+v", plan)
+	}
+	for i, want := range []int64{2250, 2600, 3000} {
+		if got := plan.Groups[0][i]; got.DurationMS != want {
+			t.Errorf("recording %d: %+v, want %d ms", got.JobID, got, want)
+		}
 	}
 }
 

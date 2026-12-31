@@ -27,6 +27,7 @@ type Job struct {
 	MembershipID   int64                   `json:"membership_id"`
 	DurationMS     int64                   `json:"duration_ms"`
 	AudioSpeed     audio.PlaybackSpeed     `json:"audio_speed"`
+	MaximumPauseMS audio.PauseLimit        `json:"maximum_pause_ms"`
 	Token          string                  `json:"lease_token"`
 	Attempt        int                     `json:"attempt"`
 	SourcePath     string                  `json:"source_path"`
@@ -537,15 +538,15 @@ func audible(activity []Activity) bool {
 }
 
 // validateJob checks Go's own plan as Ruby stored it: ranges of one source,
-// in order on the batch's timeline from 0, back to back or audio.PauseMS
-// apart.
+// in order on the batch's timeline from 0, back to back or with a pause that
+// job.plannedPause knows.
 func validateJob(job Job) error {
-	if !job.AudioSpeed.Valid() || job.DurationMS <= 0 || job.DurationMS >= MaximumMS || len(job.Parts) == 0 || job.SourcePath == "" {
+	if !job.AudioSpeed.Valid() || !job.MaximumPauseMS.Valid() || job.DurationMS <= 0 || job.DurationMS >= MaximumMS || len(job.Parts) == 0 || job.SourcePath == "" {
 		return errors.New("invalid transcription batch duration")
 	}
 	var end, source int64
 	for _, part := range job.Parts {
-		if gap := part.StartMS - end; (gap != 0 && (gap != audio.PauseMS || end == 0 || part.SourceStartMS-source < audio.PauseMS)) || part.EndMS <= part.StartMS || part.SourceStartMS < source ||
+		if gap := part.StartMS - end; (gap != 0 && (end == 0 || !job.plannedPause(gap, part.SourceStartMS-source))) || part.EndMS <= part.StartMS || part.SourceStartMS < source ||
 			part.SourceEndMS-part.SourceStartMS != part.EndMS-part.StartMS {
 			return errors.New("invalid transcription batch part")
 		}
@@ -555,6 +556,13 @@ func validateJob(job Job) error {
 		return errors.New("invalid transcription batch end")
 	}
 	return nil
+}
+
+// plannedPause reports whether a plan puts pause between two ranges that are
+// gap apart in the source. A worker that does not know the job's limit puts
+// audio.PauseMS wherever there is one; its plans may still be waiting.
+func (job Job) plannedPause(pause, gap int64) bool {
+	return gap >= audio.PauseMS && (pause == job.MaximumPauseMS.Pause(gap) || pause == audio.PauseMS)
 }
 
 // gatewayFailure applies the shared classes (audioanalysis.QuotaWait,
