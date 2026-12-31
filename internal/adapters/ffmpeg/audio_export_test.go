@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -230,11 +231,11 @@ func TestExportMakesTheChosenChannels(t *testing.T) {
 	defer cancel()
 	// lavfi sine peaks at 1/8: the channels peak at 0.2, 0.4, 0.1, 0.1, 0.1, 0.1.
 	levels := []string{"1.6", "3.2", "0.8", "0.8", "0.8", "0.8"}
-	fixture := func(t *testing.T, layout string, channels int) (string, audio.Metadata) {
+	fixture := func(t *testing.T, layout string, levels []string) (string, audio.Metadata) {
 		src := filepath.Join(t.TempDir(), "source.wav")
 		filter := "pan=" + layout
-		for i := range channels {
-			filter += fmt.Sprintf("|c%d=%s*c0", i, levels[i])
+		for i, level := range levels {
+			filter += fmt.Sprintf("|c%d=%s*c0", i, level)
 		}
 		if data, err := exec.CommandContext(ctx, ff, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
 			"-af", filter, "-c:a", "pcm_s16le", src).CombinedOutput(); err != nil {
@@ -293,7 +294,7 @@ func TestExportMakesTheChosenChannels(t *testing.T) {
 		{"surround right", "5.1", 6, 0, ExportChannels{"mono", "right"}, []float64{0.4}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			src, meta := fixture(t, c.layout, c.channels)
+			src, meta := fixture(t, c.layout, levels[:c.channels])
 			peaks := export(t, src, meta, c.gain, c.mix)
 			if len(peaks) != len(c.want) {
 				t.Fatalf("channels %v, want %v", peaks, c.want)
@@ -306,12 +307,31 @@ func TestExportMakesTheChosenChannels(t *testing.T) {
 		})
 	}
 	t.Run("surround to stereo does not clip", func(t *testing.T) {
-		src, meta := fixture(t, "5.1", 6)
+		src, meta := fixture(t, "5.1", levels)
 		peaks := export(t, src, meta, 0, ExportChannels{"stereo", "both"})
 		if len(peaks) != 2 || peaks[0] <= 0 || peaks[1] <= peaks[0] || peaks[1] > 0.42 {
 			t.Fatalf("peaks %.3f", peaks)
 		}
 	})
+	// The loudest case: every channel plays the same sound. Each peaks at 0.5,
+	// and the gain is the one that brings that to -1 dBFS (0.891), which the
+	// frontend asks for with the automatic volume.
+	for layout, channels := range map[string]int{"5.1": 6, "5.1(side)": 6, "7.1": 8} {
+		t.Run(layout+" to stereo with automatic volume does not clip", func(t *testing.T) {
+			src, meta := fixture(t, layout, slices.Repeat([]string{"4"}, channels))
+			for gain, limit := range map[float64]float64{0: 0.5, 5.02: 0.891} {
+				peaks := export(t, src, meta, gain, ExportChannels{"stereo", "both"})
+				if len(peaks) != 2 {
+					t.Fatalf("channels %v", peaks)
+				}
+				for _, peak := range peaks {
+					if math.Abs(peak-limit) > 0.02 {
+						t.Fatalf("gain %.2f: peaks %.3f, want %.3f", gain, peaks, limit)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestExportChannelsRefuseWhatHasNoMeaning(t *testing.T) {
