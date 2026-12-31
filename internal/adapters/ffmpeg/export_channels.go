@@ -68,7 +68,11 @@ func (c ExportChannels) filter(source audio.Metadata) string {
 		if source.Channels == 2 {
 			return ""
 		}
-		return "aformat=channel_layouts=stereo"
+		// FFmpeg only keeps the mix of several channels within full scale while it
+		// works on integers. A gain after it makes it work on floats, where the
+		// same mix comes out up to 7.7 dB louder (5.1) than the channels the gain
+		// was measured on. rematrix_maxval holds the limit for either.
+		return "aresample=rematrix_maxval=1,aformat=channel_layouts=stereo"
 	}
 	// The average of every channel, as the waveform and the automatic volume
 	// of the playback screen measure it. A sum would clip.
