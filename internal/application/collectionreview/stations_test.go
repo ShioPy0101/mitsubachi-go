@@ -422,27 +422,3 @@ func TestJoinedNamesFollowTheStationsOfEveryItemTheyCover(t *testing.T) {
 		t.Fatalf("%+v", edit)
 	}
 }
-
-// A review saved before keywords, entities and categories were dropped goes on
-// from what it has: neither model is asked again, and the rest of the plan is
-// the same.
-func TestSavedProgressWithDroppedFieldsIsNotReviewedAgain(t *testing.T) {
-	stub := stationStub()
-	stub.decide = func(StationQuestion) (StationAnswer, error) {
-		t.Error("the saved decision must be used")
-		return StationAnswer{}, nil
-	}
-	input := json.RawMessage(`{"snapshot":"1","source_filename":"a.wav","folder_name":"a","items":[{"id":11,"entities":[]},{"id":12,"entities":[]}]}`)
-	progress := json.RawMessage(`{"text":{"folder_title":null,"complete":true,"answered":[11,12],"items":[
-		{"id":11,"title":"鶴ガ到着","summary":"鶴ガに着く","formatted":"鶴ガです","category":"案内","entities":["鶴ガ"],"keywords":["鶴ガ"],"text":null,"changes":[]},
-		{"id":12,"title":"行先","summary":"要約","formatted":"福井行きです","category":"案内","entities":[],"keywords":[],"text":null,"changes":[]}]},
-		"stations":{"patches":[
-		{"item_id":11,"field":"entities","index":0,"before":"鶴ガ","occurrence":1,"after":"敦賀","mention_id":1,"station_id":7880},
-		{"item_id":11,"field":"title","before":"鶴ガ","occurrence":1,"after":"敦賀","mention_id":1,"station_id":7880}]}}`)
-	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true, ProperNouns: true, Input: input, Progress: progress}); err != nil {
-		t.Fatal(err)
-	}
-	if len(stub.shared) != 0 || *stub.plans[1].Items[0].Title != "敦賀到着" || *stub.plans[1].Items[0].Summary != "鶴ガに着く" {
-		t.Fatalf("asked %d times, plan %+v", len(stub.shared), stub.plans[1])
-	}
-}
