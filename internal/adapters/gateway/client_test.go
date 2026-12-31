@@ -395,6 +395,15 @@ func TestDecideStationsSendsTheWholeResultAndKeepsSearchFailuresRetryable(t *tes
 		body != strings.TrimSuffix(want, "}")+`,"tagging":{"tags":[{"id":5,"name":"車内放送"}],"items":[]}}` {
 		t.Fatalf("body %s answer %+v %v", body, answer, err)
 	}
+	question.Tagging = nil
+
+	question.Placement = &collectionreview.Placement{Folders: []collectionreview.Folder{{ID: 5, Path: []string{"仕事", "会議"}}}, Items: []collectionreview.TagItem{}}
+	reply = `{"skipped":null,"decisions":[],"patches":[],"placements":[{"item_id":1,"folder_id":null}]}`
+	answer, err = client.DecideStations(t.Context(), question)
+	if err != nil || answer.Placements == nil || *(*answer.Placements)[0].ItemID != 1 || (*answer.Placements)[0].ID != nil ||
+		body != strings.TrimSuffix(want, "}")+`,"placement":{"folders":[{"id":5,"path":["仕事","会議"]}],"whole":false,"items":[]}}` {
+		t.Fatalf("body %s answer %+v %v", body, answer, err)
+	}
 
 	for code, transient := range map[string]bool{"station_search_failed": true, "station_index_not_configured": false} {
 		class := map[bool]string{true: "network", false: "internal"}[transient]

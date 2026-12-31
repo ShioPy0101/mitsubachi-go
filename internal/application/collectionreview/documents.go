@@ -543,6 +543,7 @@ func (m *member) result() Result {
 	final.ProperNounsDecided = m.progress.Stations.decided()
 	final = m.progress.Stations.patched(m.input, final, m.left)
 	final.Tags = m.selectedTags()
+	final.Placements = m.selectedFolders()
 	m.left.add("item_kept_unchanged", missing)
 	if len(m.left) > 0 {
 		args := []any{"collection_review_id", m.job.ID}

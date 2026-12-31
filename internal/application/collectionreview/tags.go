@@ -49,9 +49,11 @@ func (m *member) offersTags() bool { return m.input.Tags != nil && len(*m.input.
 // Gateway does the same for a recording whose names need no decision. Here it
 // matters when the Gateway itself cannot answer. A quota wait is still waited
 // for, and a review that was interrupted is taken up again.
+//
+// Folders are not left out like this: the member chose to have the files placed.
 func (m *member) tagsAlone(ctx context.Context, err error) bool {
 	_, wait := audioanalysis.QuotaWait(err, time.Now())
-	return len(m.progress.Text.Mentions) == 0 && !wait && ctx.Err() == nil
+	return len(m.progress.Text.Mentions) == 0 && !m.offersFolders() && !wait && ctx.Err() == nil
 }
 
 // tagging returns what the Gateway needs to select tags, or nil where Rails
@@ -60,15 +62,20 @@ func (m *member) tagging(mentioned map[int64]bool) *Tagging {
 	if m.input.Tags == nil {
 		return nil
 	}
-	tagging := &Tagging{Tags: *m.input.Tags, Items: []TagItem{}}
+	return &Tagging{Tags: *m.input.Tags, Items: m.unmentioned(mentioned)}
+}
+
+// unmentioned are the materials without station names, which the question's own items lack.
+func (m *member) unmentioned(mentioned map[int64]bool) []TagItem {
+	items := []TagItem{}
 	edits := editsByID(m.progress.Text.Items)
 	for _, item := range m.input.Items {
 		if !mentioned[item.ID] {
 			edit := edits[item.ID]
-			tagging.Items = append(tagging.Items, TagItem{ID: item.ID, Title: edit.Title, Text: correctedText(item, edit)})
+			items = append(items, TagItem{ID: item.ID, Title: edit.Title, Text: correctedText(item, edit)})
 		}
 	}
-	return tagging
+	return items
 }
 
 // selectedTags are the tags of the plan: those the Gateway selected among what
