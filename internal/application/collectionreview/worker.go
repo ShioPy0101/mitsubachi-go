@@ -65,6 +65,8 @@ type Input struct {
 	// Tags are the organization's tags. Nil: its policy does not tag
 	// automatically. Empty: it does, and there is no tag yet.
 	Tags *[]Tag `json:"tags,omitempty"`
+	// Placement is nil unless the files are to be placed by their content.
+	Placement *Placement `json:"placement,omitempty"`
 }
 
 type Change struct {
@@ -126,8 +128,10 @@ type Result struct {
 	// text model's result is a step of its own in the history.
 	ProperNounsDecided bool `json:"proper_nouns_decided,omitempty"`
 	// Tags are those selected for the materials; nil when none were asked about.
-	Tags  *[]SelectedTag `json:"tags,omitempty"`
-	Usage *Usage         `json:"usage,omitempty"`
+	Tags *[]SelectedTag `json:"tags,omitempty"`
+	// Placements are the folders selected for the files; nil when none were asked about.
+	Placements *[]SelectedFolder `json:"placements,omitempty"`
+	Usage      *Usage            `json:"usage,omitempty"`
 }
 
 type GroupContext struct {

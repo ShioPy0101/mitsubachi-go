@@ -55,6 +55,7 @@ type StationQuestion struct {
 	Mentions        []StationMention `json:"mentions"`
 	Coreferences    []Coreference    `json:"coreference_candidates,omitempty"`
 	Tagging         *Tagging         `json:"tagging,omitempty"`
+	Placement       *Placement       `json:"placement,omitempty"`
 	Joined          []JoinedNames    `json:"joined,omitempty"`
 }
 
@@ -120,6 +121,8 @@ type StationProgress struct {
 	Patches   []Patch           `json:"patches,omitempty"`
 	// Tags is nil when the Gateway asked the model about no tag.
 	Tags *[]SelectedTag `json:"tags,omitempty"`
+	// Placements is nil when the Gateway was asked about no folder.
+	Placements *[]SelectedFolder `json:"placements,omitempty"`
 }
 
 const (
@@ -225,13 +228,13 @@ func (m *member) routes() []Route {
 
 // skipStations finishes the second stage where there is nothing to decide:
 // the policy of the job leaves it out, or the recording names no station and
-// the organization has no tag to select. Whether names that were found need
+// the organization has no tag or folder to select. Whether names that were found need
 // the decision model, only the Gateway can tell.
 func (m *member) skipStations() {
 	switch {
 	case !m.job.ProperNouns:
 		m.progress.Stations = &StationProgress{Skipped: skippedDisabled}
-	case len(m.progress.Text.Mentions) == 0 && !m.offersTags():
+	case len(m.progress.Text.Mentions) == 0 && !m.offersTags() && !m.offersFolders():
 		m.progress.Stations = &StationProgress{Skipped: skippedNoNames}
 	}
 }
@@ -260,6 +263,7 @@ func (m *member) stationQuestion() StationQuestion {
 			Entities: append([]string{}, edit.Entities...), Keywords: append([]string{}, edit.Keywords...)})
 	}
 	question.Tagging = m.tagging(mentioned)
+	question.Placement = m.placement(mentioned)
 	question.Joined = m.joinedNames(edits, mentioned)
 	return question
 }
