@@ -492,7 +492,7 @@ func composeSpans(base string, first, second []span) []span {
 // where they belong: each Before is found once in the base after the change
 // before it. Rails lays them over the timed words by that rule. Text around a
 // name is added until it is so.
-func spanChanges(base string, spans []span, reason func(span) string) []Change {
+func spanChanges(base string, spans []span) []Change {
 	var changes []Change
 	cursor := 0
 	for i := 0; i < len(spans); i++ {
@@ -500,7 +500,6 @@ func spanChanges(base string, spans []span, reason func(span) string) []Change {
 		if base[s.from:s.to] == s.after {
 			continue
 		}
-		note := reason(s)
 		for {
 			before := base[s.from:s.to]
 			if strings.Index(base[cursor:], before) == s.from-cursor && !strings.Contains(base[s.to:], before) {
@@ -531,14 +530,11 @@ func spanChanges(base string, spans []span, reason func(span) string) []Change {
 			// Joined changes can cancel each other out.
 			continue
 		}
-		changes = append(changes, Change{Before: base[s.from:s.to], After: s.after, Reason: note})
+		changes = append(changes, Change{Before: base[s.from:s.to], After: s.after})
 		cursor = s.to
 	}
 	return changes
 }
-
-// stationReason is the reason recorded with a change that names a station.
-const stationReason = "駅名データベースの候補から、発音・経路・文脈をもとに選択"
 
 // patched applies the decided patches to the text model's result. The
 // result's texts and names were all written from the same transcript,
@@ -593,14 +589,7 @@ func (s *StationProgress) patched(input Input, result Result, left Left) Result 
 			first := changeSpans(base, edit.Changes)
 			second := patchSpans(replaceSpans(base, first), patches, left)
 			spans := composeSpans(base, first, second)
-			changes := spanChanges(base, spans, func(s span) string {
-				for n, original := range first {
-					if original == s {
-						return edit.Changes[n].Reason
-					}
-				}
-				return stationReason
-			})
+			changes := spanChanges(base, spans)
 			edit.Changes, edit.Text = changes, nil
 			if len(changes) > 0 {
 				text := replaceSpans(base, spans)

@@ -28,7 +28,7 @@ func stationStub() *groupStub {
 				edit := Edit{ID: item.ID, Title: ptr("行先案内"), Summary: ptr("要約"), Formatted: ptr(item.Raw)}
 				if strings.Contains(item.Raw, "鶴ガ") {
 					edit = Edit{ID: item.ID, Title: ptr("鶴ガ到着"), Summary: ptr("鶴ガに着く"), Formatted: ptr("次は鶴ガです。"),
-						Changes: []Change{{Before: "つぎ", After: "次", Reason: "表記"}}}
+						Changes: []Change{{Before: "つぎ", After: "次"}}}
 					returned.Mentions = append(returned.Mentions, StationMention{ItemID: item.ID, Text: "鶴ガ", Reading: ptr("つるが"), Role: "next_stop", Route: number(1)})
 				} else {
 					returned.Mentions = append(returned.Mentions, StationMention{ItemID: item.ID, Text: "福井", Role: "destination", Route: number(1)})
@@ -84,7 +84,7 @@ func TestDecidedStationNamesReachEveryPartOfThePlan(t *testing.T) {
 		t.Fatalf("text model's result: %+v", plan.Items)
 	}
 	// Both stages' corrections are changes of the original transcript.
-	if len(item.Changes) != 2 || item.Changes[0].Reason != "表記" || item.Changes[1].Before != "鶴ガ" || item.Changes[1].After != "敦賀" {
+	if len(item.Changes) != 2 || item.Changes[0] != (Change{Before: "つぎ", After: "次"}) || item.Changes[1].Before != "鶴ガ" || item.Changes[1].After != "敦賀" {
 		t.Fatalf("changes: %+v", item.Changes)
 	}
 	// The name is the text model's; the checkpoint keeps its result as it was.
@@ -327,13 +327,13 @@ func TestAWrongStationOfTheTextModelBecomesOneChangeOfTheTranscript(t *testing.T
 	base := "次は鶴ガ、鶴ガです。"
 	first := []Change{{Before: "次は鶴ガ", After: "次は鶴見"}}
 	spans := composeSpans(base, changeSpans(base, first), []span{{len("次は"), len("次は鶴見"), "敦賀"}})
-	changes := spanChanges(base, spans, func(span) string { return "r" })
+	changes := spanChanges(base, spans)
 	if len(changes) != 1 || changes[0].Before != "次は鶴ガ" || changes[0].After != "次は敦賀" {
 		t.Fatalf("%+v", changes)
 	}
 	// Changing a name back leaves no change at all.
 	back := composeSpans("鶴見です", []span{{0, len("鶴見"), "敦賀"}}, []span{{0, len("敦賀"), "鶴見"}})
-	if got := spanChanges("鶴見です", back, func(span) string { return "" }); len(got) != 0 {
+	if got := spanChanges("鶴見です", back); len(got) != 0 {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -378,7 +378,7 @@ func TestComposedChangesAlwaysDescribeTheFinalText(t *testing.T) {
 		if got := replaceSpans(base, spans); got != final {
 			t.Fatalf("round %d: %q -> %q -> %q, composed %q %+v", round, base, first, final, got, spans)
 		}
-		changes := spanChanges(base, spans, func(span) string { return "" })
+		changes := spanChanges(base, spans)
 		var rails strings.Builder
 		cursor := 0
 		for _, change := range changes {
