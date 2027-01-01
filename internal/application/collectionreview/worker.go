@@ -77,7 +77,6 @@ type Input struct {
 type Change struct {
 	Before string `json:"before"`
 	After  string `json:"after"`
-	Reason string `json:"reason"`
 }
 
 type Edit struct {

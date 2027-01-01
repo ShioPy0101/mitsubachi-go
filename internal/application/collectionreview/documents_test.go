@@ -161,7 +161,7 @@ func answer(stage string, documents []Document) (DocumentsResult, error) {
 		for _, item := range document.Items {
 			edit := Edit{ID: item.ID, Title: ptr("題"), Summary: ptr("要約"), Formatted: ptr("本文")}
 			if item.Raw == "新徳です" {
-				edit.Changes = []Change{{Before: "新徳", After: "新得", Reason: "地名"}}
+				edit.Changes = []Change{{Before: "新徳", After: "新得"}}
 			}
 			returned.Items = append(returned.Items, edit)
 		}
@@ -274,7 +274,7 @@ func TestUnusableValuesAreLeftOutWithoutFailingTheReview(t *testing.T) {
 				item := &result.Documents[i].Items[0]
 				item.Summary, item.Formatted = nil, nil
 				item.Title = ptr("../x: 名前?")
-				item.Changes = []Change{{Before: "存在しない", After: "x", Reason: "r"}}
+				item.Changes = []Change{{Before: "存在しない", After: "x"}}
 				unlisted := int64(999)
 				result.Documents[i].DestinationID = &unlisted
 				result.Documents[i].Folder = ptr(" a/b ")
@@ -699,7 +699,7 @@ func TestTheSentencesReachThePlanAsTheModelWroteThem(t *testing.T) {
 	var returned DocumentResult
 	if err := json.Unmarshal([]byte(`{"document_id":1,"items":[
 		{"id":1,"formatted":"次は鶴ガです\n出口は右です","sentences":["次は鶴ガです","出口は右です"],"starts_sentence":true,
-		 "changes":[{"before":"どこにもない","after":"語","reason":"誤り"}]},
+		 "changes":[{"before":"どこにもない","after":"語"}]},
 		{"id":2,"formatted":"続きです","sentences":["続きです"],"starts_sentence":false,"changes":[]}]}`), &returned); err != nil {
 		t.Fatal(err)
 	}
@@ -738,7 +738,7 @@ func TestADeclaredChangeThatCouldNotBePlacedDoesNotCostTheSentences(t *testing.T
 	m := &member{job: &Job{ID: 1}, input: Input{Items: []Item{item}}, left: Left{}}
 	formatted := strings.Join(sentences, "\n")
 	m.accept(Document{ID: 1, Items: m.input.Items}, DocumentResult{ID: 1, Items: []Edit{{ID: 1, Sentences: sentences, Formatted: &formatted,
-		Changes: []Change{{Before: "お降りなさい", After: "お降りの際", Reason: "誤認識"}}}}}, "model")
+		Changes: []Change{{Before: "お降りなさい", After: "お降りの際"}}}}}, "model")
 	edit := m.progress.Text.Items[0]
 	// The change was not applied, so it is not in the formatted text either.
 	if edit.Text != nil || *edit.Formatted != item.Raw || !slices.Equal(edit.Sentences, sentences) || m.left["change_not_applicable"] != 1 || m.left["sentences_differ_from_text"] != 0 {
@@ -749,7 +749,7 @@ func TestADeclaredChangeThatCouldNotBePlacedDoesNotCostTheSentences(t *testing.T
 func TestSentencesThatAreNotTheTextAreLeftOutAlone(t *testing.T) {
 	starts := false
 	item := Item{ID: 1, Position: 1, EndMS: 1000, Raw: "次は新徳です。出口は右です。次は終点です。"}
-	changes := []Change{{Before: "新徳", After: "新得", Reason: "地名"}}
+	changes := []Change{{Before: "新徳", After: "新得"}}
 	text := "次は新得です。出口は右です。次は終点です。"
 	for name, c := range map[string]struct {
 		sentences []string

@@ -14,7 +14,7 @@ func TestValidateRequiresMatchingIDsAndEvidence(t *testing.T) {
 	title := "新得到着案内"
 	text := "次は新得です。"
 	input := Input{Items: []Item{{ID: 41, Raw: "次は新徳です。"}, {ID: 42, Raw: "運賃の案内"}}}
-	edit := Edit{ID: 41, Title: &title, Text: &text, Changes: []Change{{Before: "新徳", After: "新得", Reason: "別区間の行先と一致"}}}
+	edit := Edit{ID: 41, Title: &title, Text: &text, Changes: []Change{{Before: "新徳", After: "新得"}}}
 
 	t.Run("keeps unedited items and context evidence", func(t *testing.T) {
 		out := Result{Items: []Edit{edit, {ID: 42}}, Context: &GroupContext{
@@ -34,7 +34,7 @@ func TestValidateRequiresMatchingIDsAndEvidence(t *testing.T) {
 			{Items: []Edit{edit, edit}},
 			{Items: []Edit{edit, {ID: 999}}},
 			{Items: []Edit{{ID: 41, Title: &invalidTitle}, {ID: 42}}},
-			{Items: []Edit{{ID: 41, Text: &text, Changes: []Change{{Before: "架空", After: "新得", Reason: "推定"}}}, {ID: 42}}},
+			{Items: []Edit{{ID: 41, Text: &text, Changes: []Change{{Before: "架空", After: "新得"}}}, {ID: 42}}},
 		} {
 			if err := Validate(input, out); err == nil {
 				t.Fatal("invalid plan was accepted")
@@ -52,7 +52,7 @@ func TestValidateKeepsEachEditInsideItsCorrectedSegment(t *testing.T) {
 		{ID: 42, Raw: "新得から発車します。乗り換えは不要です。"},
 	}}
 	edit := Edit{ID: 41, Text: &revised, Changes: []Change{
-		{Before: "新徳", After: "新得", Reason: "次の区間の発車駅と一致"},
+		{Before: "新徳", After: "新得"},
 	}}
 	if err := Validate(input, Result{Items: []Edit{edit, {ID: 42}}}); err != nil {
 		t.Fatal(err)
