@@ -33,11 +33,10 @@ type Item struct {
 	Raw      string `json:"raw"`
 	// TranscriptMissing tells that part of the item's audio has no transcript
 	// (which is not silence), so that nothing is made up for it.
-	TranscriptMissing bool     `json:"transcript_missing,omitempty"`
-	Corrected         *string  `json:"corrected"`
-	Formatted         *string  `json:"formatted"`
-	ProposedFilename  *string  `json:"proposed_filename"`
-	Entities          []string `json:"entities"`
+	TranscriptMissing bool    `json:"transcript_missing,omitempty"`
+	Corrected         *string `json:"corrected"`
+	Formatted         *string `json:"formatted"`
+	ProposedFilename  *string `json:"proposed_filename"`
 	// MayContinue marks an item cut off the one before it at a silence short
 	// enough to lie inside one announcement (audio.ContinuationSilence): the
 	// review says whether it does. SilenceMS is that silence in the source.
@@ -82,12 +81,9 @@ type Change struct {
 }
 
 type Edit struct {
-	Category  *string  `json:"category,omitempty"`
-	Entities  []string `json:"entities,omitempty"`
-	Keywords  []string `json:"keywords,omitempty"`
-	Summary   *string  `json:"summary,omitempty"`
-	Formatted *string  `json:"formatted,omitempty"`
-	ID        int64    `json:"id"`
+	Summary   *string `json:"summary,omitempty"`
+	Formatted *string `json:"formatted,omitempty"`
+	ID        int64   `json:"id"`
 	// Model is the model whose answer named and summarized the item; empty
 	// for an item that kept its name and text.
 	Model string  `json:"model,omitempty"`

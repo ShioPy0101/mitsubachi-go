@@ -368,7 +368,7 @@ func TestDecideStationsSendsTheWholeResultAndKeepsSearchFailuresRetryable(t *tes
 	defer server.Close()
 	origin, _ := url.Parse(server.URL)
 	client := &Client{origin: origin, http: server.Client()}
-	question := collectionreview.StationQuestion{ID: 7, Items: []collectionreview.StationItem{{ID: 1, Text: "鶴ガです", Entities: []string{}, Keywords: []string{}}},
+	question := collectionreview.StationQuestion{ID: 7, Items: []collectionreview.StationItem{{ID: 1, Text: "鶴ガです"}},
 		Mentions: []collectionreview.StationMention{{ID: 1, ItemID: 1, Text: "鶴ガ", Role: "next_stop"}}}
 	answer, err := client.DecideStations(t.Context(), question)
 	if err != nil || path != "/v1/station-decisions" || answer.Model != "gemini-decision-2" || answer.Usage.InputTokens != 5 || answer.Skipped != "" ||
@@ -376,7 +376,7 @@ func TestDecideStationsSendsTheWholeResultAndKeepsSearchFailuresRetryable(t *tes
 		t.Fatalf("%s %+v %v", path, answer, err)
 	}
 	// The Gateway requires every field, null when there is no value.
-	want := `{"document_id":7,"folder_title":null,"document_summary":null,"items":[{"id":1,"text":"鶴ガです","title":null,"summary":null,"formatted":null,"entities":[],"keywords":[]}],` +
+	want := `{"document_id":7,"folder_title":null,"document_summary":null,"items":[{"id":1,"text":"鶴ガです","title":null,"summary":null,"formatted":null}],` +
 		`"mentions":[{"id":1,"item_id":1,"text":"鶴ガ","original":null,"reading":null,"role":"next_stop","route":null}]}`
 	if body != want || answer.Tags != nil {
 		t.Fatalf("body %s", body)
