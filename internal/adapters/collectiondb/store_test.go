@@ -491,7 +491,7 @@ func TestCollectionQueue(t *testing.T) {
 	}
 	var recorded string
 	if err := pool.QueryRow(ctx, `SELECT string_agg(concat_ws(' ', details->>'stage', details->>'gateway_request_id', details->'computation'->>'name',
-		details->'computation'->>'outcome', details->>'request', details->'computation' ? 'request', details ? 'provider_posts'), '|' ORDER BY id)
+		details->'computation'->>'outcome', details->>'request', details->'computation' ? 'request', details ? 'provider_posts'), '|' ORDER BY details->'computation'->>'name')
 		FROM ai_audit_events WHERE audio_job_id=1 AND organization_id=7 AND event='computation'`).Scan(&recorded); err != nil ||
 		recorded != `station_names request-id route_hints succeeded f f|station_names request-id station_correction failed {"text":1} f f` {
 		t.Fatalf("computation audit: %q %v", recorded, err)
