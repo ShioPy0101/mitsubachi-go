@@ -29,6 +29,8 @@ type TagItem struct {
 	ID    int64   `json:"id"`
 	Title *string `json:"title"`
 	Text  string  `json:"text"`
+	// Summary only helps the Gateway to tell which tags and folders something points to.
+	Summary *string `json:"summary,omitempty"`
 }
 
 // SelectedTag is a tag selected for one material. ID is nil for a tag the
@@ -72,7 +74,7 @@ func (m *member) unmentioned(mentioned map[int64]bool) []TagItem {
 	for _, item := range m.input.Items {
 		if !mentioned[item.ID] {
 			edit := edits[item.ID]
-			items = append(items, TagItem{ID: item.ID, Title: edit.Title, Text: correctedText(item, edit)})
+			items = append(items, TagItem{ID: item.ID, Title: edit.Title, Text: correctedText(item, edit), Summary: edit.Summary})
 		}
 	}
 	return items
