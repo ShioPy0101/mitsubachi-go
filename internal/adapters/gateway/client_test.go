@@ -416,6 +416,29 @@ func TestDecideStationsSendsTheWholeResultAndKeepsSearchFailuresRetryable(t *tes
 	}
 }
 
+func TestWhatTheGatewayWorkedOutIsKeptApartFromTheCallsToTheProvider(t *testing.T) {
+	client, err := New("http://127.0.0.1:8787", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, reply := 200, `{"skipped":null,"decisions":[],"patches":[],"provider_posts":[],"computations":[{"name":"station_correction","outcome":"succeeded"}]}`
+	client.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) { return response(status, reply), nil })
+	answer, err := client.DecideStations(t.Context(), collectionreview.StationQuestion{})
+	if err != nil || len(answer.ProviderPosts) != 0 || len(answer.Computations) != 1 || string(answer.Computations[0]) != `{"name":"station_correction","outcome":"succeeded"}` {
+		t.Fatalf("%+v %v", answer, err)
+	}
+	for posts, again := range map[string]bool{``: true, `,"provider_posts":[{"destination":"x","sent_at":"2027-01-02T00:00:00Z","gateway_request_id":"g","status":200,"body":{}}]`: false} {
+		class := map[bool]string{true: "network", false: "internal"}[again]
+		status, reply = http.StatusServiceUnavailable, `{"error":"station_search_unavailable","failure_source":"gateway","failure_code":"object_reset","failure_class":"`+class+`","computations":[{"outcome":"failed"}]`+posts+`}`
+		_, err = client.DecideStations(t.Context(), collectionreview.StationQuestion{})
+		var failed *audioanalysis.GatewayError
+		if !errors.As(err, &failed) || failed.Failure.Code != "object_reset" || len(failed.Failure.Computations) != 1 ||
+			audioanalysis.Transient(err) != again || failed.RejectedBeforeInference != again || audioanalysis.ComputationFailed(failed.Failure) == again {
+			t.Fatalf("%s: %+v", class, err)
+		}
+	}
+}
+
 func TestTranscribeBatchAsksForUnfinishedAnswersAndKeepsTheProvidersState(t *testing.T) {
 	client, err := New("http://127.0.0.1:8787", "", "")
 	if err != nil {

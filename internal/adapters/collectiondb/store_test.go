@@ -485,6 +485,18 @@ func TestCollectionQueue(t *testing.T) {
 		t.Fatalf("provider POST audit missing: %q %q %v", stage, body, err)
 	}
 
+	computations := []audioanalysis.Computation{[]byte(`{"name":"route_hints","outcome":"succeeded"}`), []byte(`{"name":"station_correction","outcome":"failed","request":"{\"text\":1}"}`)}
+	if err := store.RecordComputations(ctx, *job, "station_names", "request-id", computations); err != nil {
+		t.Fatal(err)
+	}
+	var recorded string
+	if err := pool.QueryRow(ctx, `SELECT string_agg(concat_ws(' ', details->>'stage', details->>'gateway_request_id', details->'computation'->>'name',
+		details->'computation'->>'outcome', details->>'request', details->'computation' ? 'request', details ? 'provider_posts'), '|' ORDER BY details->'computation'->>'name')
+		FROM ai_audit_events WHERE audio_job_id=1 AND organization_id=7 AND event='computation'`).Scan(&recorded); err != nil ||
+		recorded != `station_names request-id route_hints succeeded f f|station_names request-id station_correction failed {"text":1} f f` {
+		t.Fatalf("computation audit: %q %v", recorded, err)
+	}
+
 	// A summary queued after its review already failed (a person retried the
 	// segment) is never sent by that review: its reservation is released, so
 	// it does not use up the segment's attempts.

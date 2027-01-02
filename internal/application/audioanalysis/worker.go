@@ -120,8 +120,11 @@ type Failure struct {
 	LimitMaximum   *int           `json:"limit_maximum,omitempty"`
 	LimitUsed      *int           `json:"limit_used,omitempty"`
 	ProviderPosts  []ProviderPost `json:"provider_posts,omitempty"`
-	Source         string         `json:"failure_source"`
-	Code           string         `json:"failure_code"`
+	// Computations is what the Gateway worked out itself, for the audit log.
+	// It is recorded apart from the failure, and is not part of it.
+	Computations []Computation `json:"-"`
+	Source       string        `json:"failure_source"`
+	Code         string        `json:"failure_code"`
 	// Class names who stopped the work (see the Class constants), apart from
 	// the provider's and the Gateway's HTTP status, the code and whether the
 	// work is tried again.
