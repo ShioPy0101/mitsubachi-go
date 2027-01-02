@@ -100,15 +100,16 @@ func TestASingleRequestReviewKeepsAnUnusableAnswerAndDoesNotAskAgain(t *testing.
 }
 
 type reviewStub struct {
-	job       Job
-	input     Input
-	result    Result
-	failApply bool
-	requests  int
-	applies   int
-	code      string
-	answers   []audioanalysis.Failure
-	err       error
+	computations []string
+	job          Job
+	input        Input
+	result       Result
+	failApply    bool
+	requests     int
+	applies      int
+	code         string
+	answers      []audioanalysis.Failure
+	err          error
 }
 
 func (s *reviewStub) RenewLease(context.Context, Job) error { return nil }
@@ -129,6 +130,13 @@ func (s *reviewStub) SaveProgress(_ context.Context, _ Job, input Input, progres
 
 func (s *reviewStub) RecordProviderResponse(_ context.Context, _ Job, _ string, failure audioanalysis.Failure) error {
 	s.answers = append(s.answers, failure)
+	return nil
+}
+
+func (s *reviewStub) RecordComputations(_ context.Context, _ Job, stage, requestID string, computations []audioanalysis.Computation) error {
+	for _, computation := range computations {
+		s.computations = append(s.computations, stage+" "+requestID+" "+string(computation))
+	}
 	return nil
 }
 

@@ -102,6 +102,7 @@ type StationDecision struct {
 
 // StationAnswer is the Gateway's answer to a StationQuestion.
 type StationAnswer struct {
+	Computations  []audioanalysis.Computation  `json:"computations,omitempty"`
 	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
 	RequestID     string                       `json:"request_id,omitempty"`
 	Model         string                       `json:"model,omitempty"`
@@ -127,6 +128,7 @@ const (
 	skippedNoNames  = "no_station_names"
 	skippedUnusable = "answer_unusable"
 	skippedRefused  = "request_refused"
+	skippedFailed   = "computation_failed"
 )
 
 // Bounds of the Gateway's request.
@@ -300,9 +302,14 @@ func (w Worker) decideStations(ctx context.Context, m *member) error {
 	started := time.Now()
 	answer, err := w.AI.(DocumentProvider).DecideStations(ctx, m.stationQuestion())
 	var denial *audioanalysis.GatewayError
-	posts := answer.ProviderPosts
+	posts, computations, requestID := answer.ProviderPosts, answer.Computations, answer.RequestID
 	if errors.As(err, &denial) {
-		posts = denial.Failure.ProviderPosts
+		posts, computations, requestID = denial.Failure.ProviderPosts, denial.Failure.Computations, denial.Failure.RequestID
+	}
+	if len(computations) > 0 {
+		audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		w.recordComputations(audit, *m.job, stationStage, requestID, computations)
+		cancel()
 	}
 	if len(posts) > 0 {
 		audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -358,6 +365,8 @@ func stationsGivenUp(denial *audioanalysis.GatewayError) string {
 		return skippedUnusable
 	case denial.Failure.Code == "provider_invalid_request" || denial.Failure.Code == "quota_request_too_large":
 		return skippedRefused
+	case audioanalysis.ComputationFailed(denial.Failure):
+		return skippedFailed
 	}
 	return ""
 }

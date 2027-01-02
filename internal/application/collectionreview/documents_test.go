@@ -17,21 +17,22 @@ import (
 
 // groupStub serves several reviews of one member and records every request.
 type groupStub struct {
-	mu        sync.Mutex
-	inputs    map[int64]Input
-	companion []Job
-	finished  map[int64]string
-	records   map[int64][]StageRecord
-	progress  map[int64]Progress
-	shared    []sharedRequest
-	requests  []Input
-	reply     func(stage string, documents []Document) (DocumentsResult, error)
-	expired   map[int64]bool
-	answers   []audioanalysis.Failure
-	plans     map[int64]Result
-	applied   []int64
-	questions []StationQuestion
-	decide    func(StationQuestion) (StationAnswer, error)
+	computations []string
+	mu           sync.Mutex
+	inputs       map[int64]Input
+	companion    []Job
+	finished     map[int64]string
+	records      map[int64][]StageRecord
+	progress     map[int64]Progress
+	shared       []sharedRequest
+	requests     []Input
+	reply        func(stage string, documents []Document) (DocumentsResult, error)
+	expired      map[int64]bool
+	answers      []audioanalysis.Failure
+	plans        map[int64]Result
+	applied      []int64
+	questions    []StationQuestion
+	decide       func(StationQuestion) (StationAnswer, error)
 }
 
 type sharedRequest struct {
@@ -83,6 +84,13 @@ func (s *groupStub) SaveProgress(_ context.Context, job Job, _ Input, progress P
 	s.progress[job.ID] = progress
 	return nil
 }
+func (s *groupStub) RecordComputations(_ context.Context, _ Job, stage, requestID string, computations []audioanalysis.Computation) error {
+	for _, computation := range computations {
+		s.computations = append(s.computations, stage+" "+requestID+" "+string(computation))
+	}
+	return nil
+}
+
 func (s *groupStub) RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error {
 	return nil
 }

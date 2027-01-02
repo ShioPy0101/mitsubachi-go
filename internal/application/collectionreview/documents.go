@@ -336,9 +336,14 @@ func (w Worker) share(ctx context.Context, provider DocumentProvider, p packed) 
 			m.job.MayHaveInferred = true
 		}
 	}
-	posts := result.ProviderPosts
+	posts, computations, requestID := result.ProviderPosts, result.Computations, result.RequestID
 	if errors.As(err, &denial) {
-		posts = denial.Failure.ProviderPosts
+		posts, computations, requestID = denial.Failure.ProviderPosts, denial.Failure.Computations, denial.Failure.RequestID
+	}
+	if len(computations) > 0 {
+		audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		w.recordComputations(audit, *live.members[0].job, textStage, requestID, computations)
+		cancel()
 	}
 	if len(posts) > 0 {
 		audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

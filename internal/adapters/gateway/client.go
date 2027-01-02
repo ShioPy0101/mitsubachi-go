@@ -350,6 +350,7 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 			MaximumAudioMS    int64                        `json:"maximum_audio_ms"`
 			RetryAfterSeconds int                          `json:"retry_after_seconds"`
 			ProviderPosts     []audioanalysis.ProviderPost `json:"provider_posts"`
+			Computations      []audioanalysis.Computation  `json:"computations"`
 			ProviderResponse  string                       `json:"provider_response"`
 			ProviderExchange  json.RawMessage              `json:"provider_exchange"`
 			Validation        json.RawMessage              `json:"validation"`
@@ -373,7 +374,7 @@ func (c *Client) send(ctx context.Context, method, path, mediaType string, body 
 		rejected := false
 		if decoded {
 			failure.Model = audioanalysis.CleanModel(wire.Model)
-			failure.ProviderPosts = wire.ProviderPosts
+			failure.ProviderPosts, failure.Computations = wire.ProviderPosts, wire.Computations
 			failure.Exchange = audioanalysis.ReadExchange(wire.ProviderExchange, resp.StatusCode)
 			failure.Validation = audioanalysis.CleanValidation(wire.Validation)
 			if requestIDPattern.MatchString(wire.RequestID) {

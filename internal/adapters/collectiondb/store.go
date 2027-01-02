@@ -490,6 +490,24 @@ func (s Store) RecordProviderPosts(ctx context.Context, job collectionreview.Job
 	return err
 }
 
+// RecordComputations adds one event for each. What was sent is only there
+// where the computation failed. It holds the transcript, so it is kept beside
+// the record and not in it: lists read the record alone.
+func (s Store) RecordComputations(ctx context.Context, job collectionreview.Job, stage, requestID string, computations []audioanalysis.Computation) error {
+	_, err := s.Exec(ctx, `
+		INSERT INTO ai_audit_events (organization_id, actor_user_id, audio_job_id, event, operation, details, created_at)
+		SELECT job.organization_id, membership.user_id, job.id, 'computation', 'collection_review',
+		    jsonb_strip_nulls(jsonb_build_object('stage', NULLIF($2::text, ''), 'gateway_request_id', NULLIF($3::text, ''),
+		        'request', computation.record->'request')) || jsonb_build_object('computation', computation.record - 'request'), now()
+		FROM ai_audio_jobs AS job
+		LEFT JOIN organization_memberships AS membership ON membership.id=job.organization_membership_id
+		CROSS JOIN LATERAL jsonb_array_elements($4::jsonb) WITH ORDINALITY AS computation(record, position)
+		WHERE job.id=$1 AND jsonb_typeof(computation.record)='object'
+		ORDER BY computation.position
+	`, job.ID, stage, requestID, computations)
+	return err
+}
+
 // RecordProviderResponse keeps an HTTP 2xx answer of the provider that could
 // not be used, as received, on the first review of the request.
 func (s Store) RecordProviderResponse(ctx context.Context, job collectionreview.Job, stage string, failure audioanalysis.Failure) error {

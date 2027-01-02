@@ -164,6 +164,19 @@ func TestAnAnswerThatCannotBeUsedKeepsTheTextModelsResult(t *testing.T) {
 			t.Fatalf("%s: %+v %+v", name, stub.plans[1], stub.progress[1].Stations)
 		}
 	}
+	// The provider has answered, so the same question is not sent to it again.
+	stub := stationStub()
+	stub.decide = func(StationQuestion) (StationAnswer, error) {
+		return StationAnswer{}, &audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "object_reset", Class: audioanalysis.ClassInternal, GatewayStatus: 503,
+			RequestID: "gw-1", ProviderPosts: []audioanalysis.ProviderPost{{}}, Computations: []audioanalysis.Computation{[]byte(`{"name":"station_correction","outcome":"failed"}`)}}}
+	}
+	if err := run(t, stub, &Job{ID: 1, Token: "a", TwoStage: true, ProperNouns: true}); err != nil {
+		t.Fatal(err)
+	}
+	if stub.progress[1].Stations.Skipped != skippedFailed || len(stub.questions) != 1 || *stub.plans[1].Items[0].Title != "鶴ガ到着" ||
+		!slices.Equal(stub.computations, []string{`station_names gw-1 {"name":"station_correction","outcome":"failed"}`}) {
+		t.Fatalf("%+v %v", stub.progress[1].Stations, stub.computations)
+	}
 	// Settings an operator has to repair stop the review instead.
 	if stationsGivenUp(&audioanalysis.GatewayError{Failure: audioanalysis.Failure{Source: "gateway", Code: "quota_not_configured", GatewayStatus: 503}}) != "" {
 		t.Fatal("a missing setting must not pass as finished")

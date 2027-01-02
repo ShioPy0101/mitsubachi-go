@@ -117,6 +117,7 @@ type Edit struct {
 func (e Edit) continues() bool { return e.ContinuesPrevious != nil && *e.ContinuesPrevious }
 
 type Result struct {
+	Computations    []audioanalysis.Computation  `json:"computations,omitempty"`
 	ProviderPosts   []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
 	RequestID       string                       `json:"request_id,omitempty"`
 	Model           string                       `json:"model,omitempty"`
@@ -175,6 +176,9 @@ type Store interface {
 	Checkpoint(context.Context, Job, Input, Result) error
 	SaveProgress(context.Context, Job, Input, Progress, StageRecord) error
 	RecordProviderPosts(context.Context, Job, string, []audioanalysis.ProviderPost) error
+	// RecordComputations keeps what the Gateway worked out itself for a
+	// request, apart from the calls to the provider.
+	RecordComputations(context.Context, Job, string, string, []audioanalysis.Computation) error
 	// RecordProviderResponse keeps an HTTP 2xx answer of the provider that
 	// could not be used, as received, once for the request.
 	RecordProviderResponse(context.Context, Job, string, audioanalysis.Failure) error
@@ -230,6 +234,7 @@ type Usage struct {
 
 // DocumentsResult answers an integrated request.
 type DocumentsResult struct {
+	Computations  []audioanalysis.Computation  `json:"computations,omitempty"`
 	ProviderPosts []audioanalysis.ProviderPost `json:"provider_posts,omitempty"`
 	RequestID     string                       `json:"request_id,omitempty"`
 	Model         string                       `json:"model,omitempty"`
@@ -410,18 +415,32 @@ func (p *trackedProvider) ReviewCollection(ctx context.Context, input Input) (Re
 func (w Worker) reviewAndAudit(ctx context.Context, job Job, input Input) (Result, error) {
 	result, err := w.AI.ReviewCollection(ctx, input)
 	posts := result.ProviderPosts
-	result.ProviderPosts = nil
+	computations, requestID := result.Computations, result.RequestID
+	result.ProviderPosts, result.Computations = nil, nil
 	var upstream *audioanalysis.GatewayError
 	if errors.As(err, &upstream) {
 		posts = upstream.Failure.ProviderPosts
+		computations, requestID = upstream.Failure.Computations, upstream.Failure.RequestID
 	}
 	audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	kept := keepAnswer(audit, w.Store, job, input.Stage, err)
+	w.recordComputations(audit, job, input.Stage, requestID, computations)
 	if len(posts) == 0 {
 		return result, errors.Join(err, kept)
 	}
 	return result, errors.Join(err, kept, w.Store.RecordProviderPosts(audit, job, input.Stage, posts))
+}
+
+// recordComputations is for the audit log only: a review does not fail
+// because its record could not be written.
+func (w Worker) recordComputations(ctx context.Context, job Job, stage, requestID string, computations []audioanalysis.Computation) {
+	if len(computations) == 0 {
+		return
+	}
+	if err := w.Store.RecordComputations(ctx, job, stage, requestID, computations); err != nil {
+		slog.Warn("gateway computations not recorded", "collection_review_id", job.ID, "error", err)
+	}
 }
 
 // keepAnswer records the provider's HTTP 2xx answer that a failure carries
